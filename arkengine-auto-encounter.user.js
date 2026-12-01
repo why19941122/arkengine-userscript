@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ark Engine 自动奇遇、秘境、远征与农场
 // @namespace    local.arkengine.auto-encounter
-// @version      1.17.163
+// @version      1.17.164
 // @updateURL    https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.meta.js
 // @downloadURL  https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js
 // @description  单页挂机：奇遇、秘境、远征、农场、避难所与股市按预约统一调度，保留原请求与七日本地日志。
@@ -1728,7 +1728,7 @@
     }
     return result;
   }
-  const SCRIPT_VERSION = '1.17.163';
+  const SCRIPT_VERSION = '1.17.164';
   function setPanelProperty(element,key,value) {
     if(element[key]!==value)element[key]=value;
   }
@@ -4150,7 +4150,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-explore"> 普通探险出发、召回与领取</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-quests"> 周任务选队、出发与领取</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-training"> 居民训练：生产培养与父母训练</label>
-      <label class="staff-option"><input type="checkbox" id="shelter-campaign-parentPreparation" checked disabled> 父母预培养：最多两对在训，全10后保留配偶并滚动补位</label>
+      <label class="staff-option"><input type="checkbox" id="shelter-campaign-parentPreparation" checked disabled> 父母预培养：按人口预备 2–6 对，按空位送训，全10后保留配偶</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-medical"> 医务室值班、伤员用针及废料救回（按实际库存，保留安全储备）</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-defense"> 房间一键救援（每批最多3人，目标在场101名成人，游戏自动归岗）</label>
       <label class="staff-option">出发后至少留守健康成人 <input id="shelter-campaign-guardResidents" type="number" min="0" max="200" step="1"> 人</label>
@@ -5413,6 +5413,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   let shelterWatchController = null, shelterWatchAt = 0, shelterWatchRaid = null, shelterWatchFailures = 0;
   let shelterRaidTrace = null;
   let shelterEntryAt = 0, shelterStage = 0, shelterActions = 0, shelterConfirmedActions = 0, shelterLeave = false, shelterVisitPeriod = null;
+  let shelterGrowthActionConfirmed=false;
   let shelterUiWait = null, shelterCollection = null, shelterCollectionChecked = false;
   const shelterUiSkipped=new Set();
   const shelterDailyDeferred = new Set();
@@ -5667,13 +5668,13 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(blocked){
       const p=shelterPending,who=p.kind==='assign'?`#${p.targets[0]} 调岗`:p.kind==='season'?'免费赛季领奖':`${p.kind} 原操作`;
       setPanelText(shelterBlockerText,`避难所已被旧${who}阻塞 ${Math.floor((Date.now()-shelterPendingWaitStart(p))/60000)} 分钟，生产调岗、配对和建设未执行。`+
-        (p.kind==='season'&&p.lifecycle?.phase==='prepared'?'领奖仍在发送前准备阶段；刷新游戏页并开启避难所后，会撤销旧准备，按当前档位重新检查。':recoverable?'原记录缺少发送凭据；确认原弹窗已取消、未执行后，可在下方解除等待。':'原结果仍待核对，保留记录以免重复执行。')+
+        (p.kind==='season'&&p.lifecycle?.phase==='prepared'?'领奖仍在发送前准备阶段；刷新游戏页并开启避难所后，会撤销旧准备，按当前档位重新检查。':p.kind==='assign'&&p.lifecycle?.phase==='prepared'?'调岗仍在发送前准备阶段；刷新游戏页后会撤销旧准备，按当前岗位重新安排，无需清除记录。':recoverable?'原记录缺少发送凭据；确认原弹窗已取消、未执行后，可在下方解除等待。':'原结果仍待核对，保留记录以免重复执行。')+
         (!enabled?'总开关也处于暂停。':'')+(!shelterEnabled?'避难所已暂停，开启后才会重新核对岗位。':''));
     }
     setPanelProperty(shelterFields['cancel-old-assignment'],'hidden',!recoverable||!blocked);
     setPanelText(shelterFields.toggle,shelterEnabled ? '暂停避难所' : '开启避难所');
     const budget=shelterPresetBudget();
-    setPanelText(shelterFields['preset-summary'],`应用后：人口目标固定200人；最多两对同时预培养，双方七项基础属性全10后保留配偶并滚动补位；按床位和实际供给安排生育，关闭主动广播和持续追级。${shelterUsesStockBudget(budget)?'建设按实际库存扣除未决原单预留':'保留自定义建设24小时上限 '+budget.scrapLimit+' 废料 / '+budget.partsLimit+' 零件'}，另保留 ${budget.scrapReserve} 废料 / ${budget.partsReserve} 零件。\n汽水优先：按网页资格时长召回，默认跟随网页最高已解锁区域。不清账本、不花汽水。`);
+    setPanelText(shelterFields['preset-summary'],`应用后：人口目标固定200人；随人口预备2–6对，按空位和供给逐人送训，已满属性的配偶不必等训练名单腾位；按床位和实际供给安排生育，关闭主动广播和持续追级。${shelterUsesStockBudget(budget)?'建设按实际库存扣除未决原单预留':'保留自定义建设24小时上限 '+budget.scrapLimit+' 废料 / '+budget.partsLimit+' 零件'}，另保留 ${budget.scrapReserve} 废料 / ${budget.partsReserve} 零件。\n汽水优先：按网页资格时长召回，默认跟随网页最高已解锁区域。不清账本、不花汽水。`);
     setPanelText(shelterFields['config-summary'],`当前：${({off:'仅领取',production:'生产',family:'生产与已有家庭',population:'生产与人口发展'})[shelterStaffMode]}；探险${shelterCampaign.explore?'开':'关'}、周任务${shelterCampaign.quests?'开':'关'}、训练${shelterCampaign.training?'开':'关'}、医疗${shelterCampaign.medical?'开':'关'}、电台${shelterCampaign.radio?'开':'关'}。${!enabled?'总开关已暂停，开启本模块后仍需启动总开关。':''}${!shelterUsesStockBudget(budget)&&budget.scrapLimit===0?'已保留零建设额度，不会开工。':''}`);
     setPanelText(shelterFields.advice,shelterState.advice || '首次检查后显示生产和生育建议；人员由你安排。');
     setPanelText(shelterFields.development,shelterState.development || '检查避难所后比较建造、升级和扩容。建议不会自动花费资源。');
@@ -6928,9 +6929,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     return (a,b)=>{const left=a&&ancestors(a.id),right=b&&ancestors(b.id);
       return Boolean(left&&right&&![...left].some(id=>right.has(id)));};
   }
+  function shelterParentPreparationLimit(s) {
+    return Math.max(2,Math.min(6,Math.floor(s.residents.filter(person=>person.deadAt===null).length/24)));
+  }
   function validShelterParentPreparation(v) {
     const id=n=>Number.isSafeInteger(n)&&n>0;
-    if(!objectState(v)||v.version!==1||!Array.isArray(v.pairs)||v.pairs.length>2||
+    if(!objectState(v)||v.version!==1||!Array.isArray(v.pairs)||v.pairs.length>6||
         v.ready!==undefined&&(!Array.isArray(v.ready)||v.ready.length>100))return false;
     const all=shelterParentCohorts(v);
     return all.length<=100&&all.every(f=>objectState(f)&&id(f.a)&&id(f.b)&&f.a<f.b&&[4,10].includes(f.target)&&Number.isFinite(f.at)&&f.at>=0)&&
@@ -6996,7 +7000,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if(!established(f))ready.push(f);return false;
     });
     const snapshot=()=>({version:1,pairs,...(ready.length?{ready}:{})});
-    if(pairs.length===2&&JSON.stringify(previous)===JSON.stringify(snapshot()))return;
+    const limit=shelterParentPreparationLimit(s),full=pairs.length>=limit;
+    if(full&&ready.length&&JSON.stringify(previous)===JSON.stringify(snapshot()))return;
     const roles=shelterState.campaign?.roles||[];
     const protectedIds=new Set([...shelterOperationHeld(shelterState.campaign,s),...(shelterState.campaign?.defense||[]).map(r=>r.id),...retained.flatMap(f=>[f.a,f.b])]);
     for(const f of families)if(shelterParentPrepared(m,f)&&unrelated(...[f.a,f.b].map(id=>s.residents.find(person=>person.id===id)))||
@@ -7009,17 +7014,15 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       for(const id of parents||families.filter(f=>f.room===b.roomId).flatMap(f=>[f.a,f.b]))protectedIds.add(id);
       if(!parents)for(const p of s.residents.filter(p=>p.roomId===b.roomId))protectedIds.add(p.id);}
     const active=r=>r&&r.builtAt<=m.now&&r.upgradeAt===null&&!r.incident&&!r.unpowered;
-    // A shortlist is a breeding commitment, not permission to leave production.
-    // Require safe individual training departures now; each actual departure is
-    // checked again with all current trainees and the shared supply reservation.
     const demand=shelterGrowthNeeds(m).demand,evaluate=shelterProductionEvaluator(m);
     const candidates=s.residents.filter(p=>{
       const room=s.rooms.find(r=>r.id===p.roomId),health=shelterHealth(p);
       return !protectedIds.has(p.id)&&p.deadAt===null&&p.away===null&&p.adultAt<=m.now&&
-        health?.hp>=.6*health?.max&&shelterResidentIdentity(s,p)&&!roles.some(r=>r.id===p.id)&&
+        health?.hp>=.6*health?.max&&
+        ['str','per','end','cha','int','agi','lck'].every(k=>Number.isInteger(p.stats[k])&&p.stats[k]>=(full?10:0)&&p.stats[k]<=10)&&
+        shelterResidentIdentity(s,p)&&!roles.some(r=>r.id===p.id)&&
         (p.roomId===null||active(room)&&['power','diner','water','scrap'].includes(room.type))&&
-        ['str','per','end','cha','int','agi','lck'].every(k=>Number.isInteger(p.stats[k])&&p.stats[k]>=0&&p.stats[k]<=10)&&
-        shelterConstructionSupply(m,[p.id],demand,shelterProductionWithout(m,[p.id],evaluate)).safe;
+        (p.roomId===null||room.type==='scrap'||shelterConstructionSupply(m,[p.id],demand,shelterProductionWithout(m,[p.id],evaluate)).safe);
     });
     const fastest=new Map();
     for(const room of s.rooms.filter(room=>room.type==='training'&&active(room)).sort((a,b)=>b.level-a.level||a.id-b.id))
@@ -7036,13 +7039,14 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const totals=new Map(candidates.map(person=>[person.id,Object.values(person.stats).reduce((sum,value)=>sum+value,0)]));
     const held=new Set(pairs.flatMap(pair=>[pair.a,pair.b]));
     const compare=(left,right)=>left.finish-right.finish||left.hours-right.hours||right.total-left.total||right.charm-left.charm||left.a-right.a||left.b-right.b;
-    while(pairs.length<2){
-      if(ready.length&&candidates.every(p=>held.has(p.id)||remaining.get(p.id)===0))break;
+    while(pairs.length<limit||!ready.length){
+      const eligible=candidates.filter(p=>!held.has(p.id)&&(pairs.length<limit||remaining.get(p.id)===0));
+      if(eligible.length<2||ready.length&&eligible.every(p=>remaining.get(p.id)===0))break;
       let best=null;
-      for(let index=0;index<candidates.length;index++){
-        const left=candidates[index];if(held.has(left.id))continue;
-        for(let other=index+1;other<candidates.length;other++){
-          const right=candidates[other];if(held.has(right.id))continue;
+      for(let index=0;index<eligible.length;index++){
+        const left=eligible[index];
+        for(let other=index+1;other<eligible.length;other++){
+          const right=eligible[other];
           const leftHours=remaining.get(left.id),rightHours=remaining.get(right.id);
           if(ready.length&&leftHours===0&&rightHours===0)continue;
           const option={a:Math.min(left.id,right.id),b:Math.max(left.id,right.id),finish:Math.max(leftHours,rightHours),hours:leftHours+rightHours,
@@ -7062,8 +7066,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       const cohorts=shelterParentCohorts(next),changed=new Set(cohorts.flatMap(f=>[f.a,f.b]));
       const kept=families.filter(f=>![f.a,f.b].some(id=>changed.has(id))||cohorts.some(p=>p.a===f.a&&p.b===f.b));
       saveShelter({...shelterState,families:kept,parentPreparation:next});
-      log.add('shelter-population','滚动补充两对在训候选；已达标配偶保留，不占培养名额',
-        {phase:'parent-preparation',pairs,ready:ready.map(f=>[f.a,f.b]),selected:pairs.length,requested:2});
+      log.add('shelter-population','按人口补充父母预培养名单；已达标配偶独立排队，未送训者继续原岗',
+        {phase:'parent-preparation',pairs,ready:ready.map(f=>[f.a,f.b]),selected:pairs.length,requested:limit});
     }
   }
   function shelterParentAssessment(m,pair) {
@@ -7630,7 +7634,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     };
     const expecting=new Set(s.births.flatMap(b=>shelterBirthParents(s,b)||[]));
     const parentIds=new Set([...(cultivating?record.families||[]:[]),...preparationPairs].flatMap(f=>[f.a,f.b]));
-    if(preparationPairs.length)notes.push(`父母预培养 ${preparingPairs.length}/2 对，另有 ${preparationPairs.length-preparingPairs.length} 对达标待配；已有家庭独立轮换，按真实空位和供给补训。`);
+    if(preparationPairs.length)notes.push(`父母预培养 ${preparingPairs.length} 对（当前目标 ${shelterParentPreparationLimit(s)} 对），另有 ${preparationPairs.length-preparingPairs.length} 对达标待配；已有家庭独立轮换，按真实空位和供给补训。`);
     const protectedIds=new Set([...assignmentHeld,...s.residents.filter(p=>p.romance&&!shelterFamilyExpecting(s,p.id,p.romance.partnerId)).flatMap(p=>[p.id,p.romance.partnerId])]);
     for(const b of s.births)if(!shelterBirthParents(s,b)){
       for(const p of s.residents)if(p.roomId===b.roomId)protectedIds.add(p.id);
@@ -9384,14 +9388,16 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     let layout=Number.isInteger(s.depth)&&s.depth>=1&&s.depth<=1000&&s.rooms.every(r=>
       Number.isInteger(r.floor)&&r.floor>=0&&r.floor<=s.depth&&Number.isInteger(r.col)&&r.col>=0&&r.col+r.width<=8);
     if(layout)layout=!s.rooms.some((r,i)=>s.rooms.slice(i+1).some(o=>r.floor===o.floor&&r.col<o.col+o.width&&o.col<r.col+r.width));
-    const spots=[];
+    const spots=[];let ambiguousBuildFloor=false;
     if(layout)for(let floor=1;floor<=s.depth;floor++) {
       if(!s.rooms.some(r=>r.floor===floor&&r.col<=1&&r.col+r.width>1))continue;
       let col=2,previous=null;
       while(col<8){const r=s.rooms.find(r=>r.floor===floor&&r.col<=col&&r.col+r.width>col);if(!r)break;
         if(r.col!==col){layout=false;break;}previous=r;col+=r.width;}
-      if(col<8)spots.push({floor,col,previous});
+      if(col<8){if(s.rooms.some(room=>room.floor===floor&&room.col>col))ambiguousBuildFloor=true;
+        else spots.push({floor,col,previous});}
     }
+    if(ambiguousBuildFloor&&!spots.length)layout=false;
     if(!layout){spots.length=0;notes.push('布局资料不完整，暂不指定建造位置或判断是否需要下挖；领取与人员管理照常。');}
     else notes.push(spots.length?`现有 ${spots.length} 层还有右侧可建空位，先利用空位；探险位里程碑另行评估。`:'现有楼层没有可接续建造的空位。');
     if(construction.length)notes.push(`施工或升级 ${construction.length}/2 项；未完成的宿舍容量已计入规划，避免重复扩容。`);
@@ -14148,11 +14154,13 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(!maintenanceOnly&&plan.parentTrainingRelief&&choice?.role==='training'&&choice.purpose==='production'){
       choice=null;note='先安排父母单人离岗所需的生产接替，再安排普通增产训练。';
     }
-    if(!maintenanceOnly&&!plan.defense?.busy&&!shelterPending&&!shelterState.pair&&!shelterState.swap&&
+    if(!maintenanceOnly&&!plan.defense?.busy&&!shelterPending&&!shelterStaffHold&&!shelterState.swap&&
         (choice?.kind==='assign'&&['training','workshop','craftDaily','radio','medical'].includes(choice.role)||['explore-start','quest-start'].includes(choice?.kind))&&
-        !choice.familyMedical&&!(choice.role==='medical'&&m.state.resources.stimpak<=shelterCampaign.reserve)&&
-        (shelterFamilyHandoff(m,plan)||shelterPreparedHandoff(m,plan))){
-      choice=null;note='全项10主配对先完成可行的生育交接，再安排普通值班和次要培养。';
+        !choice.familyMedical&&!(choice.role==='medical'&&m.state.resources.stimpak<=shelterCampaign.reserve)){
+      const pair=shelterState.pair,move=pair&&!pair.failed&&!pair.release&&pair.waitAt===null?shelterStaffPlan(m,[],true):null;
+      if(pair?move&&[pair.a,pair.b].includes(move.id)&&move.room===pair.room:shelterFamilyHandoff(m,plan)||shelterPreparedHandoff(m,plan)){
+        choice=null;note='全项10主配对先完成可行的生育交接，再安排普通值班和次要培养。';
+      }
     }
     // A checked swap may temporarily use the 20% supply margin. Finish its
     // remaining move before releasing unrelated support workers; otherwise the
@@ -15643,12 +15651,14 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         const p=m.state.residents.find(p=>p.id===targets[0]);
         const owner=kind==='equip'?m.state.residents.find(p=>p.weaponId===targets[1]||p.outfitId===targets[1]):null;
         const from=m.state.rooms.find(r=>r.id===p.roomId),to=m.state.rooms.find(r=>r.id===targets[1]);
-        if(kind==='assign'&&(from?.type==='training'||to?.type==='quarters')||kind==='equip'&&owner&&owner.id!==p.id){
+        if(kind==='assign'&&(from?.type==='training'||to?.type==='training'||to?.type==='quarters')||kind==='equip'&&owner&&owner.id!==p.id){
           shelterWorkConfirm={id,at:Date.now(),work:shelterWork,capture,pending:getPending,clear:()=>persist(null),sent:()=>submitted>0,mode:shelterStaffMode,settings:JSON.stringify(shelterCampaign),
             title:(kind==='assign'?`确认调动 #${p.id} ${p.name}？`:`转交 #${owner.id} ${owner.name} 的装备？`).normalize('NFKC').replace(/\s+/g,' ').trim(),
             accept:description=>kind==='equip'?description==='原持有者会卸下这件装备,当前居民换下的装备放入仓库。':
               description.split(/[；;]/).every(part=>
-                from?.type==='training'&&/^正在训练室·(力量|感知|耐力|魅力|智力|敏捷|幸运)(?: ×[123])?训练\(\d+(?:\.\d+)?%\),调离后暂停,进度保留$/.test(part)||
+                to?.type==='training'&&part.startsWith(({str:'力量',per:'感知',end:'耐力',cha:'魅力',int:'智力',agi:'敏捷',lck:'幸运'}[to.trainStat])+'训练从 ')&&
+                  /^(?:力量|感知|耐力|魅力|智力|敏捷|幸运)训练从 (?:100(?:\.0)?|(?:0|[1-9]\d?)(?:\.\d)?)% 开始。?$/.test(part)||
+                from?.type==='training'&&/^正在训练室·(力量|感知|耐力|魅力|智力|敏捷|幸运)(?: ×[1-6])?训练\(\d+(?:\.\d+)?%\),调离后暂停,进度保留$/.test(part)||
                 from?.type==='training'&&/^(?:换训练属性时从 0 开始|换属性后仍可回来继续)。?$/.test(part)||
                 to?.type==='quarters'&&/^(?:本人已与其他居民培养感情,调岗会暂停原感情|本人尚在生育冷却中,剩余 \d+ 分钟|本人心情低于 50,暂不能培养感情|#\d+ .+ 尚在冷却或心情不足,暂不能配对|#\d+ .+ 已与其他居民培养感情|人口已满,感情满后会等待空位)。?$/.test(part))};
         }
@@ -15911,6 +15921,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     if (!shelterEntryAt&&shelterState.nextAt>Date.now()&&!shelterPending) { leaveShelter(); return; }
     if (!shelterEntryAt) { shelterEntryAt = Date.now(); shelterStage = 0; shelterActions = 0;shelterConfirmedActions=0; shelterLeave = false;shelterVisitPeriod=null;
+      shelterGrowthActionConfirmed=false;
       shelterExecutionDeferrals.clear();shelterRescueSkipped.clear();
       shelterDailyDeferred.clear();
       shelterUiSkipped.clear();
@@ -15972,6 +15983,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if (shelterConfirmed(m)) {
         shelterConfirmedActions++;
         const confirmed=shelterPending;
+        if(confirmed.kind==='assign'||constructionKind(confirmed.kind))shelterGrowthActionConfirmed=true;
+        if(confirmed.kind==='collect'&&shelterStaffMode==='population'&&shelterGrowthNeeds(m).futureMouths<shelterPopulationTarget)shelterCollectionChecked=true;
         if(confirmed.kind==='rescue'){
           const room=confirmed.targets[0],present=shelterRescueCount(m,room),receipt=confirmed.result.rescueProof;
           if(confirmed.before.incidentKind==='raiders'&&Math.min(present,receipt.present)>confirmed.before.present)shelterRaidTiming('confirmed',null,room);
@@ -16137,7 +16150,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(!defenseUrgent&&!shelterWork&&!shelterBuildWork&&
         (shelterRecallWork||['explore-recall','quest-claim'].includes(maintenance.choice?.kind))&&
         shelterCampaignStep(m,dialogs,true))return;
-    if(!defending&&!shelterWork&&!shelterBuildWork&&!shelterRecallWork&&!dialogs.length&&shelterRewardStep(m))return;
+    const growthTurn=!shelterGrowthActionConfirmed&&!shelterStaffHold&&shelterStaffMode==='population'&&shelterGrowthNeeds(m).futureMouths<shelterPopulationTarget;
+    const rewardWindow=!defending&&!shelterWork&&!shelterBuildWork&&!shelterRecallWork&&!dialogs.length;
+    if(!growthTurn&&rewardWindow&&shelterRewardStep(m))return;
     if(!defending&&!shelterWork&&!shelterBuildWork&&!shelterRecallWork&&!dialogs.length&&
         shelterCampaign.medical&&!shelterStaffHold&&!shelterCampaignHeld){
       const revival=shelterRevivalChoice(m,shelterConstruction,shelterState,shelterPending,Date.now());
@@ -16164,6 +16179,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const familyPlanning=currentCampaign.familySupplyPlanning;
     if(familyPlanning){
       if(['running','queued'].includes(familyPlanning.status)){
+        if(growthTurn&&rewardWindow&&shelterRewardStep(m))return;
         // 只保留原等待期限；queued 不保存执行回调。完成后仍由当前快照重新选人、
         // 核对供给与原生控件，再调用 offer；失败、超时或人工接手照常取消。
         offered=Boolean(queued?.key.startsWith('shelter:'));
@@ -16183,6 +16199,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if(craft?.kind==='craft'&&!dress&&shelterConstructionStep(m,dialogs))return;
     }
     if(!defending&&!shelterWork&&!shelterBuildWork&&!shelterRecallWork&&!dialogs.length&&advanceShelterPopulation(m))return;
+    if(growthTurn&&!defending&&!shelterState.pair&&!shelterState.swap&&!shelterWork&&!shelterBuildWork&&!shelterRecallWork&&!dialogs.length&&
+        !shelterConstructionDone&&!shelterConstructionHeld&&(shelterConstruction.build||shelterConstruction.upgrade||shelterConstruction.dig)){
+      const project=shelterConstructionChoice(m);
+      if(['power','diner','water','quarters','training'].includes(project?.purpose?.type||project?.type)&&shelterConstructionStep(m,dialogs))return;
+    }
     if(!shelterWork&&(campaignActive()||shelterRecallWork)&&shelterCampaignStep(m,dialogs))return;
     if (shelterWork || (campaignActive()||shelterStaffMode !== 'off') && !shelterStaffHold) {
       if (shelterWorkStep(m,dialogs)) return;

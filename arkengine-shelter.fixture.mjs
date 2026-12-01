@@ -217,6 +217,8 @@ window.shelterAct=async a=>{
    const s=sm.view.state,p=s.residents.find(p=>p.id===a.residentId),reasons=[];
    if(a.type==='assign'&&p){
      const from=s.rooms.find(r=>r.id===p.roomId),to=s.rooms.find(r=>r.id===a.roomId);
+     if(sm.trainingEntryNotice&&to?.type==='training')reasons.push(typeof sm.trainingEntryNotice==='string'?sm.trainingEntryNotice:
+       ({str:'力量',per:'感知',end:'耐力',cha:'魅力',int:'智力',agi:'敏捷',lck:'幸运'}[to.trainStat])+'训练从 '+(100*(p.trainingByStat?.[to.trainStat]??0)).toFixed(1)+'% 开始');
      if(from?.type==='training')reasons.push('正在训练室·'+({str:'力量',per:'感知',end:'耐力',cha:'魅力',int:'智力',agi:'敏捷',lck:'幸运'}[from.trainStat])+(from.width>1?' ×'+from.width:'')+'训练（'+(100*(p.training||0)).toFixed(1)+'%），调离后暂停，进度保留；'+(sm.ui20261121?'换属性后仍可回来继续':'换训练属性时从 0 开始'));
      if(to?.type==='quarters'&&!to.incident){
        const others=s.residents.filter(o=>o.id!==p.id&&o.roomId===to.id&&o.away===null&&o.deadAt===null&&o.adultAt<=clock);

@@ -16,6 +16,44 @@ export async function shelterParentPreparationTests({t,setupShelter,reloadShelte
     localStorage.setItem('arkengine:auto-shelter:campaign:v1',JSON.stringify(${JSON.stringify(f.campaign)}));
     localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(${JSON.stringify(f.construction)}));
     localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify(${JSON.stringify({...f.state,vaultNo:77,nextAt:0,note:'parent preparation fixture'})}));${extra}`;};
+  await t.test('发展提速：普通赛季档不抢首次送训，确认岗位后仍领原档',async()=>{
+    await setupShelter(scene(`sm.ui20261201=true;sm.view.state.season.points=60;`));
+    await drive(`sm.calls.some(call=>call.type==='claim_season')&&sm.calls.some(call=>call.type==='assign'&&call.roomId===93)`,'train and collect',180);
+    const calls=await evaluate('sm.calls');assert.ok(calls.findIndex(call=>call.type==='assign'&&call.roomId===93)<calls.findIndex(call=>call.type==='claim_season'));
+  });
+  const entryScene=(notice,quick)=>scene(`sm.quickAssign=${quick};sm.trainingEntryNotice=${JSON.stringify(notice)};
+    const person=sm.view.state.residents.find(p=>p.id===4);person.id=327;person.name='周北辰';person.trainingByStat={end:1};
+    for(const id of [5,6,7,327]){const candidate=sm.view.state.residents.find(p=>p.id===id);candidate.stats.cha=10;candidate.stats.end=9;}
+    localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({...${state},parentPreparation:{version:1,pairs:[{a:5,b:327,at:clock,target:10},{a:6,b:7,at:clock,target:10}]}}));
+    for(const id of [5,6,7])sm.view.state.residents.find(p=>p.id===id).stats.end=10;`);
+  for(const quick of [true,false])await t.test('十二月入训确认：耐力训练从100.0%开始，核对原居民后只送一次，快捷调岗='+quick,async()=>{
+    await setupShelter(entryScene(true,quick));
+    await drive(`document.querySelector('[role="alertdialog"] h2')?.textContent==='确认调动 #327 周北辰？'`,'original training dialog');
+    assert.equal(await evaluate(`document.querySelector('[role="alertdialog"] [id]').textContent`),'耐力训练从 100.0% 开始。');
+    await drive(`sm.view.state.residents.find(p=>p.id===327).roomId===92&&!${pending}`,'confirmed native training assignment',90);
+    assert.equal(await evaluate(`sm.calls.filter(call=>call.type==='assign'&&call.residentId===327&&call.roomId===92).length`),1);
+  });
+  for(const text of ['魅力训练从 100.0% 开始','耐力训练从 101.0% 开始','耐力训练从 100.0% 开始；消耗 1 瓶汽水'])await t.test('十二月入训确认：不接受不匹配的说明 '+text,async()=>{
+    await setupShelter(entryScene(text,true));
+    await drive(`document.querySelector('[role="alertdialog"] h2')?.textContent==='确认调动 #327 周北辰？'`,'original training dialog');
+    await drive(`!document.querySelector('[role="alertdialog"]')&&!${pending}`,'unexpected training notice cancelled',80);
+    assert.equal(await evaluate(`sm.calls.filter(call=>call.residentId===327).length`),0);
+  });
+  await t.test('十二月入训确认：重载后撤销十七分钟前未发送的327调岗，重新核对后只送一次',async()=>{
+    await setupShelter(entryScene(true,true));
+    await drive(`document.querySelector('[role="alertdialog"] h2')?.textContent==='确认调动 #327 周北辰？'`,'owned training preparation');
+    const previous=await evaluate(`(()=>{const original=${pending};original.at-=17*60000;localStorage.setItem('arkengine:auto-shelter:pending:v1',JSON.stringify(original));return original;})()`);
+    assert.equal(previous.lifecycle.phase,'prepared');assert.equal(await evaluate(`sm.calls.filter(c=>c.residentId===327).length`),0);
+    await reloadShelter();await drive(`sm.view.state.residents.find(p=>p.id===327).roomId===92&&!${pending}`,'old unsent entry replaced once',100);
+    assert.equal(await evaluate(`sm.calls.filter(c=>c.residentId===327&&c.roomId===92).length`),1);
+    assert.ok(await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.some(e=>e.type==='shelter-preparation-recovered'&&e.data.operation===${JSON.stringify(previous.id)})`));
+  });
+  await t.test('发展提速：缺魅力训练室时先实际建房，不让普通赛季奖励占先',async()=>{
+    await setupShelter(scene(`sm.ui20261201=true;sm.view.state.season.points=60;sm.view.state.rooms=sm.view.state.rooms.filter(room=>room.trainStat!=='cha');
+      const config=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));Object.assign(config,{build:true,dig:true,upgrade:true});localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(config));`));
+    await drive(`sm.calls.some(call=>call.type==='build'&&call.room==='training'&&call.trainStat==='cha')`,'funded training room starts',180);
+    const calls=await evaluate('sm.calls');const build=calls.findIndex(call=>call.type==='build'),reward=calls.findIndex(call=>call.type==='claim_season');assert.ok(reward<0||reward>build);
+  });
   await t.test('157生育接续：满属性原家庭先于闲置补岗，两人实际返回同一宿舍',async()=>{
     await setupShelter(scene(`const stored=JSON.parse(localStorage.getItem('arkengine:auto-shelter:schedule:v1'));
       stored.parentPreparation={version:1,pairs:[{a:8,b:9,at:clock,target:10}]};
@@ -89,26 +127,25 @@ export async function shelterParentPreparationTests({t,setupShelter,reloadShelte
     assert.equal(await evaluate(pending),null);
   });
   await t.test('父母预培养浏览器：两对分批训练、刷新保持、四人达标后实际开始生育安排',async()=>{
-    await setupShelter(scene());
+    await setupShelter(scene(`sm.confirmFamily=true;`));
     await drive(`${state}?.campaign.roles.some(r=>r.id===4&&r.preparation)&&!${pending}`,'first preparation receipt',180);
     const saved=await evaluate(`${state}.parentPreparation`),until=await evaluate(`${state}.campaign.roles.find(r=>r.id===4).until`);
     assert.deepEqual(saved.pairs.flatMap(f=>[f.a,f.b]),[4,5,6,7]);
     await evaluate('sm.view.state.residents.find(p=>p.id===4).training=.3;');await revisit();
-    await drive(`${state}?.campaign.roles.some(r=>r.id===6&&r.preparation)&&!${pending}`,'other family uses second seat',180);
+    await drive(`${state}?.campaign.roles.some(r=>r.id===5&&r.preparation)&&!${pending}`,'original partner uses second seat',180);
     assert.equal(await evaluate(`${state}.campaign.roles.find(r=>r.id===4).until`),until);
-    assert.equal(await evaluate(`sm.calls.some(c=>c.type==='assign'&&[5,7].includes(c.residentId)&&c.roomId===93)`),false);
+    assert.equal(await evaluate(`sm.calls.some(c=>c.type==='assign'&&[6,7].includes(c.residentId)&&c.roomId===93)`),false);
     assert.equal(await evaluate(`sm.calls.some(c=>c.type==='assign'&&[4,5,6,7].includes(c.residentId)&&[5,7].includes(c.roomId))`),false);
-    await evaluate(`for(const p of sm.view.state.residents.filter(p=>[4,6].includes(p.id))){p.stats.cha=10;p.training=0;}
-      clock+=12*3600000;sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;`);await revisit();
-    await drive(done,'first parents return before partner training',220);await revisit();
-    await drive(`${state}?.campaign.roles.some(r=>r.id===5&&r.preparation)&&!${pending}`,'first partner starts',180);
-    await drive(`${state}?.campaign.roles.some(r=>r.id===7&&r.preparation)&&!${pending}`,'second partner starts',180);
-    assert.deepEqual(await evaluate('sm.view.state.residents.filter(p=>[4,6].includes(p.id)).map(p=>p.roomId)'),[4,4]);
-    await evaluate(`for(const p of sm.view.state.residents.filter(p=>[5,7].includes(p.id))){p.stats.cha=10;p.training=0;}
-      clock+=12*3600000;sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;`);await revisit();
-    await drive(done,'all targets reached and return completed',220);await revisit();
-    await drive(`sm.calls.some(c=>c.type==='assign'&&[4,5,6,7].includes(c.residentId)&&[5,7].includes(c.roomId))`,
-      'prepared parents actually assigned to quarters',220);
+    await evaluate(`sm.view.state.rooms.find(room=>room.id===93).width=2;`);await revisit();
+    await drive(`[4,5,6,7].every(id=>${state}?.campaign.roles.some(r=>r.id===id&&r.preparation))&&!${pending}`,'both pairs use four confirmed seats',200);
+    assert.deepEqual(await evaluate('sm.view.state.residents.filter(p=>p.roomId===93).map(p=>p.id)'),[4,5,6,7]);
+    const checkpoint=await evaluate(`({view:sm.view,record:${state},clock})`);
+    const view=checkpoint.view;view.serverTime=checkpoint.clock+12*3600000;view.state.lastSettledAt=view.serverTime;
+    for(const person of view.state.residents.filter(p=>[4,5,6,7].includes(p.id))){person.stats.cha=10;person.training=0;}
+    await setupShelter(scene(`sm.confirmFamily=true;sm.view=${JSON.stringify(view)};clock=sm.view.serverTime;
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify(${JSON.stringify({...checkpoint.record,nextAt:0})}));`));
+    await drive(`[[4,5],[6,7]].some(([a,b])=>sm.view.state.residents.find(p=>p.id===a)?.romance?.partnerId===b&&sm.view.state.residents.find(p=>p.id===b)?.romance?.partnerId===a)`,
+      'prepared original spouses start romance in the fixture',220);
     const after=await evaluate(state),graduates=[...after.families,...(after.parentPreparation.ready||[])];
     for(const pair of saved.pairs)assert.ok(graduates.some(f=>f.a===pair.a&&f.b===pair.b));
     assert.ok(after.parentPreparation.pairs.every(f=>![4,5,6,7].includes(f.a)&&![4,5,6,7].includes(f.b)));

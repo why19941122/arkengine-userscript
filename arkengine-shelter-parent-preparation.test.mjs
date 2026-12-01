@@ -104,6 +104,44 @@ test('父母预培养：保存两对无亲缘候选，未达标不生育且刷�
   assert.deepEqual(plain(reloaded.context.shelterState.parentPreparation),saved);
 });
 
+test('发展提速：134人口可以预备五对，低供给时先排候选而不批准离岗',()=>{
+  const x=setupParentPreparation(source),s=x.f.view.state,adult=s.residents.find(person=>person.id===4);
+  x.context.shelterPopulationTarget=200;
+  for(let id=10;id<=134;id++)s.residents.push({...structuredClone(adult),id,name:`增员${id}`,roomId:null});
+  s.resources.water=0;x.api.update(x.m());
+  const cohort=plain(x.context.shelterState.parentPreparation);
+  assert.equal(cohort.pairs.length,5);assert.equal(new Set(cohort.pairs.flatMap(pair=>[pair.a,pair.b])).size,10);
+  assert.ok(x.api.validPreparation(cohort));assert.equal(training(x.schedule()).length,0);
+  x.tick();x.api.update(x.m());assert.deepEqual(plain(x.context.shelterState.parentPreparation),cohort);
+});
+
+test('发展提速：72人口有六个训练席时，三对依次到岗同时在训且不动生产工人',()=>{
+  const x=setupParentPreparation(source),s=x.f.view.state;x.context.shelterPopulationTarget=200;
+  for(let id=10;id<=72;id++)s.residents.push({...structuredClone(s.residents[3]),id,name:`增员${id}`,
+    roomId:id<=24?1+(id-10)%3:null,adultAt:id<=24?0:x.m().now+86400000});
+  for(const room of s.rooms.filter(room=>room.id<=3))Object.assign(room,{width:3,floor:room.id,col:2});
+  s.rooms.find(room=>room.id===5).col=5;s.rooms.find(room=>room.id===7).col=5;
+  Object.assign(s.rooms.find(room=>room.id===6),{floor:4,col:3});s.rooms.find(room=>room.id===93).width=3;
+  for(const person of s.residents)for(const stat of Object.keys(person.stats))person.stats[stat]=
+    person.id>=4&&person.id<=9?(stat==='cha'?9:10):8;
+  const workers=()=>s.residents.filter(person=>[1,2,3].includes(person.roomId)).map(person=>[person.id,person.roomId]);
+  const before=workers();for(let turn=0;turn<6;turn++){
+    const move=training(x.schedule())[0];assert.ok(move);assert.equal(move.room,93);x.apply(move);x.tick();
+  }
+  assert.deepEqual(s.residents.filter(person=>person.roomId===93).map(person=>person.id),[4,5,6,7,8,9]);
+  assert.deepEqual(workers(),before);assert.equal(training(x.schedule()).length,0);
+});
+
+test('发展提速：训练名单满时仍登记已满属性的新配偶，不能拆原配',()=>{
+  const x=setupParentPreparation(source),s=x.f.view.state;
+  x.context.shelterState.parentPreparation={version:1,pairs:[{a:4,b:5,target:10,at:1},{a:6,b:7,target:10,at:1}]};
+  for(const id of [10,11])s.residents.push({...structuredClone(s.residents[0]),id,name:`毕业${id}`,roomId:null});
+  x.api.update(x.m());const saved=plain(x.context.shelterState.parentPreparation);
+  assert.ok(saved.ready?.some(pair=>pair.a===10&&pair.b===11));assert.equal(saved.pairs.length,2);
+  assert.ok(x.api.pairAllowed(x.m(),s.residents.filter(person=>[10,11].includes(person.id)),saved));
+  assert.equal(x.api.pairAllowed(x.m(),s.residents.filter(person=>[4,10].includes(person.id)),saved),false);
+});
+
 test('父母预培养：无冷却也能训练，主配对同训，回执保留用途且不预留生产岗',()=>{
   const x=setupParentPreparation(source),first=training(x.schedule())[0];assert.ok(first);x.apply(first);
   assert.equal(x.api.valid(x.context.shelterState.campaign),true);
