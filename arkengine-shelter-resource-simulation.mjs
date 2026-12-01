@@ -19,7 +19,7 @@ export function createShelterResourceSimulation() {
     if(!s||!finite(view.serverTime)||!finite(s.lastSettledAt)||s.lastSettledAt>view.serverTime||
       !Array.isArray(s.rooms)||!Array.isArray(s.residents)||!Array.isArray(s.items)||!finite(s.stats?.collected)||
       !keys.every(k=>finite(s.resources?.[k])))throw Error('Incomplete resource simulation state');
-    if(s.rooms.some(r=>!multipliers[r.level]||![1,2,3].includes(r.width)||!finite(r.stored)||!finite(r.builtAt)||
+    if(s.rooms.some(r=>!multipliers[r.level]||!Number.isInteger(r.width)||r.width<1||r.width>(['door','elevator'].includes(r.type)?3:6)||!finite(r.stored)||!finite(r.builtAt)||
       !(r.upgradeAt===null||finite(r.upgradeAt)))||
       new Set(s.rooms.map(r=>r.id)).size!==s.rooms.length)throw Error('Invalid resource simulation rooms');
     for(const p of s.residents)if(!finite(p.adultAt)||!finite(p.xp)||!finite(p.happiness)||
@@ -45,7 +45,7 @@ export function createShelterResourceSimulation() {
     const s=view.state,home=s.residents.filter(p=>p.away===null&&p.deadAt===null);
     const mouths=home.reduce((n,p)=>n+(p.adultAt<=at?1:.5),0);
     return {power:s.rooms.filter(r=>r.builtAt<=at).reduce((n,r)=>n+(['door','elevator','power'].includes(r.type)?0:
-      (rules[r.type]?1:.5)*r.width*r.level),0),food:mouths,water:mouths};
+      (rules[r.type]||r.type==='sorter'?1:.5)*r.width*r.level),0),food:mouths,water:mouths};
   }
   function rate(view,room,at) {
     const s=view.state,rule=rules[room.type];
@@ -120,7 +120,7 @@ export function createShelterResourceSimulation() {
       for(const room of s.rooms) {
         const rule=rules[room.type];if(!rule)continue;
         const key=rule[1],batch=rule[3]*room.width*multipliers[room.level],possible=rate(view,room,at)/6;
-        let made=Math.min(possible,Math.max(0,4*batch-room.stored));
+        let made=Math.min(possible,Math.max(0,16*batch-room.stored));
         ledger.roomOverflow[key]+=possible-made;
         if(key==='parts'){
           const funded=Math.min(made,Math.max(0,s.resources.scrap-scrapFloor)/6);

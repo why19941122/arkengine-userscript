@@ -122,6 +122,27 @@ function scene(type='scrap') {
   const view={vaultNo:77,serverTime:now,progress:{level:1},switches:{frozen:false},state};
   return {room,state,view};
 }
+test('十二月读档：生产房与训练室支持一到六格，非法宽度仍拒绝',()=>{
+  for(const type of ['scrap','training'])for(const width of [1,3,4,5,6]){
+    const {room,view}=scene(type);room.width=width;const result=model(view);
+    assert.equal(result.demand.power,width*(type==='scrap'?1:.5));
+    assert.equal(result.rooms[0].batch,type==='scrap'?30*width:0);
+  }
+  for(const width of [0,7,1.5,'6']){const {room,view}=scene();room.width=width;assert.throws(()=>model(view),/room.width/);}
+});
+test('十二月读档：分拣站占用足额电力，不把随机产物当作库存或收入',()=>{
+  const {room,state,view}=scene('sorter');room.stored=400;room.width=5;room.level=2;
+  state.rooms.push({...room,id:2,type:'scrap',width:1,level:1,stored:30});
+  const result=model(view);assert.equal(result.demand.power,11);
+  assert.equal(Object.values(result.production).reduce((sum,n)=>sum+n,0),0);
+  assert.deepEqual({...future(result).totals},{scrap:30});
+  room.type='unknown-room';assert.throws(()=>model(view),/room.type/);
+});
+test('十二月读档：超过旧四批的已结算存量不会在复查时缩水',()=>{
+  const {room,state,view}=scene();room.stored=300;state.lastSettledAt=now-600000;
+  const result=model(view);assert.ok(result.rooms[0].stored>300);assert.equal(future(result).totals.scrap,300);
+  room.stored=480;assert.equal(model(view).rooms[0].stored,480);
+});
 test('避难所模型：产出按十分钟整步，不把连续九分钟算成一批',()=>{
   const {room,state}=scene();room.stored=29;state.lastSettledAt=now-599999;
   assert.equal(project(state,room,now,null,2100).stored,29);

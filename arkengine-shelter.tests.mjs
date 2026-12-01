@@ -8,6 +8,17 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
   const done = `location.pathname==='/activities/expedition' && ${state}?.nextAt>clock`;
   const waiting = `${done}&&${enabled}==='true'&&${pending}!==null&&${state}.pendingReadOnly===${pending}.id`;
   const quiet = `sm.tutorial=false;sm.dailyIncomplete=true;sm.achievementIncomplete=true;sm.view.state.rooms[0].stored=0;`;
+  await t.test('十二月实号阻塞：有六格房和分拣站仍能只收取确定的废料并确认原单',async()=>{
+    await setupShelter(quiet+`const room=sm.view.state.rooms[0];Object.assign(room,{width:6,floor:1,col:2,stored:180});sm.view.state.rooms.push({...room,id:2,width:1,floor:2,type:'sorter',stored:30});`);
+    await drive(`sm.calls.some(c=>c.type==='collect')&&${pending}===null`,'collect deterministic room and reconcile');
+    assert.deepEqual(await evaluate(`sm.calls.filter(c=>c.type.startsWith('collect')).map(c=>[c.type,c.roomId])`),[['collect',1]]);
+  });
+  await t.test('十二月实号阻塞：不认识的字段在日志标明位置，不写入也不放宽校验',async()=>{
+    await setupShelter(quiet+`sm.view.state.rooms[0].width=7;`);
+    await drive(`${state}?.note?.includes('room.width')`,'scheduled read-only with specific rejected field');
+    assert.deepEqual(await evaluate('sm.calls'),[]);assert.equal(await evaluate(pending),null);
+    assert.ok(await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.some(e=>e.type==='shelter-check'&&e.detail.includes('room.width'))`));
+  });
   await t.test('157未知窗口：长时间只读巡检，人工关闭后重新读取且只领取一次',async()=>{
     await setupShelter(`${quiet}sm.view.state.rooms[0].stored=30;
       const dialog=document.createElement('div');dialog.setAttribute('role','dialog');dialog.id='manual-dialog';
