@@ -39,6 +39,11 @@ export async function shelterParentPreparationTests({t,setupShelter,reloadShelte
     await drive(`!document.querySelector('[role="alertdialog"]')&&!${pending}`,'unexpected training notice cancelled',80);
     assert.equal(await evaluate(`sm.calls.filter(call=>call.residentId===327).length`),0);
   });
+  await t.test('十二月留存训练：零进度与其他属性保留的完整说明只确认一次',async()=>{
+    await setupShelter(entryScene('耐力训练从 0.0% 开始；其他属性的训练进度保留',true).replace('trainingByStat={end:1}','trainingByStat={end:0}'));
+    await drive(`sm.view.state.residents.find(p=>p.id===327).roomId===92&&!${pending}`,'training entry with retained progress',100);
+    assert.equal(await evaluate(`sm.calls.filter(c=>c.residentId===327&&c.roomId===92).length`),1);
+  });
   await t.test('十二月入训确认：重载后撤销十七分钟前未发送的327调岗，重新核对后只送一次',async()=>{
     await setupShelter(entryScene(true,true));
     await drive(`document.querySelector('[role="alertdialog"] h2')?.textContent==='确认调动 #327 周北辰？'`,'owned training preparation');
@@ -53,6 +58,27 @@ export async function shelterParentPreparationTests({t,setupShelter,reloadShelte
       const config=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));Object.assign(config,{build:true,dig:true,upgrade:true});localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(config));`));
     await drive(`sm.calls.some(call=>call.type==='build'&&call.room==='training'&&call.trainStat==='cha')`,'funded training room starts',180);
     const calls=await evaluate('sm.calls');const build=calls.findIndex(call=>call.type==='build'),reward=calls.findIndex(call=>call.type==='claim_season');assert.ok(reward<0||reward>build);
+  });
+  for(const training of [true,false])await t.test('废料仓压开工：第一笔发展操作是'+(training?'急需的魅力训练室':'实际缓解溢出的仓库')+'而非回收补岗',async()=>{
+    await setupShelter(scene(`sm.ui20261201=true;const s=sm.view.state;s.resources.scrap=8879;s.residents.find(p=>p.id===9).roomId=null;
+      if(${training})s.rooms=s.rooms.filter(r=>r.trainStat!=='cha');
+      const flags=JSON.parse(localStorage.getItem('arkengine:auto-shelter:campaign:v1'));Object.assign(flags,{training:${training},parentPreparation:${training}});localStorage.setItem('arkengine:auto-shelter:campaign:v1',JSON.stringify(flags));
+      const config=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));config.build=true;localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(config));`));
+    await drive(`sm.calls.some(c=>['build','upgrade','assign'].includes(c.type))`,'first development action',180);
+    const first=await evaluate(`sm.calls.find(c=>['build','upgrade','assign'].includes(c.type))`);
+    assert.equal(first.type,'build',JSON.stringify(first));assert.equal(first.room,training?'training':'storage');if(training)assert.equal(first.trainStat,'cha');
+  });
+  for(const affordable of [true,false])await t.test('仓压与归队同时发生：歧义小队不领取，'+(affordable?'仍实际开工':'保留量不够开工时仍实际补岗'),async()=>{
+    await setupShelter(scene(`sm.ui20261201=true;sm.modernQuestReturn=true;sm.duplicateQuestReturn=true;const s=sm.view.state;
+      s.resources.scrap=8840;s.residents.find(p=>p.id===9).roomId=null;s.residents.find(p=>p.id===8).away={kind:'quest'};
+      s.quests=[{id:91,questId:'w1',team:[8],status:'returning',returnAt:clock-1,snapshot:structuredClone(sm.view.env.quests[0])}];
+      const flags=JSON.parse(localStorage.getItem('arkengine:auto-shelter:campaign:v1'));Object.assign(flags,{quests:true,training:false,parentPreparation:false});localStorage.setItem('arkengine:auto-shelter:campaign:v1',JSON.stringify(flags));
+      const config=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));Object.assign(config,{build:true,scrapReserve:${affordable?100:8840}});localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(config));`));
+    await drive(`sm.calls.some(c=>['assign','build','upgrade'].includes(c.type))`,'independent development after ambiguous quest',150);
+    const calls=await evaluate('sm.calls');assert.ok(!calls.some(c=>c.type==='quest_claim'));
+    const first=calls.find(c=>['assign','build','upgrade'].includes(c.type));assert.equal(first.type,affordable?'build':'assign',JSON.stringify(first));
+    assert.equal(affordable?first.room:first.roomId,affordable?'storage':4);
+    assert.ok(await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.some(e=>e.type==='shelter-quest-claim-deferred'&&e.data.run===91)`));
   });
   await t.test('157生育接续：满属性原家庭先于闲置补岗，两人实际返回同一宿舍',async()=>{
     await setupShelter(scene(`const stored=JSON.parse(localStorage.getItem('arkengine:auto-shelter:schedule:v1'));

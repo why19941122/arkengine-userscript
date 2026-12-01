@@ -98,7 +98,8 @@ test('默认建设日志：分别保留规划目标与未选生产房，未规�
   assert.equal(check.production.type,'scrap');assert.ok(check.production.reasons.includes('电力不足'));
   assert.equal(fn(x,'shelterConstructionCheck')(m,null,null).status,'unavailable');
   const actual=x.plan(),real=fn(x,'shelterConstructionCheck')(actual.m,actual.development,actual.campaign);
-  assert.equal(real.materials.partsPerHour,actual.m.production.parts);assert.ok(Object.hasOwn(real.basis,'openFloors'));
+  assert.equal(real.materials.partsPerHour,actual.m.production.parts);assert.equal(real.materials.scrapCap,actual.m.caps.scrap);
+  assert.equal(real.materials.netScrapPerHour,actual.m.production.scrap-6*actual.m.production.parts);assert.ok(Object.hasOwn(real.basis,'openFloors'));
   assert.notEqual(real.productionStatus,'not-evaluated');
   const events=[],context={log:{add:(...args)=>events.push(args)},localStorage:{getItem:()=>null}};
   vm.runInNewContext(source.slice(source.indexOf('  function shelterCheckLog('),source.indexOf('  function shelterHandoffIdentity('))+';shelterCheckLog',context)('检查',{constructionCheck:check,developmentNext:plan.next});
@@ -232,6 +233,22 @@ test('批准策略：普通资源满仓且储备足够，不为继续囤积扩�
   const x=setup(),m=x.m();for(const k of ['food','water','power'])x.f.view.state.resources[k]=m.caps[k];
   const plan=x.api.development(x.m(),200,x.schedule(),null);
   assert.equal(plan.candidates.some(c=>c.type==='storage'&&c.storageDemand),false);
+});
+
+test('废料仓压：仅升级开启时可升仓；净增、在建仓容、供给、额度及原单不可绕过',()=>{
+  const x=setup(),s=x.f.view.state,room=s.rooms.find(r=>r.type==='storage');room.level=2;
+  x.f.campaign.training=false;x.f.campaign.parentPreparation=false;s.residents[8].roomId=null;
+  s.resources.scrap=x.m().caps.scrap-1;const m=x.m();
+  const policy={...x.f.construction,build:false,upgrade:true,budgetMode:'daily',pending:false};
+  const plan=(model,extra={})=>x.api.development(model,200,{enabled:true,projects:[],constructionPolicy:{...policy,...extra}},null);
+  const pressure=p=>p.candidates.filter(c=>c.storageDemand?.scrapPressure);
+  assert.equal(plan(m).next.project?.kind,'upgrade');assert.equal(plan(m).next.project?.id,room.id);
+  for(const extra of [{pending:true},{upgrade:false},{scrapLimit:1},{scrapReserve:s.resources.scrap}])assert.equal(pressure(plan(m,extra)).length,0);
+  assert.equal(pressure(plan({...m,production:{...m.production,parts:m.production.scrap/6+1}})).length,0);
+  assert.equal(pressure(plan({...m,production:{...m.production,scrap:.25,parts:0}})).length,0);
+  assert.equal(pressure(plan({...m,production:{...m.production,food:0}})).length,0);
+  s.resources.scrap=Math.floor(m.caps.scrap*.94);assert.equal(pressure(plan(x.m())).length,0);
+  s.resources.scrap=m.caps.scrap-1;room.upgradeAt=m.now+3600000;assert.equal(pressure(plan(x.m())).length,0);
 });
 
 test('批准策略：可用其他宿舍接续旧家庭，不改已有感情或待产家庭',()=>{

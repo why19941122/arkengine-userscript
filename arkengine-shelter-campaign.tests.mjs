@@ -5000,6 +5000,15 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await reloadShelter();await pulse(await evaluate(`Math.max(1000,${state}.nextAt-clock+1000)`));await drive(done,'weekly attempt survives reload');
     assert.equal(await evaluate('sm.calls.length'),2);
   });
+  for(const variant of ['完成','失败','冲突','重复','旧版'])await t.test('十二月归队：核对新徽标、队员与领取，同轮仍实际补岗 '+variant,async()=>{
+    await setupShelter(scene({quests:true},`sm.ui20261109=true;sm.modernQuestReturn=${variant!=='旧版'};sm.questInTransit=${variant==='冲突'};sm.duplicateQuestReturn=${variant==='重复'};
+      localStorage.setItem('arkengine:auto-shelter:staff:v1','production');s.resources.water=0;
+      s.residents[2].roomId=null;s.residents[5].away={kind:'quest'};
+      s.quests=[{id:91,questId:'w1',team:[6],status:'${variant==='失败'?'failed':'returning'}',returnAt:clock-1,snapshot:structuredClone(sm.view.env.quests[0])}];`));
+    await drive(`sm.calls.some(c=>c.type==='assign'&&c.roomId===3)`,'visible water production slot filled despite returned squad',100);
+    const claims=await evaluate(`sm.calls.filter(c=>c.type==='quest_claim').map(c=>c.runId)`);
+    assert.deepEqual(claims,['完成','失败','旧版'].includes(variant)?[91]:[]);
+  });
   await t.test('综合调度浏览器：医疗用针、值班和保留量同时生效',async()=>{
     await setupShelter(scene({medical:true},`s.residents[4].hp=30;s.rooms.push({id:30,type:'medbay',floor:3,col:2,width:1,level:1,builtAt:0,stored:0,upgradeAt:null,incident:null,unpowered:false});`));
     await drive(done,'heal then staff medical');const calls=await evaluate('sm.calls');

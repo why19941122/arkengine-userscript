@@ -380,7 +380,9 @@ window.renderShelter=()=>{
    }
    const quests=document.createElement('section');quests.innerHTML='<h2>本周废土任务</h2>';
    const runs=document.createElement('ul');quests.append(runs);
-   for(const q of s.quests||[]){const row=document.createElement('li');row.innerHTML='<p>'+(q.snapshot?.title||'任务')+' · '+(q.team||[]).map(id=>residentName(s.residents.find(p=>p.id===id))).join('、')+'</p><p>'+(q.status==='failed'?'失败':'完成')+'了，小队已回家</p>';runs.append(row);button(row,'领取',{type:'quest_claim',runId:q.id},!Number.isFinite(q.returnAt)||q.returnAt>clock);}
+   for(const q of s.quests||[]){const row=document.createElement('li'),title=(q.snapshot?.title||'任务')+' · '+(q.team||[]).map(id=>residentName(s.residents.find(p=>p.id===id))).join('、'),result=q.status==='failed'?'失败':'完成';
+     row.innerHTML=sm.modernQuestReturn?'<div><p>'+title+'</p><span>'+result+'，'+(sm.questInTransit?'返程中':'已回家')+'</span></div><p>已到家，可领取</p>':'<p>'+title+'</p><p>'+result+'了，小队已回家</p>';
+     runs.append(row);button(row,'领取',{type:'quest_claim',runId:q.id},!Number.isFinite(q.returnAt)||q.returnAt>clock);if(sm.duplicateQuestReturn)runs.append(row.cloneNode(true));}
    const field=document.createElement('fieldset');field.innerHTML='<legend>选择小队（0/3） · 小队战力0</legend>';quests.append(field);sm.questTeam??=[];
    field.querySelector('legend').textContent='选择小队（'+sm.questTeam.length+'/3） · 小队战力0';
    for(const p of fixturePage(people,'questPage')){const label=document.createElement('label');label.textContent=residentName(p)+' '+Math.min(50,1+Math.floor(Math.sqrt(p.xp/3)))+'级 · 战力 99';const input=document.createElement('input');input.type='checkbox';input.checked=sm.questTeam.includes(p.id);input.disabled=!input.checked&&sm.questTeam.length>=3;input.onchange=()=>{sm.questTeam=input.checked?[...sm.questTeam,p.id]:sm.questTeam.filter(id=>id!==p.id);field.querySelector('legend').textContent='选择小队（'+sm.questTeam.length+'/3） · 小队战力0';if(sm.ui20261109)renderShelter();};label.prepend(input);field.append(label);}
