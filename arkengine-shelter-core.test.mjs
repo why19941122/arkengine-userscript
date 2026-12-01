@@ -913,7 +913,11 @@ test('周期奖励证明：仅原动作、目标、周期及成功状态同时�
       [200,{...request,action:{...request.action,[daily?'index':'tier']:target+1}},body],
       [200,request,{view:{...view,vaultNo:88}}],[200,request,{view:{...view,serverTime:now-3000}}]])
       assert.equal(rewardProof(p,status,r,b),null);
-    if(!daily)assert.equal(rewardProof(p,200,{...request,action:{...request.action,premium:true}},body),null);
+    if(!daily){
+      assert.deepEqual(rewardProof(p,200,{...request,action:{...request.action,onlyIfFits:true}},body),saved);
+      for(const extra of [{premium:true},{onlyIfFits:false},{onlyIfFits:1},{onlyIfFits:true,extra:1},{onlyIfFits:true,premium:true}])
+        assert.equal(rewardProof(p,200,{...request,action:{...request.action,...extra}},body),null);
+    }else assert.equal(rewardProof(p,200,{...request,action:{...request.action,onlyIfFits:true}},body),null);
     view.state[kind][daily?'day':'month']=daily?'2026-11-04':'2026-12';
     assert.equal(rewardProof(p,200,request,body),null,'same target in another period cannot prove the original');
     view.state[kind][daily?'day':'month']=daily?p.before.day:p.before.month;

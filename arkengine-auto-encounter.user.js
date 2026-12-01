@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ark Engine 自动奇遇、秘境、远征与农场
 // @namespace    local.arkengine.auto-encounter
-// @version      1.17.162
+// @version      1.17.163
 // @updateURL    https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.meta.js
 // @downloadURL  https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js
 // @description  单页挂机：奇遇、秘境、远征、农场、避难所与股市按预约统一调度，保留原请求与七日本地日志。
@@ -1728,7 +1728,7 @@
     }
     return result;
   }
-  const SCRIPT_VERSION = '1.17.162';
+  const SCRIPT_VERSION = '1.17.163';
   function setPanelProperty(element,key,value) {
     if(element[key]!==value)element[key]=value;
   }
@@ -5665,9 +5665,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const blocked=Boolean(shelterPending&&!shelterWorkConfirm&&!shelterWork&&Date.now()-shelterPendingWaitStart(shelterPending)>=30000);
     setPanelProperty(shelterBlocker,'hidden',!blocked);
     if(blocked){
-      const p=shelterPending,who=p.kind==='assign'?`#${p.targets[0]} 调岗`:`${p.kind} 原操作`;
+      const p=shelterPending,who=p.kind==='assign'?`#${p.targets[0]} 调岗`:p.kind==='season'?'免费赛季领奖':`${p.kind} 原操作`;
       setPanelText(shelterBlockerText,`避难所已被旧${who}阻塞 ${Math.floor((Date.now()-shelterPendingWaitStart(p))/60000)} 分钟，生产调岗、配对和建设未执行。`+
-        (recoverable?'原记录缺少发送凭据；确认原弹窗已取消、未执行后，可在下方解除等待。':'原结果仍待核对，保留记录以免重复执行。')+
+        (p.kind==='season'&&p.lifecycle?.phase==='prepared'?'领奖仍在发送前准备阶段；刷新游戏页并开启避难所后，会撤销旧准备，按当前档位重新检查。':recoverable?'原记录缺少发送凭据；确认原弹窗已取消、未执行后，可在下方解除等待。':'原结果仍待核对，保留记录以免重复执行。')+
         (!enabled?'总开关也处于暂停。':'')+(!shelterEnabled?'避难所已暂停，开启后才会重新核对岗位。':''));
     }
     setPanelProperty(shelterFields['cancel-old-assignment'],'hidden',!recoverable||!blocked);
@@ -10487,13 +10487,18 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       !p.before.rooms.every(r=>after.state.rooms.some(x=>x.id===r.id&&x.stored<r.stored)))return null;
     return {key:request.idempotencyKey,vaultNo:p.vaultNo,collected:after.state.stats.collected,at:after.now};
   }
+  function shelterFreeSeasonAction(action,tier) {
+    if(!Number.isSafeInteger(tier)||tier<1||tier>40||action?.type!=='claim_season'||action.tier!==tier||action.premium!==false)return false;
+    const fields=Object.keys(action).length;
+    return fields===3||fields===4&&action.onlyIfFits===true;
+  }
   function shelterRewardProof(p,status,request,body) {
     if(!['daily','season'].includes(p.kind)||!Number.isInteger(status)||status<200||status>=300||body?.code==='retry'||
       body?.view?.vaultNo!==p.vaultNo||typeof request?.idempotencyKey!=='string'||!/^[A-Za-z0-9-]{8,64}$/.test(request.idempotencyKey))return null;
     const daily=p.kind==='daily',action=request.action,target=daily?action?.index:action?.tier,
       period=daily?p.before.day:p.before.month;
-    if(!action||Object.keys(action).length!==(daily?2:3)||action.type!==(daily?'claim_objective':'claim_season')||
-      !daily&&action.premium!==false||!Number.isSafeInteger(target)||target<(daily?0:1)||!p.targets.includes(target))return null;
+    if(!Number.isSafeInteger(target)||target<(daily?0:1)||!p.targets.includes(target)||
+      !(daily?action.type==='claim_objective'&&Object.keys(action).length===2:shelterFreeSeasonAction(action,target)))return null;
     let after;try{after=shelterModel(body.view);}catch{return null;}
     const state=after.state[p.kind],claimed=daily?state.claimed:state.claimedFree;
     if(after.now<(p.before.serverTime??0)||state[daily?'day':'month']!==period||!claimed.includes(target))return null;
@@ -12794,7 +12799,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         {tab:label,found:Boolean(tab),visible:visible(tab),usable:usable(tab)});
     }
     if(Date.now()-shelterUiWait.at>=15000){
-      if(['目标','图鉴','排行','商队'].includes(label)){
+      if(['目标','图鉴','排行','商队'].includes(label)||label==='居民'&&!shelterPending&&!shelterWorkConfirm&&!shelterWork?.openedAt&&!shelterWork?.submitted){
         shelterUiSkipped.add(label);shelterUiWait=null;
         log.add('shelter-ui-deferred',`“${label}”页签不可用，本轮继续其他任务，下次访问重查`,{tab:label});
       }else finishShelter(m,`避难所“${label}”页签持续15秒未就绪，保留任务，稍后再检查`);
@@ -12802,11 +12807,14 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     else say(`等待避难所“${label}”页签加载，出现后继续本轮检查`);
     return null;
   }
+  function shelterSeasonTiers(season) {
+    return Array.from({length:Math.min(40,Math.floor(season.points/60))},(_,index)=>index+1);
+  }
   function shelterRewardTabDue(stage,m,tab) {
     const badge = textOf(tab).match(/(\d+)$/);
     if (stage === 2) return Boolean(badge && +badge[1] > 0);
     const season = m.state.season;
-    const tiers = Array.from({length:Math.min(30,Math.floor(season.points/60))},(_,i)=>i+1);
+    const tiers = shelterSeasonTiers(season);
     if (tiers.some(t => !season.claimedFree.includes(t))) return true;
     if (m.state.daily.claimed.length >= 3) return false;
     // 网站目标角标也包含通行证档，不能为不处理的付费奖励反复切页。
@@ -14793,6 +14801,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     return e;
   }
   function shelterWorkStep(m,dialogs,employmentPlan=null,execution=null) {
+    if(!shelterWork&&shelterUiSkipped.has('居民'))return false;
     const plan=execution?null:employmentPlan||shelterCampaignSchedule(m),
       idleJob=!execution&&(!shelterWork||shelterWork.idleEmployment)?shelterIdleEmploymentChoice(m,plan):null;
     if(plan?.familySupplyPlanning&&!idleJob){say('避难所：等待后台家庭供给复核，保留当前居民窗口');return true;}
@@ -14885,6 +14894,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       return true;
     }
     const tab = shelterReadyTab(m,'居民');
+    if(!tab&&shelterUiSkipped.has('居民')){
+      shelterWork=null;shelterStaffNote='居民页签未就绪，本轮保留岗位和配对，下次访问再查';return false;
+    }
     if (!tab) return true;
     if (tab.getAttribute('aria-selected') !== 'true') {
       offer('shelter:staff-tab','打开居民页安排生产',() => tab.click()); return true;
@@ -15417,6 +15429,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
   }
   function shelterActionMatches(action,expected) {
+    if(expected?.type==='claim_season'&&expected.premium===false)return shelterFreeSeasonAction(action,expected.tier);
     if(!action||!expected||Object.keys(action).length!==Object.keys(expected).length)return false;
     return Object.entries(expected).every(([k,v])=>k==='team'?Array.isArray(action[k])&&action[k].length===v.length&&
       [...action[k]].sort((a,b)=>a-b).every((id,i)=>id===[...v].sort((a,b)=>a-b)[i]):action[k]===v);
@@ -15546,9 +15559,13 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           kind==='rescue'&&(!shelterDefenseEnabled(shelterCampaign)||shelterRescueWork?.manual||shelterRescueWork?.room!==targets[0])||
           kind==='equip'&&!campaign&&(!shelterGear||shelterStaffMode==='off')||campaign&&!shelterCampaignAllowed(campaign)||
           construction&&(!shelterConstruction[kind]||Date.now()<shelterExploreManualUntil||shelterBuildWork?.cancelled))||
-          !objectState(body)||Object.keys(body).length!==2||!/^[A-Za-z0-9-]{8,64}$/.test(body?.idempotencyKey||'')||!objectState(action)||!expected||
-          !shelterActionMatches(action,expected))
+          !objectState(body)||Object.keys(body).length!==2||!/^[A-Za-z0-9-]{8,64}$/.test(body?.idempotencyKey||'')||!objectState(action)||!expected)
           throw Error('避难所请求与原动作或目标不一致');
+        if(!shelterActionMatches(action,expected)){
+          if(kind==='season'&&Object.entries(expected).every(([key,value])=>action[key]===value)&&Object.keys(action).length>3)
+            throw Object.assign(Error('免费赛季领奖字段变化'),{code:'shelter-season-shape'});
+          throw Error('避难所请求与原动作或目标不一致');
+        }
         if(!shelterRewardPeriodCurrent(kind,m.now,readAt))
           throw Object.assign(Error(periodNote),{code:'shelter-period-changed'});
         if(kind==='revive'&&(!shelterCampaign.medical||!shelterRevivalChoice(
@@ -15584,6 +15601,14 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         capture.end();
         if(getPending()?.id!==id){
           log.add('shelter-request-obsolete','旧页面原请求已失去归属，阻止发送且不改写新操作',{kind});schedule();return;
+        }
+        if(error?.code==='shelter-season-shape'&&(submitted?capture.current():getPending()?.lifecycle?.phase==='prepared')){
+          try{
+            persist(submitted?{...getPending(),targets:targets.slice(0,submitted)}:null);
+            shelterUiSkipped.add('免费赛季档');cancelShelterRead();
+            log.add('shelter-season-deferred','免费赛季领奖字段变化，未发送档位留待下次，已发送档位仍按原单核对',{kind,sent:submitted,deferred:targets.length-submitted});schedule();
+          }catch(error){if(!shelterRetryChange(error))pauseShelter('未能保存赛季批次的发送范围，请核对记录');}
+          return;
         }
         if(error?.code==='shelter-confirmation-changed'&&!submitted&&getPending()?.lifecycle?.phase==='prepared'){
           try{
@@ -16165,7 +16190,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if (dialogs.length) return;
     const defensePlan=shelterCampaignSchedule(m);
     if(defensePlan.defense?.busy){
-      if(defensePlan.choice&&!shelterStaffHold&&!shelterCampaignHeld){schedule();return;}
+      if(defensePlan.choice&&!shelterStaffHold&&!shelterCampaignHeld&&!shelterUiSkipped.has('居民')){schedule();return;}
       finishShelter(m,'防守尚未结束：暂无可提交动作，等待巡检复核；新事件或人员变化提前检查');return;
     }
     if(shelterRewardStep(m))return;
@@ -16208,14 +16233,15 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         }
       }
       const free = locator.pick([...document.querySelectorAll('button')].filter(b=>/^领取免费档\s*\(\d+\)$/.test(textOf(b))));
-      const tiers = Array.from({length:Math.min(30,Math.floor(m.state.season.points/60))},(_,i)=>i+1).filter(i=>!m.state.season.claimedFree.includes(i));
+      const tiers = shelterSeasonTiers(m.state.season).filter(tier=>!m.state.season.claimedFree.includes(tier));
       const reward = {scrap:0,parts:0}; let items = 0;
       for (const tier of tiers) {
-        if (tier%10===0) reward.scrap+=200*tier;
+        if (tier>30) { reward.scrap+=150;reward.parts+=3; }
+        else if (tier%10===0) reward.scrap+=200*tier;
         else if (tier%5===0) items++;
         else { reward.scrap+=60*tier; reward.parts+=Math.ceil(tier/4); }
       }
-      if (tiers.length && usable(free) && +textOf(free).match(/\((\d+)\)/)[1]===tiers.length && shelterFits(m,reward,items)) {
+      if (!shelterUiSkipped.has('免费赛季档') && tiers.length && usable(free) && +textOf(free).match(/\((\d+)\)/)[1]===tiers.length && shelterFits(m,reward,items)) {
         shelterSubmit(free,'season',tiers,m,'领取避难所已达成的免费赛季档'); return true;
       }
     } else {

@@ -13,6 +13,14 @@ export async function shelterRevivalTests({t,setupShelter,reloadShelter,evaluate
     localStorage.setItem('arkengine:auto-shelter:staff:v1','off');
     localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:false,upgrade:false,dig:false,
       budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:5}));`;
+  await t.test('十二月居民页签：不可见时不碰居民，同轮收产出，下一次可见后再救回',async()=>{
+    await setupShelter(scene+`sm.view.state.rooms[0].stored=30;sm.hideResidentTab=true;const originalRender=renderShelter;
+      window.renderShelter=()=>{originalRender();if(sm.hideResidentTab)[...document.querySelectorAll('[role="tablist"] button')].find(b=>b.textContent.startsWith('居民')).hidden=true;};`);
+    await drive(done,'hidden resident tab does not cost an entire visit');
+    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['collect_all']);assert.equal(await evaluate(pending),null);
+    await pulse(1000);await evaluate(`sm.hideResidentTab=false;document.getElementById('ark-auto-expedition').shadowRoot.getElementById('shelter-check').click()`);
+    await drive(`${calls}.length===1&&${pending}===null`,'revive on next visit');
+  });
   await t.test('废料救回浏览器：原生救回仅扣一次，刷新不重发并保存费用',async()=>{
     await setupShelter(scene);await drive(done,'revival complete');
     assert.equal(await evaluate(`${calls}.length`),1);assert.equal(await evaluate('sm.view.state.residents[0].deadAt'),null);

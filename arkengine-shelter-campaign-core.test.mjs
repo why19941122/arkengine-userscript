@@ -137,6 +137,8 @@ test('手动收入前证据：缺少原状态、原房无整批、已领取奖�
   request.action={type:'claim_objective',index:0};assert.ok(api.manualIncome(api.model(view),request));
   view.state.daily.claimed=[0];assert.equal(api.manualIncome(api.model(view),request),null);
   request.action={type:'claim_season',tier:1,premium:true};assert.equal(api.manualIncome(api.model(view),request),null);
+  request.action={type:'claim_season',tier:1,premium:false,onlyIfFits:true};assert.equal(api.manualIncome(api.model(view),request).targets[0],1);
+  request.action.onlyIfFits=false;assert.equal(api.manualIncome(api.model(view),request),null);
   request.action={type:'upgrade',roomId:1};assert.equal(api.manualIncome(api.model(view),request),null);
 });
 test('收入统计核心：只解析原领取回执，支持数字顺序与千分位，不拿错误或预估金额入账',()=>{

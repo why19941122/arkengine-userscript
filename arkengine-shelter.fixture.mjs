@@ -174,7 +174,8 @@ window.fetch=async (url,options)=>{
    }
    else if(a.type==='claim_season'){
      if(a.premium)throw Error('不应领取付费档');s.season.claimedFree.push(a.tier);
-     if(a.tier%10===0)s.resources.scrap+=200*a.tier;
+     if(sm.ui20261201&&a.tier>30){s.resources.scrap+=150;s.resources.parts+=3;}
+     else if(a.tier%10===0)s.resources.scrap+=200*a.tier;
      else if(a.tier%5===0)s.items.push({id:100+a.tier});
      else{s.resources.scrap+=60*a.tier;s.resources.parts+=Math.ceil(a.tier/4);}
    } else if(a.type==='claim_achievement'){s.achievements.push(a.id);s.resources.scrap+=100;}
@@ -431,9 +432,9 @@ window.renderShelter=()=>{
        !s.residents.some(p=>p.away===null&&p.deadAt===null&&p.adultAt<=clock&&p.hp>=.5*Math.round(100+Math.min(49,Math.floor(Math.sqrt(p.xp/3)))*(2+.5*p.stats.end)));
      button(daily,'安全巡检',{type:'safety_inspection'},disabled);
    }content.append(daily);
-   const tiers=Array.from({length:Math.min(30,Math.floor(s.season.points/(sm.ui20261109?60:150)))},(_,i)=>i+1).filter(i=>!s.season.claimedFree.includes(i));
+   const tiers=Array.from({length:Math.min(sm.ui20261201?40:30,Math.floor(s.season.points/(sm.ui20261109?60:150)))},(_,i)=>i+1).filter(i=>!s.season.claimedFree.includes(i));
    const free=button(content,'领取免费档（'+tiers.length+'）',{type:'unused'},!tiers.length);
-   free.onclick=async()=>{for(const tier of tiers)if(!await shelterAct({type:'claim_season',tier,premium:false}))break;};
+   free.onclick=async()=>{for(const tier of tiers)if(!await shelterAct({type:'claim_season',tier,premium:false,...(sm.ui20261201?{onlyIfFits:true}:{})}))break;};
    button(content,'解锁通行证',{type:'buy_season_premium'});button(content,'领取通行证档（1）',{type:'claim_season',tier:1,premium:true});
  } else if(sm.tab==='商队'){
    const root=document.createElement('section');root.innerHTML='<h2>今日商队</h2><ul></ul>';

@@ -8,6 +8,45 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
   const done = `location.pathname==='/activities/expedition' && ${state}?.nextAt>clock`;
   const waiting = `${done}&&${enabled}==='true'&&${pending}!==null&&${state}.pendingReadOnly===${pending}.id`;
   const quiet = `sm.tutorial=false;sm.dailyIncomplete=true;sm.achievementIncomplete=true;sm.view.state.rooms[0].stored=0;`;
+  await t.test('十二月赛季阻塞：旧页未发送准备保持暂停，开启后只领一次并继续后续任务',async()=>{
+    await setupShelter(`${quiet}sm.ui20261109=true;sm.ui20261201=true;sm.view.state.season.points=120;sm.achievementIncomplete=false;
+      localStorage.setItem('arkengine:auto-shelter:enabled:v1','false');
+      localStorage.setItem('arkengine:auto-shelter:pending:v1',JSON.stringify({id:'old-prepared',at:clock-480000,kind:'season',targets:[1],vaultNo:77,
+        lifecycle:{version:1,phase:'prepared',page:'previous-page'},before:{collected:0,serverTime:clock-480000,day:sm.view.state.daily.day,month:sm.view.state.season.month}}));`);
+    await pulse(2000);assert.equal(await evaluate(enabled),'false');assert.deepEqual(await evaluate('sm.calls'),[]);
+    assert.equal(await evaluate(`${pending}.id`),'old-prepared');
+    await evaluate(`${panel}.getElementById('shelter-toggle').click()`);await drive(done,'resume old preparation and finish current visit');
+    assert.equal(await evaluate(enabled),'true');assert.equal(await evaluate(pending),null);
+    assert.deepEqual(await evaluate(`sm.calls.filter(c=>c.type==='claim_season').map(c=>[c.tier,c.premium,c.onlyIfFits])`),[[1,false,true],[2,false,true]]);
+    assert.ok(await evaluate(`sm.calls.some(c=>c.type==='claim_achievement')`));
+    const events=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.map(e=>[e.type,e.data?.kind])`);
+    assert.equal(events.filter(([type,kind])=>type==='shelter-income'&&kind==='season').length,2);
+    assert.equal(events.filter(([type,kind])=>type==='shelter-preparation-recovered'&&kind==='season').length,1);
+  });
+  await t.test('十二月赛季阻塞：首档出现未知附加字段时不传输，不记收入，同轮继续其他奖励',async()=>{
+    await setupShelter(`${quiet}sm.ui20261109=true;sm.ui20261201=true;sm.view.state.season.points=60;sm.achievementIncomplete=false;sm.seasonAttempts=0;
+      window.shelterTransport=(url,options)=>{const body=JSON.parse(options.body);if(body.action.type==='claim_season'){sm.seasonAttempts++;body.action.extra=true;}
+        return fetch(url,{...options,body:JSON.stringify(body)});};`);
+    await drive(done,'unrecognized free reward deferred');assert.equal(await evaluate(enabled),'true');assert.equal(await evaluate(pending),null);
+    assert.equal(await evaluate('sm.seasonAttempts'),1);assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['claim_achievement']);
+    assert.equal(await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>e.type==='shelter-income'&&e.data.kind==='season').length`),0);
+  });
+  await t.test('十二月赛季阻塞：后续档字段变化，仅确认已送首档，不重试后续档',async()=>{
+    await setupShelter(`${quiet}sm.ui20261109=true;sm.ui20261201=true;sm.view.state.season.points=180;sm.achievementIncomplete=false;
+      window.shelterTransport=(url,options)=>{const body=JSON.parse(options.body);if(body.action.tier===2)body.action.onlyIfFits=false;
+        return fetch(url,{...options,body:JSON.stringify(body)});};`);
+    await drive(done,'only the sent prefix is reconciled');assert.equal(await evaluate(enabled),'true');assert.equal(await evaluate(pending),null);
+    assert.deepEqual(await evaluate(`sm.calls.map(c=>[c.type,c.tier??0])`),[['claim_season',1],['claim_achievement',0]]);
+    const events=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>e.data?.kind==='season')`);
+    assert.equal(events.filter(e=>e.type==='shelter-income').length,1);
+    assert.deepEqual(events.find(e=>e.type==='shelter-confirmed').data.targets,[1]);
+  });
+  await t.test('十二月赛季阻塞：超过三十档只领当前可放下的整批，不漏认第四十档',async()=>{
+    await setupShelter(`${quiet}sm.ui20261109=true;sm.ui20261201=true;sm.view.state.season.points=2400;
+      sm.view.state.season.claimedFree=Array.from({length:40},(_,index)=>index+1).filter(tier=>tier!==31&&tier!==40);`);
+    await drive(done,'claim extended tiers');assert.deepEqual(await evaluate(`sm.calls.map(c=>c.tier)`),[31,40]);
+    assert.equal(await evaluate(pending),null);
+  });
   await t.test('十二月实号阻塞：有六格房和分拣站仍能只收取确定的废料并确认原单',async()=>{
     await setupShelter(quiet+`const room=sm.view.state.rooms[0];Object.assign(room,{width:6,floor:1,col:2,stored:180});sm.view.state.rooms.push({...room,id:2,width:1,floor:2,type:'sorter',stored:30});`);
     await drive(`sm.calls.some(c=>c.type==='collect')&&${pending}===null`,'collect deterministic room and reconcile');
@@ -455,7 +494,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     }
   });
   await t.test('避难所页签等待：持续缺失只等十五秒，记录未检查产出并返回远征，不连续请求',async()=>{
-    await setupShelter(`${quiet}sm.view.state.rooms[0].stored=30;${lateTab('避难所')}`);
+    await setupShelter(`${quiet}localStorage.setItem('arkengine:auto-shelter:diagnostics:v1','true');sm.view.state.rooms[0].stored=30;${lateTab('避难所')}`);
     await until(async()=>/等待避难所.*页签/.test(await expStatus()),'initial missing tab');
     await pulse(16000);await drive(done,'bounded tab wait');
     assert.equal(await evaluate(enabled),'true');assert.deepEqual(await evaluate('sm.calls'),[]);
@@ -717,7 +756,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     for(const kind of ['daily','season']){
       // Hold the post-submit GET explicitly so the intended pending receipt
       // survives until reload, regardless of how promptly confirmation runs.
-      await setupShelter(`${quiet}${kind==='daily'?`sm.dailyIncomplete=false;sm.view.state.daily.claimed=[1,2];`:`sm.view.state.season.points=120;`}
+      await setupShelter(`${quiet}${kind==='daily'?`sm.dailyIncomplete=false;sm.view.state.daily.claimed=[1,2];`:`sm.ui20261109=true;sm.ui20261201=true;sm.view.state.season.points=120;`}
         const read=window.fetch;window.fetch=(url,options)=>url==='/api/shelter'&&sm.calls.length?
           new Promise(()=>{}):read(url,options);`);
       await drive(`sm.calls.filter(c=>c.type==='${kind==='daily'?'claim_objective':'claim_season'}').length===${kind==='daily'?1:2}`,'original periodic rewards sent');
@@ -949,14 +988,16 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     assert.equal(await evaluate('sm.calls[3].type'),'claim_tutorial');assert.equal(await evaluate(pending),null);
   });
   await t.test('避难所批次绑定：部分失败结束捕获，人工处理后原记录只核对，不重放已领取档',async()=>{
-    await setupShelter(`${quiet}sm.ui20261109=true;sm.view.state.season.points=120;sm.mode='partial';`);
-    await drive(waiting,'partial batch waits without replay');
+    await setupShelter(`${quiet}sm.ui20261109=true;sm.ui20261201=true;sm.view.state.season.points=120;sm.mode='partial';`);
+    const arrived=`location.pathname==='/activities/expedition'&&!sessionStorage.getItem('arkengine:auto-expedition:navigation:v1')`;
+    await drive(`${waiting}&&${arrived}`,'partial batch waits without replay');
     const original=await evaluate(pending);
     assert.deepEqual(await evaluate('sm.calls.map(c=>c.tier)'),[1,2]);
     await pulse();await evaluate(`document.querySelector('a[href="/shelter"]').click();`);
     await evaluate(`sm.mode='success';void shelterAct({type:'claim_season',tier:2,premium:false});`);
     await until(()=>evaluate('sm.calls.length===3&&!sm.busy'),'manual remaining tier');
     assert.equal(await evaluate(`${pending}.id`),original.id);
+    await drive(arrived,'return acknowledged before advancing five minutes');
     await pulse(await evaluate(`${state}.nextAt-clock+1000`));
     await drive(`${pending}===null&&${done}`,'original batch confirmed');
     assert.equal(await evaluate(pending),null);assert.equal(await evaluate('sm.calls.length'),3);
