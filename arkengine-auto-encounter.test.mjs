@@ -500,6 +500,16 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       await evaluate(`history.pushState({}, '', '/cultivate'); game.append(document.createElement('hr'));`);
       await expectClick(2);
     });
+    await t.test('十二月导航：暂停后从方舟中枢切入玩法，仍能看到开始按钮',async()=>{
+      await setup(`localStorage.setItem('arkengine:auto-expedition:enabled:v1','false');`,'/hub');
+      const host=`document.getElementById('ark-auto-expedition')`;
+      assert.equal(await evaluate(`${host}.hidden`),true);
+      await evaluate(`history.pushState({},'','/cultivate');game.append(document.createElement('hr'));`);
+      await until(()=>evaluate(`!${host}.hidden&&${host}.shadowRoot.getElementById('toggle').textContent.includes('开始')`),'paused panel visible');
+      await evaluate(`history.pushState({},'','/hub');game.append(document.createElement('hr'));`);
+      await until(()=>evaluate(`${host}.hidden`),'paused panel hidden off route');
+      assert.deepEqual(await clickLog(),[]);
+    });
     await t.test('两个标签页只允许一个自动操作，关闭后接力', async () => {
       await setup(`window.clock=10000;Date.now=()=>clock;choices(['修为 +1','修为 +2','修为 +3']);`);
       await until(async () => (await status())?.includes('随机等待'), 'first tab owns lock');
@@ -1540,7 +1550,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
     await t.test('农场：凌晨先补普通与突发队伍，再在同页处理农场', async () => {
       await setupFarm(`model.burst=6;clock=Date.parse('2026-10-10T01:30:00+08:00');`);
       await drive(`${farmCalls('plant')}.length===1 && location.pathname==='/activities/expedition'`,'burst before farm');
-      assert.deepEqual(await evaluate(`${confirmed}.map(c=>c.route)`),['边境巡逻','深渊远征']);
+      assert.deepEqual(await evaluate(`${confirmed}.map(c=>c.route)`),['深渊远征','深渊远征']);
       assert.equal(await evaluate('model.runs.length'),12);
     });
     await t.test('农场：刷新后保留原成熟预约，不立即再次切页', async () => {
@@ -1662,6 +1672,60 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       await evaluate(source);
     };
 
+    const closedSheet=`const ghost=document.createElement('div');ghost.id='old-sheet';ghost.setAttribute('role','alertdialog');ghost.setAttribute('data-closed','');ghost.style='opacity:0;pointer-events:none';ghost.innerHTML='<h2>旧窗口</h2><button>确认</button>';ghost.onclick=()=>window.ghostClick=true;document.body.append(ghost);`;
+    const nestedPanels=render=>`const original=${render};window.${render}=()=>{original();const layout=document.createElement('section');layout.append(...game.childNodes);game.append(layout);};`;
+    await t.test('新版跨玩法：奇遇只按实际额度预约，最后奖励不被残影阻塞',async()=>{
+      await setupUnified(closedSheet+`cm.limit=10;cm.remaining=1;cm.completedLabel=true;localStorage.setItem('arkengine:auto-dungeon:enabled:v1','false');`,'/cultivate');
+      await drive(`location.pathname==='/activities/expedition'&&cm.calls.includes('choose')`,'last of ten encounters claimed');
+      assert.deepEqual(await evaluate('cm.calls'),['seek','choose']);
+      assert.equal(await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-encounter:schedule:v1')).nextAt`),Date.parse('2026-10-11T00:00:00+08:00'));
+      assert.equal(await evaluate('!!window.ghostClick'),false);
+    });
+    await t.test('新版跨玩法：奇遇额度矛盾时不寻访也不预约到次日',async()=>{
+      await setupUnified(`cm.remaining=1;cm.limit=10;cm.completedLabel=true;localStorage.setItem('arkengine:auto-dungeon:enabled:v1','false');const render=renderDun;window.renderDun=()=>{render();if(location.pathname==='/cultivate')game.insertAdjacentHTML('beforeend','<p>今日已完成 10/10 次奇遇，北京时间零点重置。</p>');};`,'/cultivate');
+      await drive(`location.pathname==='/activities/expedition'`,'conflicting quota yields');
+      const state=await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-encounter:schedule:v1'))`);
+      assert.match(state.note,/不一致/);assert.ok(state.nextAt<=await evaluate('clock+300000'));assert.deepEqual(await evaluate('cm.calls'),[]);
+    });
+    await t.test('新版跨玩法：多层秘境卡只读取当前节点并完成实际节数',async()=>{
+      await setupDungeon(closedSheet+nestedPanels('renderDun')+`dm.nodeCount=3;`,'/cultivate/dungeon');
+      await drive(`dm.runs===1&&!dm.current&&location.pathname==='/cultivate'`,'three dungeon receipts');
+      assert.deepEqual(await evaluate(`dm.calls.map(call=>call[0]).filter(kind=>['choose','retreat','enter'].includes(kind))`),['enter','choose','choose','choose']);
+      assert.equal(await evaluate('!!window.ghostClick'),false);
+    });
+    await t.test('新版跨玩法：农场在残影后种植，未误点置顶',async()=>{
+      await setupFarm(closedSheet+`addRuns(6);`,'/farm');
+      await drive(`fm.crops.length===12&&location.pathname==='/activities/expedition'`,'farm plants and yields');
+      assert.deepEqual(await evaluate(`fm.calls.filter(c=>['plant','pin','upgrade'].includes(c.type)).map(c=>c.type)`),['plant']);
+      assert.equal(await evaluate('!!window.ghostClick'),false);
+    });
+    await t.test('新版跨玩法：动画帧停止仍按九节路线逐节领取并核对最终回执',async()=>{
+      await setupDungeon(`dm.nodeCount=9;dunRewards.push(['钻石 +3','修为 +9']);dm.animationClose=true;window.requestAnimationFrame=()=>1;`);
+      await drive(`dm.runs===1&&!dm.current&&location.pathname==='/cultivate'`,'all nine nodes confirmed',150);
+      assert.equal(await evaluate(`dm.calls.filter(call=>call[0]==='enter').length`),1);
+      assert.equal(await evaluate(`dm.calls.filter(call=>call[0]==='choose').length`),9);
+      assert.equal(await evaluate(`${dungeonState}.run`),null);
+      assert.equal(await evaluate(`dm.calls.some(call=>call[0]==='retreat')`),false);
+    });
+    await t.test('新版跨玩法：远征残影仍有焦点时不派，释放后只派八小时',async()=>{
+      await setupExp(closedSheet+nestedPanels('renderExp')+`ghost.querySelector('button').focus();model.routeTimes={'短线':'1h','长线':'8h'};`);
+      for(let tick=0;tick<4;tick++)await pulse(3000);
+      assert.equal(await evaluate('model.opens'),0);
+      await evaluate(`document.activeElement.blur();const sheet=document.getElementById('old-sheet');sheet.setAttribute('aria-hidden','true');sheet.insertAdjacentHTML('beforebegin','<div id="cover" data-closed class="fixed inset-0" style="position:fixed;inset:0"></div>');`);
+      for(let tick=0;tick<4;tick++)await pulse(3000);
+      assert.equal(await evaluate('model.opens'),0);
+      await evaluate(`document.getElementById('cover').remove();`);
+      await drive(`${confirmed}.length===1`,'only eight-hour dispatch after focus released');
+      assert.equal(await evaluate(`${confirmed}[0].route`),'长线');
+      assert.equal(await evaluate('!!window.ghostClick'),false);
+    });
+    await t.test('新版跨玩法：股市区分无角色错误横幅与行情红字',async()=>{
+      await setupStock(`const render=renderStock;window.renderStock=()=>{render();game.insertAdjacentHTML('beforeend','<section><h2>行情</h2><p class="text-destructive">限流</p></section><div hidden class="border-destructive/40 bg-destructive/10"><p class="text-destructive">登录已过期</p></div>');};`);
+      await pulse();assert.equal(await evaluate(`localStorage.getItem('arkengine:auto:account-stop:v1')`),null);
+      await evaluate(`game.querySelector('div[hidden]').hidden=false;`);
+      await drive(`!!localStorage.getItem('arkengine:auto:account-stop:v1')`,'stock account warning observed',18);
+      assert.equal(await evaluate('km.calls.length'),0);
+    });
     await t.test('修仙导航异常：跳过损坏及禁用的同路入口，秘境完成后仍返回主殿', async () => {
       for(const invalid of ['malformed','disabled']){
         await setupDungeon(`const bad=document.createElement('div');
@@ -2842,6 +2906,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
 
     await t.test('后台节流回归：远征在普通定时器延迟一分钟时仍可派遣并确认', async () => {
       await setupExp(`
+        model.route='深渊远征';
         const originalTimeout = window.setTimeout.bind(window);
         window.setTimeout = (callback, milliseconds, ...args) =>
           originalTimeout(callback, Math.max(milliseconds || 0, 60000), ...args);
@@ -2864,11 +2929,33 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       } finally { await cdp.send('Target.closeTarget', { targetId: foreground.targetId }); }
     });
 
-    await t.test('远征：纠正路线/队数/突发开关，确认完整巡逻并循环领取', async () => {
+    await t.test('八小时远征：路线改名仍按基础时长，缺证或两个八小时不派遣', async () => {
+      for(const times of [{'边境巡逻':'1h','长线':'8h'},{'边境巡逻':'1h','长线':'7.52h'},{'边境巡逻':'1h','甲':'8h','乙':'8h'}]){
+        await setupExp(`model.routeTimes=${JSON.stringify(times)};`);
+        if(times['长线']==='8h'){
+          await drive(`${confirmed}.length===1`,'renamed eight-hour route');
+          assert.equal(await evaluate(`${confirmed}[0].route`),'长线');
+        }else{
+          await drive(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('status').textContent.includes('8 小时')`,'ambiguous or missing duration');
+          for(let tick=0;tick<4;tick++)await pulse(3000);
+          assert.deepEqual(await evaluate('model.calls'),[]);assert.equal(await evaluate('model.opens'),0);
+        }
+      }
+    });
+    await t.test('八小时远征：确认前同名路线变一小时，撤销窗口不新派',async()=>{
+      await setupExp(`model.route='长线';model.routeTimes={'长线':'8h','备用':'1h'};`);
+      await drive(`!!document.querySelector('#confirm-dispatch')`,'eight hour dialog open');
+      await evaluate(`model.routeTimes['长线']='1h';renderExp();`);
+      await drive(`!document.querySelector('#confirm-dispatch')`,'changed duration cancels');
+      await pulse(61000);await pulse(3000);
+      assert.deepEqual(await evaluate('model.calls'),[]);
+      assert.equal(await evaluate('model.opens'),1);
+    });
+    await t.test('远征：纠正路线/队数/突发开关，确认完整八小时并循环领取', async () => {
       await setupExp(`model.route = '遗迹勘探'; model.maxTeams = 1; model.allowBurst = true; model.high = false; model.complete = false;`);
       await drive(`${confirmed}.length === 1 && model.runs.length === 6`, 'first patrol');
       let calls = await evaluate(confirmed);
-      assert.equal(calls[0].route, '边境巡逻');
+      assert.equal(calls[0].route, '深渊远征');
       assert.equal(calls[0].total, 6);
       assert.equal(calls[0].burst, 0);
       assert.equal(calls[0].input.eventChoice, 'complete');
@@ -2879,15 +2966,15 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       assert.equal(await evaluate(`model.calls.some(c => c.type === 'manual')`), false);
       assert.equal(await evaluate('model.burst'), 0);
     });
-    await t.test('远征：凌晨先补常态巡逻，再并行派六队纯突发深渊', async () => {
+    await t.test('远征：凌晨常态和纯突发各派六队八小时', async () => {
       await setupExp(`model.burst=6;clock = Date.parse('2026-10-10T01:10:00+08:00');`);
       await drive(`${confirmed}.length === 2 && model.runs.length === 12`, 'parallel patrol and burst');
-      assert.deepEqual(await evaluate(`${confirmed}.map(c => [c.route, c.normal, c.burst])`), [['边境巡逻', 6, 0], ['深渊远征', 0, 6]]);
+      assert.deepEqual(await evaluate(`${confirmed}.map(c => [c.route, c.normal, c.burst])`), [['深渊远征', 6, 0], ['深渊远征', 0, 6]]);
       assert.equal(await evaluate('model.burst'), 0);
       await evaluate(`model.runs.forEach(run => run.done = true); renderExp();`);
       await drive(`${confirmed}.length === 3 && model.runs.length === 6`, 'burst must not refill on claim');
       for (let i = 0; i < 8; i++) await pulse();
-      assert.deepEqual(await evaluate(`${confirmed}.map(c => c.route)`), ['边境巡逻', '深渊远征', '边境巡逻']);
+      assert.deepEqual(await evaluate(`${confirmed}.map(c => c.route)`), ['深渊远征', '深渊远征', '深渊远征']);
       assert.equal(await evaluate('model.burst'), 0);
     });
     await t.test('远征：已使用过突发额度时不重复派深渊', async () => {
@@ -3433,7 +3520,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
           const before=expeditionRequests;
           await drive(`model.runs.length===6 && model.calls.some(c=>c.type==='dispatch') && !pendingPayload`, 'visible page dispatch',30);
           assert.equal(await evaluate(`model.calls.filter(c=>c.type==='claim').length`),1);
-          assert.deepEqual(await evaluate(`${confirmed}.map(c=>[c.route,c.total,c.input.maxTeams])`),[['边境巡逻',6,6]]);
+          assert.deepEqual(await evaluate(`${confirmed}.map(c=>[c.route,c.total,c.input.maxTeams])`),[['深渊远征',6,6]]);
           assert.equal(await evaluate('staleClicks'),0);
           assert.equal(await evaluate('model.opens'),1,'弹窗遮住底层表单仍能核对，不反复开关');
           assert.equal(await evaluate(`sessionStorage.getItem('arkengine:auto-expedition:idle:v1')`),null);
@@ -3462,7 +3549,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
           }
         };`);
       await drive(`model.runs.length===6&&!pendingPayload`,'visible controls and forecast',40);
-      assert.deepEqual(await evaluate(`${confirmed}.map(c=>[c.route,c.total,c.input.maxTeams,c.input.allowBurst])`),[['边境巡逻',6,6,false]]);
+      assert.deepEqual(await evaluate(`${confirmed}.map(c=>[c.route,c.total,c.input.maxTeams,c.input.allowBurst])`),[['深渊远征',6,6,false]]);
       assert.equal(await evaluate('staleClicks'),0);
     });
     await t.test('远征区域定位：刷新后核对旧领取，忽略隐藏的过期队伍与额度', async () => {

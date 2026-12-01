@@ -401,6 +401,7 @@ window.renderShelter=()=>{
      const avatar=document.createElement('img'),body=document.createElement('span'),title=document.createElement('span'),location=document.createElement('span'),attributes=document.createElement('span');
      title.className='block truncate';attributes.className='block text-caption text-muted-foreground';
      title.append(residentName(p)+' · '+Math.min(50,1+Math.floor(Math.sqrt(p.xp/3)))+' 级 · ');location.textContent=position;title.append(location);
+     if(sm.splitResidentTitle){const identity=document.createElement('span'),level=document.createElement('span');identity.textContent=residentName(p);level.textContent=Math.min(50,1+Math.floor(Math.sqrt(p.xp/3)))+' 级'+(p.adultAt>clock?' · 儿童':'');title.replaceChildren(identity,level,location);}
      attributes.textContent=statKeys.map((k,i)=>statLabels[i][0]+p.stats[k]).join(' ')+' · 血 100% · 心情 '+Math.round(p.happiness);
      if(sm.ui20261109){attributes.textContent='';for(const [i,key] of statKeys.entries()){const span=document.createElement('span');span.textContent=statLabels[i][0]+p.stats[key];attributes.append(span);}}
      body.append(title,attributes);if(sm.ui20261109){const health=document.createElement('span');health.textContent='战力 99 · 血 100% · 心情 '+Math.round(p.happiness);body.append(health);}b.append(avatar,body);

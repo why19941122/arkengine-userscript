@@ -68,6 +68,14 @@ export async function shelterStaffTests({t,setupShelter,reloadShelter,evaluate,p
     assert.ok(await evaluate(`${moves}.some(a=>a.residentId===5)`));
     assert.equal(await evaluate('sm.calls.some(a=>a.type==="wrong-pager")'),false);
   });
+  await t.test('十二月居民卡：分栏编号同名仍定位本人，快捷调岗与详情均可用',async()=>{
+    for(const quick of [true,false]){
+      await setupShelter(`${scene}sm.ui20261109=true;sm.splitResidentTitle=true;sm.quickAssign=${quick};sm.view.state.residents.push({...structuredClone(sm.view.state.residents[4]),id:6});`);
+      await drive(done,'split identity assign',75);
+      assert.deepEqual(await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`),[[5,1],[6,1]]);
+      assert.equal(await evaluate('sm.residentOpens||0'),quick?0:2);
+    }
+  });
   await t.test('新版UI：完全同名同级同属性同岗位由居民编号消歧，错误详情编号不发送',async()=>{
     for(const wrong of [false,true]){
       await setupShelter(`${scene}sm.ui20261109=true;sm.quickAssign=false;

@@ -6,6 +6,11 @@ export async function sodaAuctionTests({t,setupAuction,reloadAuction,evaluate,pu
   const status=()=>evaluate("document.getElementById('ark-auto-expedition').shadowRoot.getElementById('status').textContent");
   const ready=()=>until(()=>evaluate('am.posts.length===1'),'auction first order');
   const fresh=async(code='')=>{await evaluate(`${code};refreshAuction()`);await pulse(0);};
+  await t.test('十二月交易市场：从避难所新页签只进入每日拍卖，不点玩家买入',async()=>{
+    await setupAuction('am.exchangeUI=true;');await ready();
+    await until(()=>evaluate(`${state}.pending===null&&am.view.auction.boughtToday===1`),'one settled auction');
+    assert.deepEqual(await evaluate('[am.tabs.length,am.posts.length,am.posts[0].body.quantity,am.market]'),[1,1,1,0]);
+  });
   for(const mode of ['retry','network','empty','lost-response'])await t.test('拍卖自动恢复：同一原单恢复且只扣一次 '+mode,async()=>{
     await setupAuction(`am.mode=${JSON.stringify(mode)};`);await ready();
     await until(()=>evaluate(`${state}.pending?.unknown===true`),'original response is unknown');

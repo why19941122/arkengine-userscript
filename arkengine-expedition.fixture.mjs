@@ -107,8 +107,8 @@ window.renderExp = () => {
     const button = document.createElement('button'); button.textContent = run.done ? '领取' : '远征中';
     button.disabled = !run.done; button.onclick = () => claimRuns(run.id); card.append(button); running.append(card);
   });
-  ['边境巡逻', '遗迹勘探', '深渊远征'].forEach(name => {
-    const button = document.createElement('button'); button.innerHTML = '<span><span>' + name + '</span><span>需队伍总星级 ≥ 1</span></span><span>0.94h</span>';
+  Object.entries(model.routeTimes || {'边境巡逻':'0.94h（运输缩短 6.0%）','遗迹勘探':'4h','深渊远征':'7.52h（运输缩短 6.0%）'}).forEach(([name,time]) => {
+    const button = document.createElement('button'); button.innerHTML = '<span><span>' + name + '</span><span>需队伍总星级 ≥ 1</span></span><span><span>' + time + '</span><span>100~200</span></span>';
     button.setAttribute('aria-pressed', String(model.route === name));
     button.onclick = () => { model.route = name; renderExp(); }; document.querySelector('#routes').append(button);
   });

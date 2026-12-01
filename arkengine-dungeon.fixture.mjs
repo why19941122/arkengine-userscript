@@ -53,7 +53,7 @@ window.applyDun = record => {
  } else {
    if (!dm.current || input.runId !== dm.current.id || input.nodeIndex !== dm.current.node) throw Error('重复或错误的节点选择');
    dm.current.node++;
-   if (dm.current.node === 8) {
+   if (dm.current.node === (dm.nodeCount ?? 8)) {
      dm.current = null;
      dm.recent = '本次奖励 修为 +12345 · 完成于 ' + clock;
      dm.cooledUntil = clock + (dm.manualCooldownMinutes ?? 40) * 60000;
@@ -159,7 +159,7 @@ window.renderDun = () => {
    }
    if(dm.current) {
      const section = document.createElement('section'); section.className='game-card';
-     section.innerHTML='<p>探索中 · '+dm.current.name+'</p><h2>节点 '+(dm.current.node+1)+'</h2><p>第 '+(dm.current.node+1)+'/8 节 · 当前评分 100</p><p>本次累计：钻石 +999999</p><div></div>';
+     section.innerHTML='<p>探索中 · '+dm.current.name+'</p><h2>节点 '+(dm.current.node+1)+'</h2><p>第 '+(dm.current.node+1)+'/'+(dm.nodeCount ?? 8)+' 节 · 当前评分 100</p><p>本次累计：钻石 +999999</p><div></div>';
      dunRewards[dm.current.node].forEach((reward,index) => {
        const b=document.createElement('button'); b.disabled=dm.busy || !!nativeDun() || dm.blocked===index;
        b.innerHTML='<svg></svg><span>选项 '+index+' 钻石 +99999 的传说 · 基准：'+(dm.malformed && index===1 ? '修为 +未知' : reward)+'<span class="block text-caption">补给消耗说明 钻石 +99999</span></span>';

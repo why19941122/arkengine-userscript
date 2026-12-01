@@ -2294,6 +2294,12 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     await drive(done,'stock returns');assert.ok(await evaluate(`${ledger}.nextAt>clock`));
     await pulse(10000);assert.equal(await evaluate('location.pathname'),'/activities/expedition');
   });
+  await t.test('新版跨玩法：股市残影内的重复交易数量不阻塞当前持仓卖出',async()=>{
+    await setupStock(settings+owned+saleOnce+`const ghost=document.createElement('div');ghost.setAttribute('role','dialog');ghost.setAttribute('data-closed','');ghost.style='opacity:0;pointer-events:none';ghost.innerHTML='<input aria-label="模型甲 交易数量"><button>卖 1</button>';ghost.onclick=()=>window.ghostClick=true;document.body.append(ghost);`);
+    await drive(done,'stock sells and yields');
+    assert.deepEqual(await evaluate('km.calls.map(call=>call.action)'),['sell']);assert.equal(await evaluate(`${ledger}.pending`),null);
+    assert.equal(await evaluate('!!window.ghostClick'),false);
+  });
   await t.test('股市迟到成交：原请求隔天或一周后才执行，仍计入当前24小时预算且不被七天清理',async()=>{
     for(const days of [2,8]){
       await setupStock(settings+stockHistoricalRequest());await drive(done,'historical original has no outcome');

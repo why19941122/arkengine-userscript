@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ark Engine 自动奇遇、秘境、远征与农场
 // @namespace    local.arkengine.auto-encounter
-// @version      1.17.159
+// @version      1.17.161
 // @updateURL    https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.meta.js
 // @downloadURL  https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js
 // @description  单页挂机：奇遇、秘境、远征、农场、避难所与股市按预约统一调度，保留原请求与七日本地日志。
@@ -89,7 +89,7 @@
     let knownAncestors = new WeakSet();
     let path = location.pathname;
     const rendered = el => Boolean(el?.isConnected && !el.closest('[hidden]') &&
-      el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+      el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' && liveDialogContent(el));
     const visible = el => rendered(el) && !el.closest('[aria-hidden="true"]');
     const remember = el => {
       known.add(el);
@@ -164,6 +164,47 @@
     };
   }
 
+  function nativeDialogTransparent(dialog) {
+    for(let node=dialog;node;node=node.parentElement)if(getComputedStyle(node).opacity==='0')return true;
+    return false;
+  }
+  function nativeDialogClosed(dialog) {
+    return (dialog.hasAttribute('data-closed')||dialog.dataset.state==='closed')&&
+      !dialog.hasAttribute('data-open')&&dialog.dataset.state!=='open';
+  }
+  const retiredDialogs=new WeakSet();
+  function nativeDialogGone(dialog) {
+    if(!dialog?.isConnected)return true;
+    if(!nativeDialogClosed(dialog)||!nativeDialogTransparent(dialog)||dialog.contains(document.activeElement)||
+      dialog.querySelector('[role="dialog"],[role="alertdialog"],dialog[open]')||
+      !dialog.closest('[inert]')&&[dialog,...dialog.querySelectorAll('*')].some(node=>getComputedStyle(node).pointerEvents!=='none')){
+      retiredDialogs.delete(dialog);return false;
+    }
+    const locked=document.querySelector(':modal,body[data-scroll-locked],[data-base-ui-scroll-locked]')||getComputedStyle(document.body).pointerEvents==='none'||
+      [...document.querySelectorAll('main,[role="main"],[role="tablist"][aria-label="避难所"]')].some(main=>main.getClientRects().length&&main.closest('[inert],[aria-hidden="true"],[data-base-ui-inert]'))||
+      [...document.querySelectorAll('[data-slot="dialog-overlay"],[data-slot="alert-dialog-overlay"],[data-base-ui-portal] .fixed.inset-0,.fixed.inset-0[data-closed]')].some(overlay=>overlay!==dialog&&overlay.getClientRects().length&&getComputedStyle(overlay).visibility!=='hidden'&&getComputedStyle(overlay).pointerEvents!=='none');
+    if(!locked){retiredDialogs.add(dialog);return true;}
+    return retiredDialogs.has(dialog)&&[...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].some(other=>other!==dialog&&
+      !other.closest('[hidden],[inert],[aria-hidden="true"]')&&!nativeDialogClosed(other)&&other.getClientRects().length&&
+      getComputedStyle(other).visibility!=='hidden'&&getComputedStyle(other).pointerEvents!=='none'&&!nativeDialogTransparent(other));
+  }
+  function remainingNativeDialogs() {
+    return [...document.querySelectorAll('[role="dialog"],[role="alertdialog"],dialog[open]')].filter(dialog=>!nativeDialogGone(dialog));
+  }
+  function liveDialogContent(el) {
+    const closed=el.closest(':is([role="dialog"],[role="alertdialog"]):is([data-state="closed"],[data-closed])');
+    return !closed||!nativeDialogGone(closed);
+  }
+  function lockedClosingDialog(el) {
+    return el.matches('[role="dialog"],[role="alertdialog"]')&&nativeDialogClosed(el)&&nativeDialogTransparent(el)&&!nativeDialogGone(el);
+  }
+  function nativeControlReady(el) {
+    const dialog=el.closest('[role="dialog"],[role="alertdialog"]');
+    return !dialog||!nativeDialogClosed(dialog)&&!nativeDialogTransparent(dialog);
+  }
+  function owningSections(nodes) {
+    return [...new Set(nodes.map(node=>node.closest('section')).filter(Boolean))];
+  }
   function beginNativeWindow() {
     return {at:Date.now(),path:location.pathname,before:new Set(document.querySelectorAll('[role="dialog"], [role="alertdialog"]'))};
   }
@@ -204,7 +245,7 @@
   function cancelNativeWindow(w,dialogs,{usable,enqueue,say,pause}) {
     if(!w||!w.dialog)return false;
     if(w.manual){say('窗口已由你接手，保留原记录等待处理');return false;}
-    if(!w.dialog.isConnected&&w.closeAttempts&&!dialogs.length)return true;
+    if(nativeDialogGone(w.dialog)&&w.closeAttempts&&!dialogs.length)return true;
     if(dialogs.length!==1||dialogs[0]!==w.dialog){say('窗口归属已变化，保留原记录等待处理');return false;}
     if(w.failed){say('取消窗口失败，等待手动处理');return false;}
     if(w.closeAt&&Date.now()-w.closeAt<5000){say('等待原生窗口取消完成');return false;}
@@ -328,7 +369,7 @@
           sessionStorage.setItem(key, JSON.stringify(state));
         }
         if (!navigator.onLine) { say('网络离线，等待连接恢复'); return; }
-        if (recoverable) safe &&= !document.querySelector('[role="dialog"], [role="alertdialog"]');
+        if (recoverable) safe &&= !remainingNativeDialogs().length;
         if (!state || state.path !== location.pathname) {
           state = { at: Date.now(), since: Date.now(), path: location.pathname, reloaded: false,
             recoverable: Boolean(recoverable && safe) };
@@ -1687,7 +1728,7 @@
     }
     return result;
   }
-  const SCRIPT_VERSION = '1.17.159';
+  const SCRIPT_VERSION = '1.17.161';
   function setPanelProperty(element,key,value) {
     if(element[key]!==value)element[key]=value;
   }
@@ -2836,7 +2877,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     dungeon = loadState(localStorage, DUNGEON_STATE, dungeon, 'dungeon', v => objectState(v) && Number.isFinite(v.nextAt));
     dungeonPlan = loadState(sessionStorage, DUNGEON_JOURNAL, null, 'dungeon', v => planState(v) &&
       (v.phase === 'opening' ? typeof v.description === 'string' : v.action === 'enter' ||
-        v.action === 'choose' && Number.isInteger(v.step) && v.step >= 1 && v.step <= 8 ||
+        v.action === 'choose' && Number.isSafeInteger(v.step) && v.step >= 1 && Number.isSafeInteger(v.total??8) && v.step <= (v.total??8) ||
         v.action === 'sweep' && Number.isInteger(v.times) && v.times >= 1 && v.times <= 5 &&
           (!v.receipt || validDungeonReceipt(v.receipt, v.times))));
     if (stateFault('dungeon')) dungeonEnabled = false;
@@ -2922,11 +2963,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
 
   const textOf = el => (el?.textContent || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
   function visible(el) {
-    return Boolean(el?.isConnected && !el.closest('[hidden], [inert], [aria-hidden="true"]') &&
-      el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+    if(!el?.isConnected||el.closest('[hidden]')||!el.getClientRects().length||getComputedStyle(el).visibility==='hidden')return false;
+    return el.closest('[inert],[aria-hidden="true"]')?lockedClosingDialog(el):liveDialogContent(el);
   }
   function usable(el) {
-    return visible(el) && !el.matches(':disabled, [aria-disabled="true"]');
+    return visible(el) && !el.matches(':disabled, [aria-disabled="true"]') && nativeControlReady(el);
   }
   function findButton(label, buttons = null) {
     return locator.pick((buttons || [...document.querySelectorAll('button')]).filter(el => textOf(el) === label && (buttons !== null || visible(el))));
@@ -3069,7 +3110,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if (!onPage() || !enabled) {
       if (!enabled && !statusText) say('已暂停');
       if (onPage() && !enabled && !encounterAction && !dungeonPlan && !pendingOperation() && !nativeDungeonRequests().length &&
-          !document.querySelector('#cultivation-encounter, [role="dialog"], [role="alertdialog"]')) returnToExpedition();
+          !document.querySelector('#cultivation-encounter')&&!remainingNativeDialogs().length) returnToExpedition();
       return;
     }
     if (!navigator.locks) {
@@ -3134,13 +3175,23 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
 
     if (pendingOperation()) { say('等待原奇遇请求结束，保留原记录'); return; }
 
-    const quotaTexts = [...document.querySelectorAll('p, span, [aria-live]')].filter(visible).map(textOf);
-    const exhausted = buttons.some(button =>
-      /(?:今日|每日).*(?:次数.*(?:用完|用尽|耗尽)|(?:已达|达到).*上限)/.test(textOf(button))) ||
-      quotaTexts.some(text =>
-        /^(?:今日|每日)\s*(?:奇遇\s*)?(?:剩余|剩余次数)\s*[:：]?\s*0\s*\/\s*24\s*次?$/.test(text) ||
-        /^(?:今日|每日)\s*奇遇\s*(?:已用|已完成|已寻访)\s*[:：]?\s*24\s*\/\s*24\s*次?$/.test(text) ||
-        /^(?:今日|每日)\s*(?:已用|已完成|已寻访)\s*[:：]?\s*24\s*\/\s*24\s*次\s*奇遇(?:\s*[,。;]|$)/.test(text));
+    const quotaPanels=owningSections([...document.querySelectorAll('section h2')].filter(node=>visible(node)&&textOf(node)==='寻访奇遇'));
+    const quotaRoot=quotaPanels[0]||document;
+    const quotaTexts=[...quotaRoot.querySelectorAll('p, span, [aria-live]')].filter(visible).map(textOf);
+    const counts=quotaTexts.flatMap(text=>{
+      const remaining=text.match(/^(?:今日|每日)\s*(?:奇遇\s*)?(?:剩余次数|剩余)\s*:?\s*(\d+)\s*\/\s*(\d+)\s*次?$/);
+      const match=remaining||text.match(/^(?:今日|每日)\s*奇遇\s*(?:已用|已完成|已寻访)\s*:?\s*(\d+)\s*\/\s*(\d+)\s*次?$/)||
+        text.match(/^(?:今日|每日)\s*(?:已用|已完成|已寻访)\s*:?\s*(\d+)\s*\/\s*(\d+)\s*次\s*奇遇(?:\s*[,。;]|$)/);
+      if(!match)return [];
+      const limit=Number(match[2]),used=remaining?limit-Number(match[1]):Number(match[1]);return [{limit,used}];
+    });
+    const count=counts[0];
+    const limitButton=buttons.some(button=>quotaRoot.contains(button)&&/(?:今日|每日).*(?:次数.*(?:用完|用尽|耗尽)|(?:已达|达到).*上限)/.test(textOf(button)));
+    if(quotaPanels.length>1||counts.some(({used,limit})=>!Number.isSafeInteger(limit)||limit<1||!Number.isSafeInteger(used)||used<0||used>limit||used!==count.used||limit!==count.limit)||
+        limitButton&&count&&count.used!==count.limit){
+      planEncounter(Date.now()+300000,'奇遇额度显示不一致，5 分钟后核对');returnToExpedition();return;
+    }
+    const exhausted=limitButton||Boolean(count&&count.used===count.limit);
     if (!encounterAction && encounterSchedule.nextAt > Date.now() && !exhausted) {
       if (!visitDungeon(buttons)) returnToExpedition();
       return;
@@ -3161,7 +3212,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if (exhausted) {
       const midnight = quotaTexts.some(text => /^(?:今日|每日).*奇遇.*北京时间\s*(?:零点|0\s*点|00:00)\s*(?:重置|刷新)/.test(text));
       const resetHour = midnight ? 0 : 4, nextAt = nextDailyReset(resetHour);
-      if(encounterSchedule.nextAt!==nextAt)log.add('encounter-quota','奇遇额度耗尽，已预约网页刷新时间',{used:24,limit:24,resetHour,nextAt});
+      if(encounterSchedule.nextAt!==nextAt)log.add('encounter-quota','奇遇额度耗尽，已预约网页刷新时间',{used:count?.used,limit:count?.limit,resetHour,nextAt});
       planEncounter(nextAt, `今日奇遇次数已用完，北京时间${resetHour}点刷新后核对网页额度`);
     }
     if (cooldown) {
@@ -3366,7 +3417,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     finishVisit();
   }
   function waitForHall(reason) {
-    if(encounterAction||dungeonPlan||document.querySelector('#cultivation-encounter,[role="dialog"],[role="alertdialog"],dialog[open]')||
+    if(encounterAction||dungeonPlan||document.querySelector('#cultivation-encounter')||remainingNativeDialogs().length||
         [...document.querySelectorAll('button')].some(button=>textOf(button)==='确认原修炼结果')||
         Object.keys(sessionStorage).some(key=>(key.startsWith(RECOVERY_PREFIX)||key.startsWith('dungeon:'))&&sessionStorage.getItem(key)!=='null')){
       pageWait.suspend();say(`${reason}；保留原窗口或未决操作，不刷新或切页`);return;
@@ -3399,8 +3450,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     returnToHall();
   }
   function recentDungeonResult() {
-    return locator.pick([...document.querySelectorAll('section')].filter(section =>
-      [...section.querySelectorAll('h2')].some(h => textOf(h) === `最近一次探索 · ${DUNGEON_NAME}`)));
+    return locator.pick(owningSections([...document.querySelectorAll('section h2')].filter(h=>textOf(h)===`最近一次探索 · ${DUNGEON_NAME}`)));
   }
   function dungeonChoices(section) {
     const buttons = [...section.querySelectorAll('button')].filter(usable);
@@ -3474,7 +3524,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     // 不越过手动弹窗或其他原请求。只有本轮可核对的进度才允许让出页面。
     if (!dialogs.length && (!records.length || own) && (dungeon.run || dungeonPlan?.phase === 'submitted')) {
       if (returningFromDungeon || dungeon.nextAt > Date.now()) { returnToHall(); return; }
-      const progress = [...document.querySelectorAll('section p')].map(textOf).find(s => /^第\s*\d+\/8\s*节/.test(s)) || '';
+      const progress = [...document.querySelectorAll('section p')].filter(visible).map(textOf).find(s => /^第\s*\d+\s*\/\s*\d+\s*节/.test(s)) || '';
       const signature = `${progress}:${dungeonPlan?.action || ''}:${dungeonPlan?.step || 0}:${records.length}`;
       if (!dungeonProgress || dungeonProgress.signature !== signature) dungeonProgress = { signature, at: Date.now() };
       if (Date.now() - dungeonProgress.at > 90000) {
@@ -3519,8 +3569,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       pageWait.wait('等待秘境状态加载完成', !dungeonPlan && !records.length, say,
         reason => deferDungeon(reason, null, false, true)); return;
     }
-    const section = locator.pick([...document.querySelectorAll('section')].filter(s =>
-      [...s.querySelectorAll('p')].some(p => /^探索中 · /.test(textOf(p)))));
+    const activeRuns=[...document.querySelectorAll('section p')].filter(p=>visible(p)&&/^探索中 · /.test(textOf(p)));
+    if(activeRuns.length>1){say('当前显示多个探索进度，请手动核对');return;}
+    const section=activeRuns[0]?.closest('section');
     if (dungeonPlan?.phase === 'submitted' && dungeonPlan.action === 'sweep') {
       const saved = dungeonPlan.receipt;
       if (saved?.status === 400) {
@@ -3551,32 +3602,31 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if (!section) { returningFromDungeon = true; returnToHall(); return; }
     }
     if (section) {
-      const name = [...section.querySelectorAll('p')].find(p => /^探索中 · /.test(textOf(p)));
-      if (textOf(name) !== `探索中 · ${DUNGEON_NAME}`) { say('当前不是坠星古墓，请手动完成或返回'); return; }
-      const progress = textOf(section).match(/第\s*(\d+)\/(\d+)\s*节/);
-      if (!progress || Number(progress[2]) !== 8) { say('秘境节点结构变化，请手动核对'); return; }
-      const step = Number(progress[1]);
-      if (step < 1 || step > 8) { say('秘境进度无法识别'); return; }
+      if (textOf(activeRuns[0]) !== `探索中 · ${DUNGEON_NAME}`) { say('当前不是坠星古墓，请手动完成或返回'); return; }
+      const progress=[...section.querySelectorAll('p')].filter(p=>visible(p)&&p.closest('section')===section).map(p=>textOf(p).match(/^第\s*(\d+)\s*\/\s*(\d+)\s*节(?:\s*·|$)/)).filter(Boolean);
+      if(progress.length!==1){say('秘境节点结构变化，请手动核对');return;}
+      const step=Number(progress[0][1]),total=Number(progress[0][2]);
+      if(!Number.isSafeInteger(step)||!Number.isSafeInteger(total)||step<1||step>total||dungeon.run?.total!=null&&dungeon.run.total!==total){say('秘境进度无法识别');return;}
       if (dungeonPlan?.phase === 'submitted') {
         if (dungeonPlan.action === 'enter' || (dungeonPlan.action === 'choose' && step > dungeonPlan.step)) {
           saveDungeonPlan(null);
         } else { waitDungeonResult(refresh, errors); return; }
       }
       if (errors) { say(`秘境提示：${errors}，请手动核对`); return; }
-      if (!dungeon.run || dungeon.run.step !== step) {
+      if (!dungeon.run || dungeon.run.step !== step || dungeon.run.total !== total) {
         recoveryBudget.clear('dungeon');
-        saveDungeon({ ...dungeon, deferrals: 0, stalls: 0, run: { beforeResult: dungeon.run?.beforeResult ?? '', step } });
+        saveDungeon({ ...dungeon, deferrals: 0, stalls: 0, run: { beforeResult: dungeon.run?.beforeResult ?? '', step, total } });
       }
       const choice = dungeonChoices(section);
       if (choice.error) { say(choice.error); return; }
       const signature = `${step}:${textOf(section)}`;
-      recordClick(choice.best.button, 'dungeon:choose', signature, `选择第 ${step}/8 节：${choice.best.reward}`, () =>
-        saveDungeonPlan({ phase: 'submitted', action: 'choose', step, at: Date.now() }), afterDungeonClick);
+      recordClick(choice.best.button, 'dungeon:choose', signature, `选择第 ${step}/${total} 节：${choice.best.reward}`, () =>
+        saveDungeonPlan({ phase: 'submitted', action: 'choose', step, total, at: Date.now() }), afterDungeonClick);
       return;
     }
     // 必须先看到本轮探索及新的完成结果；旧“最近一次探索”不能触发冷却。
     const recent = textOf(recentDungeonResult());
-    if (dungeon.run?.step === 8 && (notices.some(n => /^秘境探索完成，本次累计/.test(textOf(n))) ||
+    if (dungeon.run?.step === (dungeon.run?.total??8) && (notices.some(n => /^秘境探索完成，本次累计/.test(textOf(n))) ||
         (recent && recent !== dungeon.run.beforeResult))) {
       // 新版允许无冷却连跑时，以当前原生入口为准；未知或禁用入口仍保留原间隔。
       const continueSweep = !errors && dungeonQuota()?.remaining > 0 && usable(dungeonSweepControls()?.button);
@@ -3585,7 +3635,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       saveDungeon({ ...dungeon, deferrals: 0, stalls: 0, run: null, nextAt: Date.now() + interval });
       saveDungeonPlan(null);
       returningFromDungeon = !continueSweep;
-      log.add('dungeon-complete', continueSweep ? '八节探索已完成，按网页可用路线继续扫荡' : '八节探索已完成，返回主殿',
+      log.add('dungeon-complete', continueSweep ? '全部节点已完成，按网页可用路线继续扫荡' : '全部节点已完成，返回主殿',
         { nextAt: dungeon.nextAt, continueSweep });
       last.textContent = continueSweep ? '秘境已完成，准备扫荡今日剩余次数' : `秘境已完成；${Math.round(interval / 60000)} 分钟后再检查`;
     }
@@ -3700,8 +3750,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     return count && text.includes('停下原因:') ? { text, completed: Number(count[1]), partial: text.includes('另有 1 次停在半路') } : null;
   }
   function dungeonSweepControls() {
-    const section = locator.pick([...document.querySelectorAll('section')].filter(s =>
-      [...s.querySelectorAll('h2')].some(h => textOf(h) === `按上次路线扫荡 · ${DUNGEON_NAME}`)));
+    const section=locator.pick(owningSections([...document.querySelectorAll('section h2')].filter(h=>textOf(h)===`按上次路线扫荡 · ${DUNGEON_NAME}`)));
     if (!section) return null;
     const button = locator.pick([...section.querySelectorAll('button')].filter(b => textOf(b) === '按上次路线扫荡'));
     return { section, button };
@@ -3762,7 +3811,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       cancelPendingClick();
       if(!dungeonWindow||dungeonPlan?.phase!=='opening'||nativeDungeonRequests().length)return false;
       bindNativeWindow(dungeonWindow,dialogs);
-      if(dungeonWindow.dialog?.isConnected)return cancel(dungeonWindow,dialogs);
+      if(dungeonWindow.dialog&&!nativeDialogGone(dungeonWindow.dialog))return cancel(dungeonWindow,dialogs);
       if(dungeonWindow.auctionCancelAt){
         if(dungeonPlan.action!=='sweep')saveDungeon({...dungeon,run:null});
         saveDungeonPlan(null);openedDungeonDialog=false;dungeonWindow=null;
@@ -4044,7 +4093,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       </div></details>
       <details class="panel-section" data-panel-section="expedition">
       <summary>远征</summary><div class="panel-section-body">
-      <p class="hint">常态：边境巡逻，最多 6 队。<br>突发：北京时间 01:00～02:00 优先；错过且额度完整未用时补派深渊。</p>
+      <p class="hint">常态和突发都只派基础 8 小时的完整行程，每批最多 6 队。运输加成可缩短实际时长。<br>突发：北京时间 01:00～02:00 优先；错过且额度完整未用时补派。</p>
       <p class="hint">自动领取 · 完整行程 · 点击前随机等 2～5 秒</p>
       </div></details>
       <details class="panel-section" data-panel-section="farm">
@@ -14839,9 +14888,19 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const roomFilter=locator.pick([...(root?.querySelectorAll('select[aria-label="按房间筛选"]')||[])]);
     const roomValue=p.roomId===null?'rest':String(p.roomId);
     const title = `${name} · ${level} 级`;
+    const numberedRow = button => {
+      const numbered=[...button.querySelectorAll(':scope > span > span')].filter(el=>/^#\d+ /.test(textOf(el)));
+      if(!numbered.length)return null;
+      if(numbered.length!==1)return false;
+      const heading=numbered[0], cells=[...heading.children];
+      if(cells[0]?.tagName==='SPAN'&&textOf(cells[0]).startsWith('#'))return cells.length===3&&
+        cells.every(cell=>cell.tagName==='SPAN')&&textOf(cells[0])===`#${p.id} ${name}`&&
+        textOf(cells[1])===`${level} 级${p.adultAt>m.now?' · 儿童':''}`&&Boolean(textOf(cells[2]));
+      return textOf(heading).startsWith(`#${p.id} ${title} · `);
+    };
     const row = currentElement([...(root?.querySelectorAll('li > button') || [])].filter(b => {
-      const numbered=[...b.querySelectorAll(':scope > span > span')].filter(el=>/^#\d+ /.test(textOf(el)));
-      if(numbered.length)return numbered.length===1&&textOf(numbered[0]).startsWith(`#${p.id} ${title} · `);
+      const numbered=numberedRow(b);
+      if(numbered!==null)return numbered;
       if(work.nativeId||work.identity.fields.includes('id'))return false;
       // 原生列表的标题和属性是相邻span；textContent不会在两个块之间补空格。
       const headings=[...b.querySelectorAll(':scope > span > span')].filter(el=>
@@ -14881,7 +14940,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       log.add('shelter-resident-unlocated','未发送操作，仅跳过本次访问未能定位的居民',{residentId:work.id});
       shelterWork=null;cancelQueued();schedule();return true;
     }
-    const numberedTitle=[...row.querySelectorAll(':scope > span > span')].some(el=>textOf(el).startsWith(`#${p.id} ${title} · `));
+    const numberedTitle=numberedRow(row)===true;
     // The numbered list exposes the same native assign action without a detail dialog.
     // Keep training departures and quarters moves on the existing confirmation path.
     if(numberedTitle&&(!work.kind||work.kind==='assign')&&
@@ -16181,7 +16240,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       idleWait = { ...(idleWait || { at: now, reloaded: false }), since: idleWait?.since || idleWait?.at || now, reason };
       sessionStorage.setItem(IDLE_JOURNAL, JSON.stringify(idleWait));
     }
-    const dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open]').length;
+    const dialogs = remainingNativeDialogs().length;
     const pending = Boolean(plan || claimWait || nativePending().length);
     let loadExpired = null;
     if (detail.pageLoading) {
@@ -16315,37 +16374,18 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     return Boolean(el?.isConnected && !el.closest('[hidden]') &&
       el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
   }
-  function shelterDialogTransparent(dialog) {
-    for(let node=dialog;node;node=node.parentElement)if(getComputedStyle(node).opacity==='0')return true;
-    return false;
-  }
-  function shelterDialogClosed(dialog) {
-    return (dialog.hasAttribute('data-closed')||dialog.dataset.state==='closed')&&
-      !dialog.hasAttribute('data-open')&&dialog.dataset.state!=='open';
-  }
-  function shelterDialogGone(dialog) {
-    if(!dialog?.isConnected)return true;
-    if(!shelterDialogClosed(dialog)||!shelterDialogTransparent(dialog)||dialog.contains(document.activeElement)||
-      dialog.querySelector('[role="dialog"],[role="alertdialog"],dialog[open]')||
-      document.querySelector(':modal,body[data-scroll-locked],[data-base-ui-scroll-locked]')||getComputedStyle(document.body).pointerEvents==='none'||
-      [...document.querySelectorAll('main,[role="main"],[role="tablist"][aria-label="避难所"]')].some(main=>main.getClientRects().length&&main.closest('[inert],[aria-hidden="true"],[data-base-ui-inert]'))||
-      [...document.querySelectorAll('[data-slot="dialog-overlay"],[data-slot="alert-dialog-overlay"]')].some(overlay=>rendered(overlay)&&getComputedStyle(overlay).pointerEvents!=='none'))return false;
-    return Boolean(dialog.closest('[inert]'))||[dialog,...dialog.querySelectorAll('*')].every(node=>getComputedStyle(node).pointerEvents==='none');
-  }
+  const shelterDialogTransparent=nativeDialogTransparent, shelterDialogClosed=nativeDialogClosed, shelterDialogGone=nativeDialogGone;
   function visible(el) {
-    if(!rendered(el)||el.closest('[aria-hidden="true"]'))return false;
-    const closed=inShelter()&&el.closest(':is([role="dialog"],[role="alertdialog"]):is([data-state="closed"],[data-closed])');
-    return !closed||!shelterDialogGone(closed);
+    if(!rendered(el))return false;
+    return el.closest('[aria-hidden="true"]')?lockedClosingDialog(el):liveDialogContent(el);
   }
   function usable(el) {
     if(!visible(el)||el.closest('[inert]')||el.matches(':disabled, [aria-disabled="true"]'))return false;
-    const dialog=inShelter()&&el.closest('[role="dialog"],[role="alertdialog"]');
-    return !dialog||!shelterDialogClosed(dialog)&&!shelterDialogTransparent(dialog);
+    return nativeControlReady(el);
   }
   function currentElement(elements) { return locator.pick(elements); }
   function sectionsNamed(title) {
-    return [...document.querySelectorAll('section')].filter(el =>
-      [...el.querySelectorAll('h2')].some(heading => textOf(heading) === title));
+    return owningSections([...document.querySelectorAll('section h2')].filter(heading=>textOf(heading)===title));
   }
   function section(title) { return currentElement(sectionsNamed(title)); }
   function buttonIn(root, matcher) {
@@ -16396,9 +16436,22 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const label = currentElement([...(root?.querySelectorAll('label') || [])].filter(el => textOf(el) === '允许使用今日突发额度'));
     const burst = currentElement(label?.querySelectorAll('input[type="checkbox"]'));
     const high = buttonIn(currentElement(root?.querySelectorAll('[aria-label="自动组队偏好"]')), '高星优先');
-    const routeButton = name => currentElement([...(routes?.querySelectorAll('button') || [])].filter(el =>
-      [...el.querySelectorAll('span')].some(span => textOf(span) === name)));
-    return { root, absent: panels.length === 0, count, burst, high, routeButton, forecast: forecast(root) };
+    const routeCards = [...(routes?.querySelectorAll('button[aria-pressed]') || [])];
+    const eightHourButton = currentElement(routeCards.filter(button => {
+      const column=button.querySelector(':scope > span:nth-child(2)');
+      const duration=textOf(column?.querySelector(':scope > span')??column)
+        .match(/^(\d+(?:\.\d{1,2})?)\s*h(?:\s*\(运输缩短\s*(\d+(?:\.\d)?)%\))?$/);
+      if(!duration)return false;
+      const hours=Number(duration[1]),percent=Number(duration[2]??0);
+      if(!duration[2])return hours===8;
+      const fraction=1-percent/100, halfHourRounding=0.005, halfFractionRounding=0.0005;
+      if(hours<=0||fraction<=halfFractionRounding||fraction>1)return false;
+      const shortest=Math.ceil((hours-halfHourRounding)/(fraction+halfFractionRounding)-1e-9);
+      const longest=Math.floor((hours+halfHourRounding)/(fraction-halfFractionRounding)+1e-9);
+      return shortest===8&&longest===8;
+    }));
+    const routeName=textOf(eightHourButton?.querySelector(':scope > span:first-child > span:first-child'));
+    return { root, absent: panels.length === 0, count, burst, high, eightHourButton, routeName, forecast: forecast(root) };
   }
   function nativePending() {
     const records = [];
@@ -16459,7 +16512,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     perform();
   }
   function matchesPlan(fields) {
-    return fields.routeButton(plan.route)?.getAttribute('aria-pressed') === 'true' &&
+    return fields.routeName===plan.route&&locator.readable(fields.eightHourButton)&&fields.eightHourButton.getAttribute('aria-pressed') === 'true' &&
       fields.high?.getAttribute('aria-pressed') === 'true' &&
       Number(fields.count?.value) === plan.maxTeams && fields.burst?.checked === plan.allowBurst;
   }
@@ -16700,7 +16753,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   function claimBlocksVisits() { return claimWait && !claimWait.reviewAt; }
   function waitForClaimReview(running,errors) {
     if (navigator.onLine&&!errors&&!plan&&!farmWritesInFlight&&!nativePending().length&&
-        !document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')) {
+        !remainingNativeDialogs().length) {
       if (Date.now()>=claimWait.reviewAt) saveClaimWait({...claimWait,reviewAt:Date.now()+CLAIM_REVIEW_MS});
       if (maybeVisitScheduled(running)) return;
     }
@@ -16870,7 +16923,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         if (Date.now() - farmEntryAt >= 10000) pauseFarm('最新体力已足够，但刷新后农场仍显示旧值；请核对页面后开启农场');
         else say('已刷新核对体力，等待农场页面更新');
       } else if (!plan && !claimBlocksVisits() && !nativePending().length &&
-          !document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+          !remainingNativeDialogs().length) {
         offer('farm:stamina-sync', '刷新农场，核对已恢复的体力', () => {
           staminaSync = { at: Date.now(), reloadFrom: claimPageId };
           sessionStorage.setItem(STAMINA_SYNC, JSON.stringify(staminaSync));
@@ -17043,7 +17096,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   function farmStep() {
     farmEntryAt ||= Date.now();
     const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].filter(visible);
-    if(seedWindow?.dialog&&!seedWindow.dialog.isConnected&&!seedWindow.cancelReason){seedWindow=null;ownSeedDialog=null;openingSeedsAt=0;}
+    if(seedWindow?.dialog&&nativeDialogGone(seedWindow.dialog)&&!seedWindow.cancelReason){seedWindow=null;ownSeedDialog=null;openingSeedsAt=0;}
     bindNativeWindow(seedWindow,dialogs);
     if(seedWindow?.dialog)ownSeedDialog=seedWindow.dialog;
     if(seedWindow&&(!farmPlan||seedWindow.cancelReason)){
@@ -17532,8 +17585,20 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       quoteAgeMs:auctionView?Math.max(0,Date.now()-auctionView.at):null});
     auctionSummary=null;
   }
+  function pageErrorText() {
+    const nodes=[...document.querySelectorAll(':is([role="status"],[role="alert"]):is(.text-destructive,.bg-destructive)')];
+    if(inStock()){
+      const headings=[...document.querySelectorAll('h1')].filter(el=>visible(el)&&textOf(el)==='模型股市');
+      const root=headings.length===1?headings[0].closest('section,main,[role="main"]'):null;
+      for(const message of document.querySelectorAll('div[class~="border-destructive/40"][class~="bg-destructive/10"] > p.text-destructive')){
+        const banner=message.parentElement;
+        if(root?banner.parentElement===root:!headings.length&&banner.parentElement?.matches('section')&&[...banner.children].some(el=>el.matches('button')&&textOf(el)==='重试'))nodes.push(message);
+      }
+    }
+    return nodes.filter(visible).map(textOf).join(' ');
+  }
   function auctionAccountWarning() {
-    const errors=[...document.querySelectorAll('[role="status"].text-destructive,[role="status"].bg-destructive,[role="alert"].text-destructive,[role="alert"].bg-destructive')].filter(visible).map(textOf).join(' ');
+    const errors=pageErrorText();
     if(!/\b(?:401|403|429)\b|cyber_abuse|abuse_detected|user_disabled|未登录|登录.*(?:失效|过期)|账号已切换|封禁|禁用|访问被拒绝|权限不足|频率|频繁|限流|rate.?limit|unauthori[sz]ed|forbidden/i.test(errors))return false;
     pauseAccount('游戏提示登录、权限或限流异常');return true;
   }
@@ -17583,7 +17648,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       say('拍卖优先，提前进入汽水交易');startNavigation('/shelter',travelLink('/shelter'));return true;
     }
     if(navigation)clearNavigation();
-    const tabs=[...document.querySelectorAll('[role="tab"]')].filter(tab=>textOf(tab)==='汽水交易'&&visible(tab));
+    const tabs=[...document.querySelectorAll('[role="tab"]')].filter(tab=>visible(tab)&&
+      (textOf(tab)==='汽水交易'||textOf(tab)==='交易市场'&&tab.closest('[role="tablist"][aria-label="避难所"]')));
+    if(tabs.length>1){say('交易入口不唯一，暂不操作');return true;}
     const tab=tabs.length===1?tabs[0]:null;
     if(tab&&tab.getAttribute('aria-selected')!=='true'){
       if(usable(tab))tab.click();else say('等待汽水交易入口');return true;
@@ -17655,6 +17722,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   },true);
 
   function step() {
+    if (host.hidden === onPage()) host.hidden = !onPage();
     if (enabled && sharedGroupPaused(PREF)) setEnabled(false);
     if(!enabled||pageFrozen){releaseLock?.();return;}
     syncDialogAnimations();
@@ -17680,7 +17748,6 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       shelterUiWait=null;shelterCollection=null;
       shelterWork = null; shelterStaffHold = false;shelterBuildWork=null;shelterRecallWork=null;shelterRescueWork=null;
     }
-    if (host.hidden === onPage()) host.hidden = !onPage();
     if(!handingOff){
       if(logSummaryDay!==Math.floor((Date.now()+8*3600000)/86400000))try{renderLogIncome();}catch{}
       if(onPage())try{log.receipts();}catch{/* Display failures must not pause native actions. */}
@@ -17701,7 +17768,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if (stockController) cancelStockRead();
       releaseLock?.(); return;
     }
-    const errors = [...document.querySelectorAll('[role="status"].text-destructive, [role="status"].bg-destructive, [role="alert"].text-destructive, [role="alert"].bg-destructive')].filter(visible).map(textOf).join(' ');
+    const errors = pageErrorText();
     if (/(?:\b(?:401|403|429)\b|cyber_abuse|abuse_detected|user_disabled|未登录|登录.*(?:失效|过期)|账号已切换|封禁|禁用|访问被拒绝|权限不足|频率|频繁|限流|rate.?limit|unauthori[sz]ed|forbidden)/i.test(errors)) {
       pauseAccount('游戏提示登录、权限或限流异常');
       return;
@@ -17761,7 +17828,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if(claimWait?.reviewAt){waitForClaimReview(section('进行中的远征'),errors);return;}
       if (q?.running > 0 && q.normal === 0 && (fields.root || fields.absent) && expeditionLoadWait.retriedHere(15000) &&
           !plan && !claimWait && !farmPlan && !farmWritesInFlight && !dispatchWindow && !errors && navigator.onLine &&
-          !document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]') && !nativePending().length) {
+          !remainingNativeDialogs().length && !nativePending().length) {
         const time = beijingTime(), running = section('进行中的远征');
         if ((!time.canBurst || q.burst === 0 || q.burst < q.burstMax || localStorage.getItem(BURST_DAY) === time.day) &&
             running && claimPageState(q, fields, errors).allUnderway && !overduePatrol(running) && maybeVisitScheduled(running)) return;
@@ -17869,7 +17936,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       return;
     }
 
-    // 服务器总是优先使用常态名额，因此先补巡逻，再派纯突发深渊。
+    // 服务器总是优先使用常态名额，因此先补常态，再派纯突发批次。
     const nowForBurst = beijingTime();
     const burstUsed = localStorage.getItem(BURST_DAY) === nowForBurst.day;
     const burst = q.normal === 0 && nowForBurst.canBurst && !burstUsed && q.burst > 0 && q.burst === q.burstMax;
@@ -17887,16 +17954,19 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         });
         return;
       }
-      say(burstUsed || q.burst < q.burstMax ? '今日突发已使用或额度不完整；持续等待远征归来' : '巡逻进行中；突发等待北京时间 1 点');
+      say(burstUsed || q.burst < q.burstMax ? '今日突发已使用或额度不完整；持续等待远征归来' : '远征进行中；突发等待北京时间 1 点');
       return;
     }
-    const route = burst ? '深渊远征' : '边境巡逻';
+    const route = fields.routeName;
     const maxTeams = burst ? Math.min(TEAM_LIMIT, q.burst) : TEAM_LIMIT;
-    const selected = fields.routeButton(route);
-    if (!selected) { waitForIdlePage(`未找到${route}路线`); return; }
+    const selected = fields.eightHourButton;
+    if (!selected || !route) {
+      if(maybeVisitScheduled(running))return;
+      say('无法唯一核对基础 8 小时路线；本轮不派遣'); return;
+    }
+    if(!usable(selected)){waitForIdlePage(`${route}路线按钮不可用`,{button:buttonState(selected)});return;}
     if (selected.getAttribute('aria-pressed') !== 'true') {
-      if (usable(selected)) offer(`route:${route}`, `选择${route}`, () => selected.click());
-      else waitForIdlePage(`${route}路线按钮不可用`, { button: buttonState(selected) });
+      offer(`route:${route}`, `选择${route}`, () => selected.click());
       return;
     }
     if (fields.high.getAttribute('aria-pressed') !== 'true') {
@@ -17935,7 +18005,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if (!usable(dispatch)) { waitForIdlePage('等待派遣按钮可以点击', { button: buttonState(dispatch) }); return; }
     const now = beijingTime();
     offer(`dispatch:${route}:${preview.total}:${q.normal}:${q.burst}:${now.day}`, `派出 ${preview.total} 队${route}`, () => {
-      if (burst) log.add('burst-schedule', now.inWindow ? '凌晨优先派遣深渊' : '发现完整未用额度，补派深渊', { day: now.day });
+      if (burst) log.add('burst-schedule', now.inWindow ? '凌晨优先派遣 8 小时远征' : '发现完整未用额度，补派 8 小时远征', { day: now.day, route });
       savePlan({ phase: 'opening', route, allowBurst: burst, maxTeams, total: preview.total,
         normal: preview.normal, burst: preview.burst, before: q, day: now.day, at: Date.now() });
       dispatchWindow=beginNativeWindow();

@@ -62,7 +62,7 @@ window.refreshAuction=async()=>{
 };
 window.renderAuction=()=>{
   const auction=am.visible?.auction;
-  game.innerHTML='<button role="tab" aria-selected="true">汽水交易</button>'+
+  game.innerHTML=(am.exchangeUI?'<div role="tablist" aria-label="避难所"><button role="tab" aria-selected="true">交易市场</button></div>':'<button role="tab" aria-selected="true">汽水交易</button>')+
     '<section id="auction-panel"><h2>每日拍卖</h2></section><section><h2>玩家市场</h2><button id="market-buy">买入</button></section>';
   document.getElementById('market-buy').onclick=()=>am.market++;
   const panel=document.getElementById('auction-panel');
@@ -98,6 +98,7 @@ window.renderShelter=()=>{
   if(sm.tab==='汽水交易'){renderAuction();return;}
   nativeShelter();
   const tab=document.createElement('button');tab.textContent='汽水交易';tab.setAttribute('role','tab');tab.setAttribute('aria-selected','false');
-  tab.onclick=()=>{sm.tab='汽水交易';am.tabs.push(clock);renderAuction();void refreshAuction();};game.append(tab);
+  tab.onclick=()=>{sm.tab='汽水交易';am.tabs.push(clock);renderAuction();void refreshAuction();};
+  if(am.exchangeUI){tab.textContent='交易市场';game.querySelector('[role="tablist"][aria-label="避难所"]').append(tab);}else game.append(tab);
 };
 </script>`;
