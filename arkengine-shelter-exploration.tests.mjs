@@ -123,6 +123,29 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
     assert.equal(await evaluate('sm.view.state.residents[0].away'),null);assert.equal(await evaluate('sm.view.state.resources.scrap'),319);
     assert.equal(await evaluate('sm.view.state.resources.stimpak'),3);assert.equal(await evaluate(pending),null);
   });
+  const modern=`${scene}${flag}sm.ui20261109=true;sm.modernExploreReturn=true;
+    Object.assign(s.residents[0],{id:116,name:'钱拾光'});Object.assign(s.explorers[0],{residentId:116,tier:4});
+    s.residents.push({...s.residents[0],id:36,name:'孙安然'});s.explorers.push({...s.explorers[0],id:12,residentId:36});`;
+  await t.test('新版废土领取：两名静默高架归来者按原行程各领取一次并释放',async()=>{
+    await setupShelter(modern);await drive(done,'two returned badges');
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.explorerId])'),[['explore_claim',11],['explore_claim',12]]);
+    assert.equal(await evaluate('sm.view.state.explorers.length'),0);assert.equal(await evaluate('sm.view.state.residents.every(p=>p.away===null)'),true);
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const problem of ['返程中','冲突','重复','溢出'])await t.test('新版废土领取：只跳过有问题的那队且摘要说明原因 '+problem,async()=>{
+    await setupShelter(`${modern}const render=renderShelter;window.renderShelter=()=>{render();if(sm.tab!=='废土')return;
+      const row=[...document.querySelectorAll('li')].find(li=>li.querySelector('p')?.textContent==='#116 钱拾光 · 静默高架');if(!row)return;
+      const badge=row.querySelector('span');${problem==='返程中'?`badge.textContent='返程中';const log=document.createElement('p');log.textContent='到家了';row.append(log);`:
+        problem==='冲突'?`const other=badge.cloneNode(true);other.textContent='已倒下';badge.after(other);`:
+        problem==='重复'?`const copy=row.cloneNode(true);copy.querySelector('span').textContent='返程中';row.after(copy);`:''}};
+      ${problem==='溢出'?`s.explorers[0].loot={...s.explorers[0].loot,scrap:99999};`:''}`);
+    await drive(done,'preserve one reward and claim the other');
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.explorerId])'),[['explore_claim',12]]);
+    assert.deepEqual(await evaluate('sm.view.state.explorers.map(e=>e.id)'),[11]);assert.equal(await evaluate(pending),null);
+    const check=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>e.type==='shelter-check').at(-1)`);
+    assert.match(check.data.exploreCheck.claimNote,problem==='溢出'?/溢出/:/核对|定位/);
+    assert.notEqual(check.detail,'本轮检查完成');
+  });
   await t.test('探险归来：多名归来者逐个处理，返程中、倒下和小队领取不误点',async()=>{
     await setupShelter(`${scene}${flag}
       for(let i=2;i<=4;i++){s.residents.push({...s.residents[0],id:i,name:'居民'+i,deadAt:i===4?clock-1:null});

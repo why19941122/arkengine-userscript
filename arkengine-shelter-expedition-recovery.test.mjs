@@ -23,6 +23,16 @@ function setup(kind='explore-start'){
   return {...state,recover,model,original,now};
 }
 
+test('普通废土行程：其他回执缺少探险列表时保留旧行程，明确空列表才清理过期记录',()=>{
+  const {context,model,now}=setup(),trip={id:11,resident:5,hours:8,at:now-8*86400000};
+  context.shelterState.campaign={roles:[],trips:[trip],attempts:[],heals:[],trainingRest:[]};
+  const receipt=vm.runInContext('recordShelterCampaign',context),pending={kind:'stimpak',targets:[6],
+    before:{campaign:{choice:{role:'medical'}}},result:{campaignProof:{at:now,mission:null}}};
+  delete model.state.explorers;receipt(pending,model);
+  assert.deepEqual(structuredClone(context.shelterState.campaign.trips),[trip]);
+  model.state.explorers=[];receipt(pending,model);assert.equal(context.shelterState.campaign.trips.length,0);
+});
+
 test('普通废土拒绝恢复：派遣和召回的明确拒绝归档后解除全局等待，并保存目标退避',()=>{
   for(const kind of ['explore-start','explore-recall']){
     const state=setup(kind);state.context.shelterState.pendingReadOnly=state.original.id;

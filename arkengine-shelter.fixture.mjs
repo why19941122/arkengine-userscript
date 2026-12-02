@@ -367,11 +367,13 @@ window.renderShelter=()=>{
    const start=button(root,'出发',{type:'explore_start'});start.onclick=()=>shelterAct({type:'explore_start',residentId:Number(person.value),tier:Number(tier.value),stimpaks:Number(needles.value),abyss:abyss.checked,...(sm.ui20261121&&sm.commission?{commission:sm.commission}:{})});content.append(root);
    for(const e of s.explorers||[]){
      const p=s.residents.find(p=>p.id===e.residentId);if(!p)continue;
-     const row=document.createElement('li'),title=document.createElement('p'),status=document.createElement('p');
+     const row=document.createElement('li'),title=document.createElement('p'),status=document.createElement(sm.modernExploreReturn?'span':'p');
      const zone=['锈蚀街区','沉没港口','晶体平原','方舟残骸','静默高架'][e.tier]||'深渊裂谷 第 '+(e.tier-4)+' 段';
      title.textContent=residentName(p)+' · '+(e.abyss?'深渊 ':'')+zone;
      const arrived=Number.isFinite(e.returnAt)&&e.returnAt<=clock;
-     status.textContent=p.deadAt!==null?'已倒下':arrived?'到家了':'返程中';row.append(title,status);
+     status.textContent=p.deadAt!==null?'已倒下':arrived?(sm.modernExploreReturn?'到家了，可领取':'到家了'):e.recalledAt!=null?'返程中':'探险中';
+     if(sm.modernExploreReturn){const header=document.createElement('div'),labels=document.createElement('div');labels.append(title,status);header.append(labels);row.append(header);}
+     else row.append(title,status);
      if(p.deadAt!==null)button(row,'花 100 废料救回（自动返程）',{type:'revive',residentId:p.id});
      else if(arrived)button(row,'领取',{type:'explore_claim',explorerId:e.id});
      else if(e.recalledAt===null||e.recalledAt===undefined){const recall=button(row,'召回',{type:'explore_recall',explorerId:e.id});recall.onclick=()=>{
