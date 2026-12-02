@@ -26,6 +26,16 @@ export async function shelterParentPreparationTests({t,setupShelter,reloadShelte
     for(const id of [5,6,7,327]){const candidate=sm.view.state.residents.find(p=>p.id===id);candidate.stats.cha=10;candidate.stats.end=9;}
     localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({...${state},parentPreparation:{version:1,pairs:[{a:5,b:327,at:clock,target:10},{a:6,b:7,at:clock,target:10}]}}));
     for(const id of [5,6,7])sm.view.state.residents.find(p=>p.id===id).stats.end=10;`);
+  await t.test('父母定位恢复：未找到的本人没有原单，其他家长同轮实际送训',async()=>{
+    await setupShelter(scene(`const stored=${state};stored.parentPreparation={version:1,pairs:[{a:4,b:5,at:clock,target:10},{a:6,b:7,at:clock,target:10}]};
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify(stored));
+      const render=renderShelter;window.renderShelter=()=>{render();for(const row of document.querySelectorAll('li'))
+        if(row.querySelector('button')?.textContent.includes('培养居民4'))row.remove();};`));
+    await drive(`sm.calls.some(call=>call.type==='assign'&&[5,6,7].includes(call.residentId)&&call.roomId===93)`,'another parent enters training',150);
+    const events=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(event=>event.type==='shelter-resident-unlocated'&&event.data.residentId===4)`);
+    assert.equal(events.length,1);assert.ok(events[0].data.retryAt>events[0].at);
+    assert.equal(await evaluate(`sm.calls.some(call=>call.type==='assign'&&call.residentId===4)`),false);
+  });
   for(const quick of [true,false])await t.test('十二月入训确认：耐力训练从100.0%开始，核对原居民后只送一次，快捷调岗='+quick,async()=>{
     await setupShelter(entryScene(true,quick));
     await drive(`document.querySelector('[role="alertdialog"] h2')?.textContent==='确认调动 #327 周北辰？'`,'original training dialog');

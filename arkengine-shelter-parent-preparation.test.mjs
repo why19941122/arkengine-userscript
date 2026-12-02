@@ -15,6 +15,22 @@ function singleTrainingSupply(){
   return x;
 }
 
+test('居民定位退避：只延后本人送训，刷新后仍选其他家长，换岗、换所或到期不再拦截',()=>{
+  const storage=new Map(),fresh=()=>{const fixture=setupParentPreparation(source);
+    fixture.context.sessionStorage={getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)};
+    return fixture;};
+  const initial=fresh(),first=training(initial.schedule())[0],model=initial.m();assert.ok(first);
+  const lookup=vm.runInContext('shelterTrainingLookupStops',initial.context),resident=model.state.residents.find(person=>person.id===first.id);
+  const [hold]=lookup(model,resident);assert.equal(hold.id,first.id);
+  const next=fresh(),nextModel=next.m(),nextLookup=vm.runInContext('shelterTrainingLookupStops',next.context);
+  assert.equal(nextLookup(nextModel)[0].id,first.id);
+  const moves=training(next.schedule());assert.ok(moves.length>0);assert.ok(moves.every(move=>move.id!==first.id));
+  assert.equal(nextLookup({...nextModel,view:{...nextModel.view,vaultNo:nextModel.view.vaultNo+1}}).length,0);
+  resident.roomId=999;assert.equal(lookup(model).length,0);
+  next.context.Date={now:()=>hold.until};assert.equal(nextLookup(nextModel).length,0);
+  assert.equal(training(next.schedule())[0].id,first.id);
+});
+
 test('滚动培养：接替单个发电家长，真实到岗后送训，不要求伴侣同时离岗',()=>{
   const x=singleTrainingSupply(),s=x.f.view.state,plan=x.schedule();
   assert.ok(!training(plan).some(a=>a.id===4));const move=x.api.staff(x.m());

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ark Engine 自动奇遇、秘境、远征与农场
 // @namespace    local.arkengine.auto-encounter
-// @version      1.17.167
+// @version      1.17.168
 // @updateURL    https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.meta.js
 // @downloadURL  https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js
 // @description  单页挂机：奇遇、秘境、远征、农场、避难所与股市按预约统一调度，保留原请求与七日本地日志。
@@ -1728,7 +1728,7 @@
     }
     return result;
   }
-  const SCRIPT_VERSION = '1.17.167';
+  const SCRIPT_VERSION = '1.17.168';
   function setPanelProperty(element,key,value) {
     if(element[key]!==value)element[key]=value;
   }
@@ -8075,7 +8075,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       const inTraining=new Set(s.residents.filter(p=>parentIds.has(p.id)&&p.deadAt===null&&p.adultAt<=now&&trainingRooms.has(p.roomId)).map(p=>p.id));
       const trainingFamilies=[...(record.families||[]),...preparationPairs].filter(f=>inTraining.has(f.a)||inTraining.has(f.b));
       const familyBusy=new Set(trainingFamilies.filter(f=>!preparationPairs.some(pair=>pair.a===f.a&&pair.b===f.b)).flatMap(f=>[f.a,f.b]));
-      const availableParents=pool.filter(p=>parentIds.has(p.id)&&!familyBusy.has(p.id)&&!reserved.has(p.id)&&!owned(p)&&home(p).hp>=.6*home(p).max&&
+      const availableParents=pool.filter(p=>parentIds.has(p.id)&&!record.trainingLookupHeld?.includes(p.id)&&!familyBusy.has(p.id)&&!reserved.has(p.id)&&!owned(p)&&home(p).hp>=.6*home(p).max&&
         (preparationOf(p)?trainingAt(p)===0||s.lastSettledAt>trainingAt(p):
           p.familyCooldownUntil>now&&trainingAt(p)<p.familyCooldownUntil-6*3600000));
       const parents=availableParents.filter(p=>safe([...projectedIds(),p.id]));
@@ -13713,7 +13713,19 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const rescueSkipped=typeof shelterRescueSkipped==='undefined'?[]:[...shelterRescueSkipped];
     for(const stop of shelterState.rescueStops||[])if(stop.rejected||
         typeof shelterRescueRoster==='function'&&stop.roster===shelterRescueRoster(m))rescueSkipped.push(`${stop.room}:${stop.kind}`);
-    return {skippedHealing,skippedQuestClaims,rescueSkipped,unlocated};
+    return {skippedHealing,skippedQuestClaims,rescueSkipped,unlocated,trainingLookupHeld:shelterTrainingLookupStops(m).map(entry=>entry.id)};
+  }
+  function shelterTrainingLookupStops(m,failed=null) {
+    const key='arkengine:auto-shelter:training-lookup:v1',now=Date.now(),until=now+5*60000;
+    try {
+      const saved=JSON.parse(sessionStorage.getItem(key)||'[]');
+      const stops=(Array.isArray(saved)?saved:[]).slice(-32).filter(entry=>entry?.vault===m.view.vaultNo&&
+        Number.isFinite(entry.until)&&entry.until>now&&entry.until<=until&&m.state.residents.some(person=>
+          person.id===entry.id&&person.roomId===entry.room&&person.name===entry.name));
+      if(!failed)return stops;
+      const updated=[...stops.filter(entry=>entry.id!==failed.id),{vault:m.view.vaultNo,id:failed.id,room:failed.roomId,name:failed.name,until}].slice(-32);
+      sessionStorage.setItem(key,JSON.stringify(updated));return updated;
+    } catch {return [];}
   }
   function shelterDailyCraftStaffing(m,plan) {
     if(plan.defense?.busy||shelterPending||shelterStaffHold||shelterStaffMode==='off'||shelterState.pair||shelterState.swap)return;
@@ -15018,7 +15030,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         textOf(cells[1])===`${level} 级${p.adultAt>m.now?' · 儿童':''}`&&Boolean(textOf(cells[2]));
       return textOf(heading).startsWith(`#${p.id} ${title} · `);
     };
-    const row = currentElement([...(root?.querySelectorAll('li > button') || [])].filter(b => {
+    const cards=[...(root?.querySelectorAll('li > button') || [])].filter(button=>!button.closest('details'));
+    const matchingRows=cards.filter(b => {
       const numbered=numberedRow(b);
       if(numbered!==null)return numbered;
       if(work.nativeId||work.identity.fields.includes('id'))return false;
@@ -15033,12 +15046,23 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         if(!match||work.identity.stats.some((v,i)=>v!==Number(match[i+1])))return false;
       }
       return !work.identity.fields.includes('location')||textOf(heading)===`${title} · ${work.identity.location.row}`;
-    }));
+    });
+    let row=currentElement(matchingRows),detailOnly=false;
+    if(!matchingRows.length){
+      const labelled=[...(root?.querySelectorAll('li select[aria-label]')||[])].filter(select=>!select.closest('details')&&
+        select.getAttribute('aria-label').normalize('NFKC').replace(/\s+/g,' ').trim()===`调动 #${p.id} ${name}`&&visible(select));
+      const owner=labelled.length===1?labelled[0].closest('li'):null;
+      const buttons=owner?cards.filter(button=>button.closest('li')===owner):[];
+      if(buttons.length===1&&[...buttons[0].querySelectorAll('span')].some(cell=>!cell.children.length&&textOf(cell)===`#${p.id} ${name}`)){
+        row=buttons[0];detailOnly=true;
+      }
+    }
     if (!usable(row)) {
       // Reuse an already visible, uniquely identified row. Narrow the list only
       // when that row is unavailable; pagination and identity checks stay intact.
-      if(usable(roomFilter)&&roomFilter.value!==roomValue&&[...roomFilter.options].some(o=>o.value===roomValue&&!o.disabled)){
+      if(!work.lookupAll&&!work.roomAttempted&&usable(roomFilter)&&roomFilter.value!==roomValue&&[...roomFilter.options].some(o=>o.value===roomValue&&!o.disabled)){
         offer('shelter:staff-room-filter','按当前岗位查找指定居民',()=>{
+          work.roomAttempted=true;
           Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(roomFilter,roomValue);
           roomFilter.dispatchEvent(new Event('change',{bubbles:true}));work.scannedPages=[];
         });return true;
@@ -15049,21 +15073,32 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         const visited=new Set([...(work.scannedPages||[]),+page[1]]);
         const target=Array.from({length:+page[2]},(_,i)=>i+1).find(n=>!visited.has(n));
         const next=target&&buttonIn(pager,target>+page[1]?'下一页':'上一页');
-        if(usable(next)){offer(`shelter:staff-page:${work.id}:${page[1]}`,'翻页查找指定居民',()=>{
-          work.scannedPages=[...visited];next.click();
+        const step=`${page[1]}:${target}`;
+        if(usable(next)&&work.lastPageStep!==step){offer(`shelter:staff-page:${work.id}:${page[1]}`,'翻页查找指定居民',()=>{
+          work.lastPageStep=step;work.scannedPages=[...visited];next.click();
         });return true;}
+      }
+      if(!work.lookupAll&&usable(roomFilter)&&roomFilter.value!=='all'&&[...roomFilter.options].some(option=>option.value==='all'&&!option.disabled)){
+        offer(`shelter:staff-all-rooms:${work.id}`,'当前房间找不到本人，改查全部房间',()=>{
+          work.lookupAll=true;work.scannedPages=[];work.lastPageStep=null;
+          Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(roomFilter,'all');
+          roomFilter.dispatchEvent(new Event('change',{bubbles:true}));
+        });return true;
       }
       if(work.submitted||work.manual||shelterPending||shelterState.pair||shelterState.swap){
         holdShelterStaff('未能唯一定位居民，本轮保留原岗位');shelterWork=null;return false;
       }
-      shelterExecutionDeferrals.set(shelterExecutionKey(work),{unlocated:true,residents:[work.id],note:'居民列表未能唯一定位，本次访问保留该居民岗位'});
-      log.add('shelter-resident-unlocated','未发送操作，仅跳过本次访问未能定位的居民',{residentId:work.id});
+      const retryAt=work.role==='training'&&work.purpose==='parent'?shelterTrainingLookupStops(m,p).find(entry=>entry.id===p.id)?.until:null;
+      shelterExecutionDeferrals.set(shelterExecutionKey(work),{unlocated:true,residents:[work.id],retryAt,
+        note:`未定位居民 #${work.id}；${retryAt?'此人送训延后五分钟，其他安排继续':'本次保留该居民岗位'}`});
+      log.add('shelter-resident-unlocated','未发送操作，仅跳过未能定位的居民',{residentId:work.id,role:work.role,from:p.roomId,to:work.room,
+        roomFilter:roomFilter?.value??null,page:page?.[0]??null,cards:cards.length,matches:matchingRows.length,allRoomFallback:Boolean(work.lookupAll),retryAt});
       shelterWork=null;cancelQueued();schedule();return true;
     }
-    const numberedTitle=numberedRow(row)===true;
+    const numberedTitle=detailOnly||numberedRow(row)===true;
     // The numbered list exposes the same native assign action without a detail dialog.
     // Keep training departures and quarters moves on the existing confirmation path.
-    if(numberedTitle&&(!work.kind||work.kind==='assign')&&
+    if(numberedTitle&&!detailOnly&&(!work.kind||work.kind==='assign')&&
       m.state.rooms.find(r=>r.id===work.from)?.type!=='training'&&m.state.rooms.find(r=>r.id===work.room)?.type!=='quarters'){
       const selects=[...row.parentElement.querySelectorAll(':scope > select')].filter(el=>
         el.getAttribute('aria-label')?.normalize('NFKC').replace(/\s+/g,' ').trim()===`调动 #${p.id} ${name}`);
@@ -15353,8 +15388,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     const deferred=[...shelterExecutionDeferrals.values()].filter(entry=>!entry.released);
     if(deferred.length&&!shelterPending){
-      delay=Math.min(delay,60000);
-      if(note==='本轮检查完成')note=`${deferred[0].note||'本轮未发送的安排已撤销'}；一分钟内重新核对`;
+      delay=Math.min(delay,...deferred.map(entry=>entry.retryAt?Math.max(0,entry.retryAt-Date.now()):60000));
+      if(note==='本轮检查完成')note=deferred[0].retryAt?deferred[0].note:`${deferred[0].note||'本轮未发送的安排已撤销'}；一分钟内重新核对`;
     }
     pendingReadOnly ??= shelterState.pendingReadOnly;
     let development=shelterState.development,populationAdvice=shelterState.populationAdvice,developmentTrace=shelterState.developmentTrace;
@@ -15409,7 +15444,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       const midnight = Date.parse(`${logDay(m.now+86400000)}T00:00:00+08:00`);
       const inspectionDue=shelterCampaign.dailyGoals?shelterInspectionDue(m):null;
       if(inspectionDue!==null&&inspectionDue>m.now)events.push(inspectionDue-m.now-Math.max(0,Date.now()-(shelterRead?.at??Date.now())));
-      events.push(midnight-m.now);
+      events.push(midnight-m.now,...shelterTrainingLookupStops(m).map(entry=>entry.until-Date.now()));
       if (events.length) delay = Math.max(urgentDefense?(diagnosticCampaign?.choice?5000:30000):60000,Math.min(delay,...events)+2000);
     }
     if(employmentContinuation){delay=Math.min(delay,employmentContinuation.recheckMs);note+='；仍有可直接就业成人，短间隔接续';}

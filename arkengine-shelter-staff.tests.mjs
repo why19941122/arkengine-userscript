@@ -76,6 +76,28 @@ export async function shelterStaffTests({t,setupShelter,reloadShelter,evaluate,p
       assert.equal(await evaluate('sm.residentOpens||0'),quick?0:2);
     }
   });
+  await t.test('居民定位恢复：房间筛选漏人时改查全部房间，跨页后仅调本人',async()=>{
+    const roster=`${scene}sm.ui20261109=true;sm.splitResidentTitle=true;sm.roomFilter='2';
+      const worker=sm.view.state.residents.pop();for(let id=10;id<22;id++)sm.view.state.residents.push({...structuredClone(worker),id,name:'儿童'+id,adultAt:clock+9999999});sm.view.state.residents.push(worker);
+    `;
+    await setupShelter(roster);await drive(done,'control with the same roster and food demand',150);
+    const control=await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`);assert.deepEqual(control[0],[5,3]);
+    await setupShelter(roster+`const render=renderShelter;window.renderShelter=()=>{render();if(sm.roomFilter==='rest')document.querySelector('select[aria-label="调动 #5 戊"]')?.closest('li').remove();};`);
+    await drive(done,'all rooms after stale room filter',150);
+    assert.deepEqual(await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`),control);
+  });
+  await t.test('居民定位恢复：卡片改版只打开编号详情复核，错误详情或重复卡均不调岗',async()=>{
+    for(const layout of ['wrapped','wrong','duplicate']){
+      await setupShelter(`${scene}sm.ui20261109=true;sm.splitResidentTitle=true;
+        const render=renderShelter;window.renderShelter=()=>{render();const select=document.querySelector('select[aria-label="调动 #5 戊"]');if(!select)return;
+          const row=select.closest('li'),btn=row.querySelector('button'),body=btn.lastElementChild,wrap=document.createElement('div');btn.append(wrap);wrap.append(body);
+          ${layout==='wrong'?`btn.onclick=()=>openResident(4);`:layout==='duplicate'?`row.after(row.cloneNode(true));`:''}};`);
+      if(layout==='wrong'){await drive(`!!document.querySelector('[data-staff-dialog]')`,'read-only wrong resident detail');await pulse(12000);}
+      else await drive(done,'wrapped resident '+layout,160);
+      assert.deepEqual(await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`),layout==='wrapped'?[[5,1]]:[]);
+      assert.equal(await evaluate('sm.residentOpens||0'),layout==='duplicate'?0:1);
+    }
+  });
   await t.test('新版UI：完全同名同级同属性同岗位由居民编号消歧，错误详情编号不发送',async()=>{
     for(const wrong of [false,true]){
       await setupShelter(`${scene}sm.ui20261109=true;sm.quickAssign=false;
