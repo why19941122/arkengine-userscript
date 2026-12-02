@@ -875,7 +875,6 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         {type,key,code,windowsVirtualKeyCode,modifiers,...(key==='Enter'&&type==='keyDown'?{text:'\r'}:{})},tab.sessionId);
     };
     await shelterExplorationTests({ t, setupShelter, reloadShelter, evaluate, pulse, drive, until, expStatus, trustedStaffKey });
-    await shelterConstructionTests({t,setupShelter,reloadShelter,evaluate,drive,pulse,until,trustedStaffKey});
     const withShelterBackground=async run=>{
       const foreground=await createTab();
       try{
@@ -888,6 +887,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         await until(()=>evaluate(`document.visibilityState==='visible'`),'shelter tab visible');
       }
     };
+    await shelterConstructionTests({t,setupShelter,reloadShelter,evaluate,drive,pulse,until,trustedStaffKey,withShelterBackground,injectAutomation:()=>evaluate(source)});
     await shelterCampaignTests({t,setupShelter,reloadShelter,evaluate,drive,pulse,until,trustedStaffKey,withShelterBackground,injectAutomation:()=>evaluate(source)});
     await currentGrowthTests({t,setupShelter,reloadShelter,evaluate,drive,pulse});
     await shelterStaffTests({ t, setupShelter, reloadShelter, evaluate, pulse, drive, until, expStatus, trustedStaffKey });

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ark Engine 自动奇遇、秘境、远征与农场
 // @namespace    local.arkengine.auto-encounter
-// @version      1.17.165
+// @version      1.17.166
 // @updateURL    https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.meta.js
 // @downloadURL  https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js
 // @description  单页挂机：奇遇、秘境、远征、农场、避难所与股市按预约统一调度，保留原请求与七日本地日志。
@@ -1728,7 +1728,7 @@
     }
     return result;
   }
-  const SCRIPT_VERSION = '1.17.165';
+  const SCRIPT_VERSION = '1.17.166';
   function setPanelProperty(element,key,value) {
     if(element[key]!==value)element[key]=value;
   }
@@ -5328,6 +5328,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   let shelterEnabled = localStorage.getItem(SHELTER_PREF) === 'true';
   let shelterStopFault='';
   const validShelterState = v => objectState(v) && Number.isFinite(v.nextAt) && typeof v.note === 'string' &&
+    (v.hiddenUpgradeRetryAt===undefined||Number.isFinite(v.hiddenUpgradeRetryAt)&&v.hiddenUpgradeRetryAt>=0)&&
     (v.defenseWaitKey===undefined||typeof v.defenseWaitKey==='string')&&
     (v.rescueStops===undefined||Array.isArray(v.rescueStops)&&v.rescueStops.every(stop=>objectState(stop)&&Number.isSafeInteger(stop.room)&&
       stop.room>0&&['raiders','fire','rats','leak','beast'].includes(stop.kind)&&typeof stop.roster==='string'&&
@@ -5503,7 +5504,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     shelterWriteGuard();
     if((parent.emergency?shelterPending?.emergency:shelterPending)?.id!==p.id)return false;
     if(p.lifecycle.hiddenExitAt!==undefined){
-      saveShelter({...shelterState,nextAt:Math.max(shelterState.nextAt,p.lifecycle.hiddenExitAt+5*60000),pendingReadOnly:undefined,note:'后台确认窗口未发送，已让出页面，稍后重新核对'});
+      const upgrade=p.kind==='upgrade';
+      saveShelter({...shelterState,nextAt:upgrade?p.lifecycle.hiddenExitAt+60000:Math.max(shelterState.nextAt,p.lifecycle.hiddenExitAt+5*60000),pendingReadOnly:undefined,
+        ...(upgrade?{hiddenUpgradeRetryAt:p.lifecycle.hiddenExitAt+30*60000}:{}),note:upgrade?'升级窗口未发送；继续其他任务，后台半小时后再试升级，前台可提前核对':'后台确认窗口未发送，已让出页面，稍后重新核对'});
     }
     if(parent.emergency)saveShelterEmergency(null,parent.id);else saveShelterPending(null);
     if(p.lifecycle.hiddenExitAt===undefined)saveShelter({...shelterState,nextAt:0,pendingReadOnly:undefined,note:'已撤销旧页面未发送的准备，重新核对当前安排'});
@@ -5666,9 +5669,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const blocked=Boolean(shelterPending&&!shelterWorkConfirm&&!shelterWork&&Date.now()-shelterPendingWaitStart(shelterPending)>=30000);
     setPanelProperty(shelterBlocker,'hidden',!blocked);
     if(blocked){
-      const p=shelterPending,who=p.kind==='assign'?`#${p.targets[0]} 调岗`:p.kind==='season'?'免费赛季领奖':`${p.kind} 原操作`;
+      const p=shelterPending,who=p.kind==='assign'?`#${p.targets[0]} 调岗`:p.kind==='upgrade'?`房间 #${p.targets[0]} 升级`:p.kind==='season'?'免费赛季领奖':`${p.kind} 原操作`;
       setPanelText(shelterBlockerText,`避难所已被旧${who}阻塞 ${Math.floor((Date.now()-shelterPendingWaitStart(p))/60000)} 分钟，生产调岗、配对和建设未执行。`+
-        (p.kind==='season'&&p.lifecycle?.phase==='prepared'?'领奖仍在发送前准备阶段；刷新游戏页并开启避难所后，会撤销旧准备，按当前档位重新检查。':p.kind==='assign'&&p.lifecycle?.phase==='prepared'?'调岗仍在发送前准备阶段；刷新游戏页后会撤销旧准备，按当前岗位重新安排，无需清除记录。':recoverable?'原记录缺少发送凭据；确认原弹窗已取消、未执行后，可在下方解除等待。':'原结果仍待核对，保留记录以免重复执行。')+
+        (p.kind==='upgrade'&&p.lifecycle?.phase==='prepared'?'原升级尚未绑定发送；刷新游戏页并开启避难所后，会撤销旧准备，再核对房间等级和费用。':p.kind==='season'&&p.lifecycle?.phase==='prepared'?'领奖仍在发送前准备阶段；刷新游戏页并开启避难所后，会撤销旧准备，按当前档位重新检查。':p.kind==='assign'&&p.lifecycle?.phase==='prepared'?'调岗仍在发送前准备阶段；刷新游戏页后会撤销旧准备，按当前岗位重新安排，无需清除记录。':recoverable?'原记录缺少发送凭据；确认原弹窗已取消、未执行后，可在下方解除等待。':'原结果仍待核对，保留记录以免重复执行。')+
         (!enabled?'总开关也处于暂停。':'')+(!shelterEnabled?'避难所已暂停，开启后才会重新核对岗位。':''));
     }
     setPanelProperty(shelterFields['cancel-old-assignment'],'hidden',!recoverable||!blocked);
@@ -10155,6 +10158,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       }
     }
     candidates.sort(compareProjects);
+    if(policy?.hiddenUpgradeWait){
+      for(let index=candidates.length-1;index>=0;index--)if(candidates[index].kind==='upgrade')candidates.splice(index,1);
+      notes.push('上次后台升级确认窗口持续透明，暂缓升级，仍比较建造与补岗；回到前台或退避到期后再核对升级。');
+    }
     const leading=candidates.find(c=>c.priority<70);
     if(developing&&(policy?.build||policy?.upgrade)&&!policy.pending&&!retainedFunding&&!retainedMaterials&&
         (!leading||leading.kind==='staff'&&leading.type==='scrap')&&!shortages.length&&!campaign.defense?.busy&&
@@ -10370,7 +10377,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   }
   function shelterConstructionPolicy(config,state,pending,localNow,serverNow) {
     const commitments=shelterConstructionCommitments(state,pending);
-    return {...config,budgetMode:shelterUsesStockBudget(config)?'stock':'daily',commitments,
+    return {...config,...(state.hiddenUpgradeRetryAt>localNow&&typeof document!=='undefined'&&document.visibilityState==='hidden'?{upgrade:false,hiddenUpgradeWait:true}:{}),budgetMode:shelterUsesStockBudget(config)?'stock':'daily',commitments,
       scrapReserve:config.scrapReserve+commitments.scrap,partsReserve:config.partsReserve+commitments.parts,
       spent:shelterConstructionSpent(state,pending,localNow),
       budgetReleases:shelterConstructionBudgetCalendar(state,localNow,serverNow)};
@@ -12909,10 +12916,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     for(const work of [shelterRecallWork,shelterWorkConfirm,shelterWork])if(work){work.hiddenCancelAt=null;work.visibleWaitAt=null;}
   });
   function shelterHiddenCloseDue(w,button) {
-    if(document.visibilityState!=='hidden'||usable(button)||!shelterEntryAt||Date.now()-shelterEntryAt<=shelterVisitBudget().finishLimitMs){
+    const upgrade=w===shelterWorkConfirm&&w.construction&&w.cancelling;
+    if(document.visibilityState!=='hidden'||usable(button)||!shelterEntryAt||!upgrade&&Date.now()-shelterEntryAt<=shelterVisitBudget().finishLimitMs){
       w.hiddenCancelAt=null;return false;
     }
-    const now=Date.now();w.hiddenCancelAt??=now;return now-w.hiddenCancelAt>=60000&&navigator.onLine;
+    const now=Date.now();w.hiddenCancelAt??=now;return now-w.hiddenCancelAt>=(upgrade?15000:60000)&&navigator.onLine;
   }
   function shelterControlWaitExpired(w,phase,button) {
     if(w.waitControl!==phase){w.waitControl=phase;w.visibleWaitAt=null;}
@@ -13106,7 +13114,21 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       shelterEntryAt&&Date.now()-shelterEntryAt>shelterVisitBudget().finishLimitMs?'本轮访问时限已到，取消未发送的居民安排':
       shown&&(!description||!w.accept(description))?'居民确认说明与已核对规则不符':'';
     if(reason)return shelterCancelWorkConfirmation(w,dialog,reason);
+    if(shown&&w.construction&&document.visibilityState==='hidden'&&!w.enterChecked&&
+        dialog.matches('[role="alertdialog"][data-open]:not([data-closed]):not([data-ending-style])')&&!dialog.closest('[inert],[aria-hidden="true"]')&&
+        dialog.classList.contains('data-open:animate-in')&&dialog.classList.contains('data-open:fade-in-0')&&
+        getComputedStyle(dialog).opacity==='0'&&getComputedStyle(dialog).animationName==='enter'){
+      const enter=dialog.getAnimations().filter(animation=>animation.animationName==='enter'&&animation.effect?.target===dialog);
+      if(enter.length===1){
+        w.enterChecked=true;
+        try{enter[0].finish();}catch{}
+        log.add('shelter-upgrade-enter-check','后台升级确认窗进场动画已核对；仍以当前可见性和费用决定是否确认',
+          {room:w.work.project.id,transparent:shelterDialogTransparent(dialog)});
+      }
+    }
     if(!shown||!usable(confirm)){
+      if(shown&&w.construction&&document.visibilityState==='hidden'&&shelterDialogTransparent(dialog)&&Date.now()-w.at>=15000)
+        return shelterCancelWorkConfirmation(w,dialog,'后台升级确认窗口持续透明，撤销未发送升级');
       if(shelterControlWaitExpired(w,'confirm',confirm))return shelterCancelWorkConfirmation(w,dialog,'前台居民确认控件持续不可用，取消未发送的居民安排');
       return true;
     }
@@ -15594,6 +15616,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         if(independent&&(continueShelterAction||!shelterIndependentDefense(shelterPending,campaign,m,shelterCampaign,readStartedAt))||
           !independent&&shelterPending?.emergency)throw Error('避难所原操作与紧急动作不能独立核对');
         const action=body?.action,expected=shelterRequestAction(kind,kind==='season'?targets.slice(submitted):targets);
+        if(kind==='upgrade'&&manual&&confirmation.cancelling&&capture.cancelled&&!submitted&&!inFlight&&getPending()?.id===id&&
+            getPending().lifecycle?.phase==='prepared'&&objectState(body)&&Object.keys(body).length===2&&
+            /^[A-Za-z0-9-]{8,64}$/.test(body.idempotencyKey||'')&&shelterActionMatches(action,expected))
+          throw Object.assign(Error('升级已经撤销，本次确认未发送；等待人工操作结束后重查'),{code:'shelter-confirmation-changed'});
         if(capture.cancelled||inFlight||submitted>=(kind==='season'?targets.length:1)||!active||accountStopReason()||getPending()?.id!==id||
           !manual&&(!enabled||localStorage.getItem(PREF)==='false'||!shelterEnabled||
           kind==='explore'&&!shelterExploreClaim&&!shelterCampaign.explore||kind==='assign'&&!campaign&&shelterStaffMode==='off'||
@@ -15749,6 +15775,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const next=shelterDevelopmentPlan(m,shelterPopulationTarget,campaign,shelterLevelTarget).next,c=next.project;
     const craft=shelterDailyCraft(m,shelterCampaign,shelterConstruction,shelterState,shelterPending,Date.now(),c);
     if(craft)return craft;
+    if(c?.kind==='upgrade'&&campaign.constructionPolicy?.hiddenUpgradeWait)return null;
     if(allowPlanningWait&&next.kind==='level-planning')return {kind:'development-wait',reason:next.reason};
     const reason=next.status!=='ready'?`${next.title}：${next.reason}`:
       shelterConstructionAllowance(c,m,shelterConstruction,shelterState,shelterPending,Date.now());

@@ -251,6 +251,16 @@ test('废料仓压：仅升级开启时可升仓；净增、在建仓容、供�
   s.resources.scrap=m.caps.scrap-1;room.upgradeAt=m.now+3600000;assert.equal(pressure(plan(x.m())).length,0);
 });
 
+test('十二月升级退避只限制后台升级，照常规划新仓或补岗，前台和到期恢复',()=>{
+  const x=setup(),s=x.f.view.state,room=s.rooms.find(r=>r.type==='storage');room.level=2;s.residents[8].roomId=null;
+  s.resources.scrap=x.m().caps.scrap-1;const m=x.m(),buildPolicy=fn(x,'shelterConstructionPolicy'),state={hiddenUpgradeRetryAt:m.now+1800000};
+  const plan=(visibility,now,build)=>{x.context.document={visibilityState:visibility};const policy=buildPolicy({...x.f.construction,upgrade:true,build},state,null,now,m.now);
+    return x.api.development(m,200,{enabled:true,projects:[],constructionPolicy:policy},null).next.project;};
+  assert.equal(plan('hidden',m.now,true).type,'storage');assert.equal(plan('hidden',m.now,true).kind,'build');
+  assert.equal(plan('hidden',m.now,false).kind,'staff');assert.equal(plan('visible',m.now,false).kind,'upgrade');
+  assert.equal(plan('hidden',state.hiddenUpgradeRetryAt,false).kind,'upgrade');
+});
+
 test('批准策略：可用其他宿舍接续旧家庭，不改已有感情或待产家庭',()=>{
   for(const established of [false,true]){
     const x=setup(),s=x.f.view.state;x.context.shelterState.families=[{a:4,b:5,room:7}];

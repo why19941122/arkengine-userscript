@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-export async function shelterConstructionTests({t,setupShelter,reloadShelter,evaluate,drive,pulse,until,trustedStaffKey}) {
+export async function shelterConstructionTests({t,setupShelter,reloadShelter,evaluate,drive,pulse,until,trustedStaffKey,withShelterBackground,injectAutomation}) {
   const panel="document.getElementById('ark-auto-expedition').shadowRoot";
   const pending="JSON.parse(localStorage.getItem('arkengine:auto-shelter:pending:v1'))";
   const state="JSON.parse(localStorage.getItem('arkengine:auto-shelter:schedule:v1'))";
@@ -21,6 +21,39 @@ export async function shelterConstructionTests({t,setupShelter,reloadShelter,eva
 
   const stockBudget=config({scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0});
   const currentUpgrade=scene+config()+`sm.ui20261121=true;sm.ui20261109=true;`;
+  const frozenUpgrade=currentUpgrade+`const style=document.createElement('style');style.textContent='@keyframes enter{from{opacity:0}to{opacity:1}}[role="alertdialog"][data-open]{animation:enter 1s both paused}';document.head.append(style);
+    const mount=document.body.append.bind(document.body);document.body.append=(...nodes)=>{for(const d of nodes)if(d.getAttribute?.('role')==='alertdialog'){d.setAttribute('data-open','');d.classList.add('data-open:animate-in','data-open:fade-in-0');}return mount(...nodes)};`;
+  await t.test('十二月后台升级：已归属的进场动画停在零透明度，仍要读新快照后只扣一次',async()=>{
+    await setupShelter(frozenUpgrade);await withShelterBackground(async()=>{
+      await drive(`${calls}.length===1&&!${pending}`,'hidden upgrade completed once',48);
+      assert.equal(await evaluate('sm.view.state.resources.scrap'),100);assert.equal(await evaluate(`${state}.constructionLedger.length`),1);
+    });
+  });
+  await t.test('十二月后台升级：未知透明原因不点确认，限时返回，后台不马上重开同类窗口',async()=>{
+    await setupShelter(frozenUpgrade+`style.textContent='[role="alertdialog"]{opacity:0!important}';`);
+    await drive(`document.querySelector('[role="alertdialog"]')!==null`,'opaque guard fixture opened');
+    await evaluate(`window.addEventListener('pagehide',()=>sessionStorage.setItem('upgrade-exit',JSON.stringify({calls:sm.calls,clock,p:${pending}})));`);
+    await withShelterBackground(async()=>{
+      for(let i=0;i<9&&await evaluate(`location.pathname==='/shelter'`);i++)await pulse(10000);
+      await until(()=>evaluate(`location.pathname==='/activities/expedition'&&typeof addRuns==='function'`),'transparent upgrade yields within 90 seconds',2500);
+      const proof=await evaluate(`JSON.parse(sessionStorage.getItem('upgrade-exit'))`);assert.equal(proof.p.lifecycle.phase,'prepared');assert.deepEqual(proof.calls,[]);
+      await evaluate(`clock=${proof.clock};Math.random=()=>0;model.burst=0;addRuns(6);renderExp()`);await injectAutomation();await drive(`!${pending}`,'new page releases proven unsent upgrade',20);
+      assert.ok(await evaluate(`${state}.hiddenUpgradeRetryAt>clock+5*60000`));
+    });
+  });
+  await t.test('十二月后台升级：已决定撤销时人工确认，未交给传输不暂停避难所',async()=>{
+    await setupShelter(frozenUpgrade+`style.textContent='[role="alertdialog"]{opacity:0}'`);await drive(`!!document.querySelector('[role="alertdialog"]')`,'original upgrade pending');
+    await drive(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.some(e=>e.type==='shelter-work-control-wait'&&e.data.phase==='cancel')`,'cancel intent latched',45);
+    await evaluate(`document.querySelector('[role="alertdialog"]').style.opacity='1';document.querySelector('[role="alertdialog"] button:last-child').focus()`);await trustedStaffKey('Enter');
+    await pulse(1000);assert.deepEqual(await evaluate(calls),[]);assert.equal(await evaluate(pending),null);assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')`),'true');
+  });
+  for(const bound of [false,true])await t.test('十二月旧升级：74分钟记录跨刷新，'+(bound?'已绑定未知结果不重发':'未绑定重查后只升级一次'),async()=>{
+    await setupShelter(currentUpgrade);await drive(`!!document.querySelector('[role="alertdialog"]')`,'old upgrade prepared');
+    const old=await evaluate(`(()=>{const p=${pending};p.at-=74*60000;if(${bound}){p.constructionKey='unknown-upgrade-key';p.lifecycle={version:1,phase:'request-bound',page:p.lifecycle.page,requestKey:p.constructionKey,boundAt:p.at};}localStorage.setItem('arkengine:auto-shelter:pending:v1',JSON.stringify(p));return p;})()`);
+    await reloadShelter();
+    if(bound){await pulse(6000);await pulse(15000);assert.equal(await evaluate(`${pending}?.id`),old.id);assert.deepEqual(await evaluate(calls),[]);}
+    else {await drive(`${calls}.length===1&&!${pending}`,'fresh upgrade after unsent preparation',75);assert.equal(await evaluate(`${state}.constructionLedger.length`),1);}
+  });
   await t.test('v136升级：原生二次确认只提交一次并核对扣款',async()=>{
     await setupShelter(currentUpgrade);
     await drive(`!!document.querySelector('[role="alertdialog"]')`,'current upgrade confirmation');
