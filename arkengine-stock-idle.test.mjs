@@ -14,9 +14,9 @@ function fixture(){
     rules:{buyFeePct:2,sellFeePct:2.5,maxTradeTokens:10000,maxDailyBuyTokens:10000,maxPositionTokens:10000,reserveTokens:10000}};
   return {model:core.model(view,{tokens:10000}),ledger:{userId:77,hold:false,pending:null,entries:[],owned:{'1':{shares:100,cost:1000,modelName:'停滞旧仓',manual:false}}}};
 }
-test('股市空转：停滞旧仓无变化按5、15、30分钟退避，刷新保留，价格变化恢复5分钟',()=>{
+test('股市空转：停滞旧仓无变化逐步退避至两小时，刷新保留，价格变化恢复5分钟',()=>{
   const {model,ledger}=fixture();let at=now;
-  for(const delay of [300000,900000,1800000,1800000]){
+  for(const delay of [300000,900000,1800000,3600000,7200000,7200000]){
     const before=JSON.stringify(ledger),next=core.idleRecheck(model,config,ledger,at);
     assert.equal(next.delay,delay);assert.equal(JSON.stringify(ledger),before);
     ledger.idleCheck=JSON.parse(JSON.stringify(next));at+=delay;

@@ -15,6 +15,7 @@ function setup(path='/farm'){
     stockRecoverRejectedHold:()=>false,
     cancelQueued(){},cancelStockRead(){},cancelShelterRead(){},schedule(){},say(){},visible:()=>true,
     document:{querySelectorAll:()=>[]},sessionStorage:{removeItem:key=>storage.delete(key)},
+    localStorage:{getItem:()=>null},BURST_DAY:'burst',beijingTime:()=>({day:'2026-11-19'}),
     travelLink:path=>({path}),offer:(key,label,callback)=>offers.push({key,label,callback}),
     startNavigation:path=>navigations.push(path),textOf:element=>element.textContent,
     farmStaminaNeed:()=>null,displayedStamina:()=>null};
@@ -77,4 +78,16 @@ test('页面预约：远征页面读取实际完整到达时间，并保留跨�
   assert.equal(state.context.farmState.expeditionReviewAt,state.at+3600000);
   state.context.location.pathname='/stock';state.api.remember(null);
   assert.equal(state.context.farmState.expeditionAt,state.at+2400000);
+});
+
+test('八小时远征：已派突发且归期明确，不因旧的整点预约返回；临近归来仍唤醒',()=>{
+  const state=setup('/activities/expedition'),arrival=new Date(state.at+8*3600000);
+  const text=arrival.getFullYear()+'/'+(arrival.getMonth()+1)+'/'+arrival.getDate()+' '+arrival.toTimeString().slice(0,8);
+  state.context.localStorage.getItem=()=>state.context.beijingTime().day;
+  state.api.remember({querySelectorAll:()=>[{textContent:'完整到达: '+text}]});
+  assert.equal(state.context.farmState.expeditionReviewAt,arrival.getTime());
+  state.context.location.pathname='/stock';state.context.clock+=3600000;
+  state.context.farmEnabled=false;state.context.shelterEnabled=false;state.context.cultivation.dueAt=()=>Infinity;
+  state.context.stockLedger.nextAt=arrival.getTime();state.api.finish('stock');assert.equal(state.offers.length,0);
+  state.context.clock=arrival.getTime()-15000;state.api.finish('stock');state.offers[0].callback();assert.deepEqual(state.navigations,['/activities/expedition']);
 });

@@ -134,21 +134,22 @@ window.fetch=async (url,options)=>{
      for(const other of s.residents)if(other[a.slot+'Id']===item.id)other[a.slot+'Id']=null;
      p[a.slot+'Id']=item.id;
    } else if(a.type==='build'){
-     const base={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,radio:800}[a.room];
+     const base={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,radio:800,armory:600,tailor:600}[a.room];
      if(!base||(a.room==='training'?!['str','per','end','cha','int','agi','lck'].includes(a.trainStat):a.trainStat!==null)||s.rooms.some(r=>r.floor===a.floor&&r.col<=a.col&&r.col+r.width>a.col))throw Error('错误建造');
      const cost=Math.ceil(base*(1+.2*s.rooms.filter(r=>r.type===a.room).reduce((n,r)=>n+r.width,0)));
      if(s.resources.scrap<cost)throw Error('建造资金不足');s.resources.scrap-=cost;
      s.rooms.push({id:Math.max(...s.rooms.map(r=>r.id))+1,type:a.room,trainStat:a.trainStat,floor:a.floor,col:a.col,width:1,level:1,stored:0,builtAt:clock+600000,upgradeAt:null,incident:null,unpowered:false});
    } else if(a.type==='upgrade'){
-     const r=s.rooms.find(r=>r.id===a.roomId),base={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400}[r?.type];
+     const r=s.rooms.find(r=>r.id===a.roomId),base={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,armory:600,tailor:600}[r?.type];
      if(!r||!base||r.level>=3||r.upgradeAt!==null)throw Error('错误升级');
      const scrap=Math.ceil(base*r.width*(r.level===1?2.5:6)),parts=r.level===1?0:15*r.width;
      if(s.resources.scrap<scrap||s.resources.parts<parts)throw Error('升级资金不足');
      s.resources.scrap-=scrap;s.resources.parts-=parts;r.upgradeAt=clock+r.width*(r.level===1?1:3)*3600000;
    } else if(a.type==='craft'){
      const r=s.rooms.find(r=>r.id===a.roomId);
-     if(!r||!['armory','tailor'].includes(r.type)||r.craft||a.tier!==0||s.resources.scrap<80)throw Error('错误制作');
-     s.resources.scrap-=80;r.craft={tier:0,doneAt:clock+3600000};
+     const scrap=80*(a.tier+1)**2,parts=4*a.tier;
+     if(!r||!['armory','tailor'].includes(r.type)||r.craft||!Number.isInteger(a.tier)||a.tier<0||a.tier>Math.min(6,r.level*2)||s.resources.scrap<scrap||s.resources.parts<parts)throw Error('错误制作');
+     s.resources.scrap-=scrap;s.resources.parts-=parts;r.craft={tier:a.tier,doneAt:clock+3600000};
    } else if(a.type==='dig'){
      const cost=Math.ceil(120*(s.depth+1)**1.4);if(s.digging||s.resources.scrap<cost)throw Error('错误下挖');
      s.resources.scrap-=cost;s.digging={floor:s.depth+1,doneAt:clock+3600000};
@@ -209,7 +210,7 @@ window.fixtureConfirm=async(title,description)=>{
 };
 window.shelterAct=async a=>{
  if(sm.ui20261121&&a.type==='upgrade'){
-   const room=sm.view.state.rooms.find(room=>room.id===a.roomId),base={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400}[room.type];
+   const room=sm.view.state.rooms.find(room=>room.id===a.roomId),base={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,armory:600,tailor:600}[room.type];
    const scrap=Math.ceil(base*room.width*(room.level===1?2.5:6)),parts=room.level===1?0:15*room.width;
    if(!await fixtureConfirm('确认升级房间？','将扣除 '+scrap.toLocaleString('en-US')+' 废料和 '+parts+' 零件，施工期间暂停生产。'))return false;
  }
@@ -249,7 +250,7 @@ window.openConstruction=(kind,target)=>{
  const actionButton=(root,text,action)=>{const b=document.createElement('button');b.textContent=text;b.onclick=async()=>{if(await shelterAct(sm.constructionWrong?{...action,roomId:999}:action))close();};root.append(b);};
  if(kind==='build'){
    const ul=document.createElement('ul');d.append(ul);
-   for(const [type,base] of Object.entries({power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,radio:800})){
+   for(const [type,base] of Object.entries({power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,radio:800,armory:600,tailor:600})){
      const row=document.createElement('li');row.innerHTML='<p>'+shelterLabels[type]+'</p>';ul.append(row);
      const cost=Math.ceil(base*(1+.2*s.rooms.filter(r=>r.type===type).reduce((n,r)=>n+r.width,0)));
      const action={type:'build',room:type,...target,trainStat:type==='training'?'str':null};
@@ -264,8 +265,8 @@ window.openConstruction=(kind,target)=>{
    }
  }else if(kind==='upgrade'){
    if(r.incident&&!sm.hideRescue){const rescue=document.createElement('button');rescue.textContent='一键救援（最多 3 人）';rescue.onclick=()=>shelterAct({type:'rescue_incident',roomId:r.id});d.append(rescue);}
-   if(['armory','tailor'].includes(r.type)&&!r.craft)actionButton(d,'0 档 · 80 废料',{type:'craft',roomId:r.id,tier:0});
-   const base={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400}[r.type],parts=r.level===1?0:15*r.width;
+   if(['armory','tailor'].includes(r.type)&&!r.craft)for(let tier=0;tier<=Math.min(6,r.level*2);tier++)actionButton(d,tier+' 档 · '+(80*(tier+1)**2).toLocaleString('en-US')+' 废料'+(tier?' '+4*tier+' 零件':''),{type:'craft',roomId:r.id,tier});
+   const base={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,armory:600,tailor:600}[r.type],parts=r.level===1?0:15*r.width;
    actionButton(d,'升到 '+(r.level+1)+' 级 · '+(Math.ceil(base*r.width*(r.level===1?2.5:6))+(sm.wrongConstructionPrice||0))+' 废料'+(parts?' '+parts+' 零件':'')+' · 1小时0分',{type:'upgrade',roomId:r.id});
  }else{
    const cost=Math.ceil(120*(s.depth+1)**1.4),p=document.createElement(sm.ui20261109?'div':'p');

@@ -3454,6 +3454,34 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       {key:'win',target:7,reward:{scrap:440,parts:3,points:30}},{key:'baby',target:1,reward:{scrap:440,parts:3,points:30}}];
     s.daily.counters={craft:0,win:7,baby:0};s.daily.claimed=[1];
     s.rooms.push({...s.rooms[0],id:90,type:'tailor',floor:3,col:2,level:1});s.residents[5].roomId=4;`);
+  for(const type of ['armory','tailor'])await t.test('余料装备浏览器：无每日任务实际补员并制作 '+type,async()=>{
+    await setupShelter(scene({surplusGear:true},`localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
+      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:false,upgrade:false,dig:false,scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:2}));
+      s.resources.scrap=6300;s.resources.parts=20;s.rooms.push({...s.rooms[0],id:90,type:'${type}',floor:3,col:2,level:2});`));
+    await drive(`sm.calls.some(c=>c.type==='craft')`,'surplus gear starts',180);
+    await settle('surplus craft receipt');
+    const calls=await evaluate('sm.calls'),index=calls.findIndex(action=>action.type==='craft');
+    assert.ok(calls.slice(0,index).some(action=>action.type==='assign'&&action.roomId===90));
+    assert.equal(calls[index].roomId,90);assert.equal(calls[index].tier,4);
+    assert.ok(await evaluate(`${state}.constructionLedger.some(row=>row.scrap===2000&&row.parts===16)`));
+    const before=await evaluate(`${state}.constructionLedger.filter(row=>row.scrap===2000&&row.parts===16).map(row=>row.id)`);
+    await reloadCampaign();await drive(`${state}.nextAt>clock&&!${pending}`,'surplus craft reload');
+    assert.deepEqual(await evaluate(`${state}.constructionLedger.filter(row=>row.scrap===2000&&row.parts===16).map(row=>row.id)`),before);
+  });
+  for(const type of ['armory','tailor'])await t.test('余料装备浏览器：补建缺少的 '+type,async()=>{
+    await setupShelter(scene({surplusGear:true},`localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
+      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:true,upgrade:false,dig:false,scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:2}));
+      s.resources.scrap=6300;s.rooms.push({...s.rooms[0],id:90,type:'${type==='armory'?'tailor':'armory'}',floor:3,col:2});`));
+    await drive(`sm.calls.some(c=>c.type==='build'&&c.room==='${type}')`,'missing gear workshop starts',180);
+    await settle('missing workshop confirmed');assert.ok(await evaluate(`${state}.constructionLedger.some(row=>row.scrap===600&&row.parts===0)`));
+  });
+  for(const type of ['armory','tailor'])await t.test('余料装备浏览器：实际升级 '+type,async()=>{
+    await setupShelter(scene({surplusGear:true},`localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
+      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:false,upgrade:true,dig:false,scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:2}));
+      sm.ui20261121=true;s.resources.scrap=6300;s.rooms.push({...s.rooms[0],id:90,type:'${type}',floor:3,col:2,level:1});`));
+    await drive(`sm.calls.some(c=>c.type==='upgrade'&&c.roomId===90)`,'surplus gear upgrade',180);
+    await settle('surplus upgrade confirmed');assert.ok(await evaluate(`${state}.constructionLedger.some(row=>row.scrap===1500&&row.parts===0)`));
+  });
   await t.test('每日制作补员浏览器：空制作房到岗开工，刷新不重做，完工领奖并释放临时工',async()=>{
     await setupShelter(craftStaffScene());await drive(`sm.calls.some(c=>c.type==='craft')`,'staff then craft',150);
     await settle('craft waiting');
@@ -3463,7 +3491,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await reloadCampaign();await settle('staffed craft reload');
     assert.equal(await evaluate(`sm.calls.filter(a=>a.type==='craft').length`),1);
     assert.equal(await evaluate(`${state}.campaign.roles.find(r=>r.id===${move.residentId}).role`),'craftDaily');
-    await evaluate(`sm.view.state.rooms.find(r=>r.id===90).craft=null;sm.view.state.daily.counters.craft=1;`);
+    await evaluate(`{const room=sm.view.state.rooms.find(r=>r.id===90);clock=Math.max(clock,room.craft.doneAt,${state}.nextAt);room.craft=null;sm.view.state.daily.counters.craft=1;}`);
     await reloadCampaign();await settle('craft reward and return');
     assert.ok(await evaluate('sm.view.state.daily.claimed.includes(0)'));
     assert.notEqual(await evaluate(`sm.view.state.residents.find(p=>p.id===${move.residentId}).roomId`),90);
