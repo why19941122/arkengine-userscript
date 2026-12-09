@@ -66,7 +66,7 @@ window.fetch=async (url,options)=>{
    const envelope=JSON.parse(options.body),a={...envelope.action,idempotencyKey:envelope.idempotencyKey};sm.calls.push(a);
    if(a.type==='assign')(sm.assignmentOrigins??=[]).push({...a,from:sm.view.state.residents.find(p=>p.id===a.residentId)?.roomId});
    if(sm.receipts[envelope.idempotencyKey])return new Response(JSON.stringify(sm.receipts[envelope.idempotencyKey]));
-   if(sm.mode==='unknown'||sm.assignUnknown&&a.type==='assign'||sm.equipUnknown&&a.type==='equip'||sm.inspectionUnknown&&a.type==='safety_inspection')return new Promise(()=>{});
+   if(sm.mode==='unknown'||sm.xpUnknown&&a.type==='use_dismissal_xp'||sm.assignUnknown&&a.type==='assign'||sm.equipUnknown&&a.type==='equip'||sm.inspectionUnknown&&a.type==='safety_inspection')return new Promise(()=>{});
    if(sm.mode==='error'||sm.mode==='partial'&&a.type==='claim_season'&&a.tier>1)return new Response('{}',{status:503});
    settleShelterResources();const s=sm.view.state;
    if(a.type==='collect_all'||a.type==='collect'){
@@ -116,6 +116,10 @@ window.fetch=async (url,options)=>{
    } else if(a.type==='stimpak'){
      const p=s.residents.find(p=>p.id===a.residentId),max=Math.round(100+(Math.min(50,1+Math.floor(Math.sqrt(p.xp/3)))-1)*(2+.5*p.stats.end));
      if(p.away||p.hp>=max||s.resources.stimpak<1)throw Error('错误用针');p.hp=Math.min(max,p.hp+max*.4);s.resources.stimpak--;
+   } else if(a.type==='use_dismissal_xp'){
+     const p=s.residents.find(p=>p.id===a.residentId);
+     if(!p||p.away||p.deadAt!==null||p.adultAt>clock||a.amount!==Math.min(s.dismissalXp,Math.ceil(7203-p.xp)))throw Error('错误经验分配');
+     p.xp=Math.min(7203,p.xp+a.amount);s.dismissalXp-=a.amount;
    } else if(a.type==='assign'){
      const p=s.residents.find(p=>p.id===a.residentId),r=s.rooms.find(r=>r.id===a.roomId);
      if(!p||a.roomId!==null&&!r||p.away||p.deadAt!==null||p.adultAt>clock)throw Error('错误调岗');
@@ -220,7 +224,9 @@ window.shelterAct=async a=>{
      const from=s.rooms.find(r=>r.id===p.roomId),to=s.rooms.find(r=>r.id===a.roomId);
      if(sm.trainingEntryNotice&&to?.type==='training')reasons.push(typeof sm.trainingEntryNotice==='string'?sm.trainingEntryNotice:
        ({str:'力量',per:'感知',end:'耐力',cha:'魅力',int:'智力',agi:'敏捷',lck:'幸运'}[to.trainStat])+'训练从 '+(100*(p.trainingByStat?.[to.trainStat]??0)).toFixed(1)+'% 开始');
-     if(from?.type==='training')reasons.push('正在训练室·'+({str:'力量',per:'感知',end:'耐力',cha:'魅力',int:'智力',agi:'敏捷',lck:'幸运'}[from.trainStat])+(from.width>1?' ×'+from.width:'')+'训练（'+(100*(p.training||0)).toFixed(1)+'%），调离后暂停，进度保留；'+(sm.ui20261121?'换属性后仍可回来继续':'换训练属性时从 0 开始'));
+     if(from?.type==='training')reasons.push(sm.ui20261208?
+       ({str:'力量',per:'感知',end:'耐力',cha:'魅力',int:'智力',agi:'敏捷',lck:'幸运'}[from.trainStat])+'已练 '+(100*(p.training||0)).toFixed(1)+'%，调离后暂停，进度保留':
+       '正在训练室·'+({str:'力量',per:'感知',end:'耐力',cha:'魅力',int:'智力',agi:'敏捷',lck:'幸运'}[from.trainStat])+(from.width>1?' ×'+from.width:'')+'训练（'+(100*(p.training||0)).toFixed(1)+'%），调离后暂停，进度保留；'+(sm.ui20261121?'换属性后仍可回来继续':'换训练属性时从 0 开始'));
      if(to?.type==='quarters'&&!to.incident){
        const others=s.residents.filter(o=>o.id!==p.id&&o.roomId===to.id&&o.away===null&&o.deadAt===null&&o.adultAt<=clock);
        if(p.romance&&!others.some(o=>o.id===p.romance.partnerId))reasons.push('本人已与其他居民培养感情，调岗会暂停原感情');
@@ -265,7 +271,7 @@ window.openConstruction=(kind,target)=>{
    }
  }else if(kind==='upgrade'){
    if(r.incident&&!sm.hideRescue){const rescue=document.createElement('button');rescue.textContent='一键救援（最多 3 人）';rescue.onclick=()=>shelterAct({type:'rescue_incident',roomId:r.id});d.append(rescue);}
-   if(['armory','tailor'].includes(r.type)&&!r.craft)for(let tier=0;tier<=Math.min(6,r.level*2);tier++)actionButton(d,tier+' 档 · '+(80*(tier+1)**2).toLocaleString('en-US')+' 废料'+(tier?' '+4*tier+' 零件':''),{type:'craft',roomId:r.id,tier});
+   if(['armory','tailor'].includes(r.type)&&!r.craft)for(let tier=0;tier<=Math.min(6,r.level*2);tier++)actionButton(d,tier+' 档 · '+(80*(tier+1)**2).toLocaleString('en-US')+' 废料'+(tier?(sm.ui20261208?' · ':' ')+4*tier+' 零件':'')+(sm.ui20261208?' · 约 31分3秒':''),{type:'craft',roomId:r.id,tier});
    const base={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,armory:600,tailor:600}[r.type],parts=r.level===1?0:15*r.width;
    actionButton(d,'升到 '+(r.level+1)+' 级 · '+(Math.ceil(base*r.width*(r.level===1?2.5:6))+(sm.wrongConstructionPrice||0))+' 废料'+(parts?' '+parts+' 零件':'')+' · 1小时0分',{type:'upgrade',roomId:r.id});
  }else{
@@ -307,6 +313,14 @@ window.openResident=id=>{
  d.querySelector('button').onclick=closeResident;d.querySelectorAll('button')[1].onclick=()=>sm.calls.push({type:'retire'});
  const heal=document.createElement('button');heal.textContent='用治疗针（'+(sm.ui20261109?'恢复最大血量 40%，':'')+'剩 '+Math.floor(sm.view.state.resources.stimpak)+'）';
  heal.onclick=async()=>{heal.disabled=true;await shelterAct({type:'stimpak',residentId:p.id});heal.disabled=false;};d.append(heal);
+  if(sm.view.state.dismissalXp>0&&!p.away&&p.deadAt===null&&p.adultAt<=clock&&p.xp<7203){
+    const experience=document.createElement('button'),amount=Math.min(sm.view.state.dismissalXp,Math.ceil(7203-p.xp));
+    experience.textContent='分配遣散经验（+'+amount+'）';
+    experience.onclick=async()=>{
+      if(!await fixtureConfirm('把 '+amount+' 点经验给 #'+p.id+' '+p.name+'？','避难所共有 '+sm.view.state.dismissalXp+' 点遣散经验。'))return;
+      await shelterAct({type:'use_dismissal_xp',residentId:p.id,amount});
+    };d.append(experience);
+  }
  if(p.deadAt!==null){
    const revive=document.createElement('button'),price=100+40*Math.min(50,1+Math.floor(Math.sqrt(p.xp/3)));
    revive.dataset.revive='';revive.textContent='花 '+(price+(sm.revivalQuoteDelta||0))+' 废料救回';

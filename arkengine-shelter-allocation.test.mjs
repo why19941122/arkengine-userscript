@@ -124,11 +124,15 @@ test('整体分配未来口粮：未来供应已足时不能借当前较低消�
   assert.equal(find(m,pool).plan,null);
 });
 
-test('整体分配计算上限：提前停止明确标记未穷尽，超过16名可调动人员退回局部策略',()=>{
+test('整体分配计算上限：提前停止明确标记未穷尽，超过16人仍检查有界可执行方案',()=>{
   const pool=Array.from({length:8},(_,i)=>resident(i+1,Math.floor(i/2)+1)),m=model(scene(pool));
   const limited=find(m,pool,1);assert.equal(limited.complete,false);assert.equal(limited.nodes,1);assert.equal(limited.plan,null);
   const large=Array.from({length:17},(_,i)=>resident(i+1));
-  const skipped=find(model(scene(large)),large);assert.equal(skipped.reason,'large-roster');assert.equal(skipped.nodes,0);
+  const view=scene(large),mLarge=model(view),result=find(mLarge,large);
+  assert.equal(result.reason,'plan');assert.ok(result.plan);assert.equal(result.complete,false);assert.ok(result.nodes<=50000);
+  const final=output(apply(view,result.plan.moves),new Map()),projection=project(mLarge,result.plan.moves,false,true);
+  assert.ok(projection);close(projection,final);close(result.plan.production,final);
+  assert.ok(better(score(final,mLarge.demand),score(mLarge.production,mLarge.demand)));
 });
 
 test('整体分配14人：有界搜索返回的方案确实改善产量，执行投影与最终实际岗位一致',t=>{

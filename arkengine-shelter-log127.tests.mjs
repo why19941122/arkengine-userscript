@@ -60,6 +60,10 @@ export async function shelterLog127Tests({t,setupShelter,reloadShelter,evaluate,
       await drive(done,'new page with persisted exhausted roster does not retry a no-op',80);
     }
     const calls=await evaluate(`sm.calls.map(c=>[c.type,c.roomId])`);
+    if(mode==='missing'){
+      const check=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>e.type==='shelter-check').at(-1)`);
+      assert.ok(check.data.nextAt-check.at>=30000,'no executable defense must not use the ordinary employment five-second loop');
+    }
     assert.equal(calls.filter(([kind])=>kind==='assign').length,0);
     assert.deepEqual(calls.filter(([kind])=>kind==='rescue_incident'),Array.from({length:mode==='full'?34:mode==='target'?2:mode==='missing'?0:1},()=>['rescue_incident',room.id]));
     assert.equal(await evaluate(`sm.view.state.residents.filter(p=>p.roomId===1).length`),['full','target'].includes(mode)?102:initial);

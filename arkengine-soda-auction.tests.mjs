@@ -6,6 +6,16 @@ export async function sodaAuctionTests({t,setupAuction,reloadAuction,evaluate,pu
   const status=()=>evaluate("document.getElementById('ark-auto-expedition').shadowRoot.getElementById('status').textContent");
   const ready=()=>until(()=>evaluate('am.posts.length===1'),'auction first order');
   const fresh=async(code='')=>{await evaluate(`${code};refreshAuction()`);await pulse(0);};
+  await t.test('v170拍卖：账号与余额十三秒才返回，保留读取并在当前批次买一次',async()=>{
+    await setupAuction(`const read=window.fetch;window.fetch=(path,options)=>{
+      if(!['/api/shelter','/api/me/balance'].includes(path))return read(path,options);
+      const due=clock+13000;return new Promise((resolve,reject)=>{
+        const check=()=>{if(clock<due)return;window.removeEventListener('focus',check);read(path,options).then(resolve,reject);};
+        window.addEventListener('focus',check);options?.signal?.addEventListener('abort',()=>{window.removeEventListener('focus',check);reject(new DOMException('aborted','AbortError'));},{once:true});});};`);
+    for(let i=0;i<14&&!await evaluate('am.posts.length');i++)await pulse(1000);
+    await ready();assert.equal(await evaluate('am.posts.length'),1);
+    await until(()=>evaluate(`${state}.pending===null&&am.view.auction.boughtToday===1`),'slow reads single receipt');
+  });
   await t.test('十二月交易市场：从避难所新页签只进入每日拍卖，不点玩家买入',async()=>{
     await setupAuction('am.exchangeUI=true;');await ready();
     await until(()=>evaluate(`${state}.pending===null&&am.view.auction.boughtToday===1`),'one settled auction');

@@ -13,7 +13,7 @@ function interaction(overrides={}){
   }},visible:()=>true,inShelter:()=>true,host:{},shelterWorkConfirm:null,shelterWork:null,shelterRecallWork:null,
     shelterSocialWork:null,shelterBuildWork:null,shelterRescueWork:null,shelterCampaignEditing:false,campaignActive:()=>false,
     shelterExploreClaim:false,shelterConstruction:{},shelterStaffMode:'production',shelterState:{},shelterExploreManualUntil:0,
-    cancelQueued(){counts.cancels++;},schedule(){counts.schedules++;},log:{add(){}},
+    cancelQueued(){counts.cancels++;},schedule(){counts.schedules++;},log:{add(){}},finishNativeWindowEntrance(){},
     holdShelterStaff(){counts.holds++;},stopPopulationPlan(){counts.stops++;},...overrides};
   const listeners=[...source.matchAll(/^  for\s*\(const (?:name|event) of \['pointerdown'[^\n]*document\.addEventListener[^]*?^  },true\);/gm)]
     .map(match=>match[0]).filter(code=>code.includes('shelterUserInteraction('));
@@ -60,7 +60,7 @@ test('交互精简：截图键、脚本事件和面板操作不转移窗口归�
 });
 
 test('弹窗绑定：迟到窗口仍可绑定，隐藏及旧窗口忽略，多个新窗口保持歧义保护',()=>{
-  let windows=[],scans=0;const context={document:{querySelectorAll(){scans++;return windows;}},visible:item=>!item.hidden};
+  let windows=[],scans=0;const context={document:{querySelectorAll(){scans++;return windows;}},visible:item=>!item.hidden,finishNativeWindowEntrance(){}};
   const bind=vm.runInNewContext(extract('shelterBindDialog')+'\nshelterBindDialog',context);
   const old=dialog(),fresh=dialog(),work={dialogBefore:new Set([old])};
   bind(work);assert.equal(work.dialog,undefined);windows=[old,{hidden:true},fresh];bind(work);assert.equal(work.dialog,fresh);
@@ -73,7 +73,7 @@ test('奖励精简：待领奖励判断复用已定位页签，空奖励不点�
   const model={state:{season:{points:0,claimedFree:[]},daily:{claimed:[]}}};let queries=0,clicks=0;
   const context={shelterStage:1,shelterUiSkipped:new Set(),shelterUiWait:null,shelterTab(label){queries++;return {label,text:label,getAttribute:()=> 'false',click(){clicks++;}};},
     usable:()=>true,textOf:tab=>tab.text,offer(key,label,perform){perform();},schedule(){}};
-  const step=vm.runInNewContext(['shelterReadyTab','shelterRewardTabDue','shelterRewardStep'].map(extract).join('\n')+'\nshelterRewardStep',context);
+  const step=vm.runInNewContext(['shelterSeasonTiers','shelterReadyTab','shelterRewardTabDue','shelterRewardStep'].map(extract).join('\n')+'\nshelterRewardStep',context);
   assert.equal(step(model),false);assert.equal(queries,2);assert.equal(clicks,0);
   context.shelterStage=1;model.state.season.points=60;queries=0;
   assert.equal(step(model),true);assert.equal(queries,1);assert.equal(clicks,1);

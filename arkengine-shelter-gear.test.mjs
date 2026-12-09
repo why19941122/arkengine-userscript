@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source=readFileSync(new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
+const source=readFileSync(process.env.ARKENGINE_TEST_SOURCE||new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
 const table=source.match(/const shelterRooms = [\s\S]*?;/)[0];
 const modelCode=source.slice(source.indexOf('  function shelterWorkerRate('),source.indexOf('  function readShelter('));
 const gearCode=source.slice(source.indexOf('  function shelterGearPlan('),source.indexOf('  function shelterSwapSequences('));

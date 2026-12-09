@@ -132,6 +132,15 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
     assert.equal(await evaluate('sm.view.state.explorers.length'),0);assert.equal(await evaluate('sm.view.state.residents.every(p=>p.away===null)'),true);
     assert.equal(await evaluate(pending),null);
   });
+  await t.test('v170归家：服务器先到家而徽标迟到，同轮等待同步后每队仅领取一次',async()=>{
+    await setupShelter(`${modern}sm.badgeDelayed=true;const render=renderShelter;window.renderShelter=()=>{render();
+      if(sm.badgeDelayed&&sm.tab==='废土')for(const badge of game.querySelectorAll('li span'))if(badge.textContent.includes('到家了'))badge.textContent='返程中';};`);
+    await drive(`/等待.*归家标记/.test(${panel}.getElementById('status').textContent)`,'wait for returned badge');
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+    await evaluate('sm.badgeDelayed=false;renderShelter();');await drive(done,'late returned badges settled');
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.explorerId])'),[['explore_claim',11],['explore_claim',12]]);
+    assert.equal(await evaluate(pending),null);
+  });
   for(const problem of ['返程中','冲突','重复','溢出'])await t.test('新版废土领取：只跳过有问题的那队且摘要说明原因 '+problem,async()=>{
     await setupShelter(`${modern}const render=renderShelter;window.renderShelter=()=>{render();if(sm.tab!=='废土')return;
       const row=[...document.querySelectorAll('li')].find(li=>li.querySelector('p')?.textContent==='#116 钱拾光 · 静默高架');if(!row)return;

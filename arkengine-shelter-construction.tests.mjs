@@ -18,6 +18,23 @@ export async function shelterConstructionTests({t,setupShelter,reloadShelter,eva
     for(let i=9;i<=16;i++)s.residents.push({...structuredClone(s.residents[0]),id:i,name:'儿童'+i,roomId:5,adultAt:clock+3600000});
     s.residents.filter(p=>p.adultAt===0).forEach(p=>{p.stats.agi=20;p.stats.per=20;p.stats.str=20;});`;
   const digLogs=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`;
+  await t.test('v170下挖：有空楼层且无人闲置仍按库存开工，完工后接续下一层',async()=>{
+    await setupShelter(scene+config({build:false,upgrade:false,scrapLimit:1,scrapReserve:999999})+`
+      sm.ui20261109=true;s.resources.scrap=2500;`);
+    await drive(`sm.calls.filter(c=>c.type==='dig').length===1&&!${pending}`,'dig with vacant floors and no free resident');
+    const firstCost=Math.ceil(120*4**1.4),secondCost=Math.ceil(120*5**1.4);
+    assert.equal(await evaluate('sm.view.state.resources.scrap'),2500-firstCost);
+    assert.equal(await evaluate('sm.view.state.digging.floor'),4);
+    await drive(done,'yield while dig in progress');await pulse(30000);
+    assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='dig').length`),1);
+    await evaluate(`sm.view.state.depth=4;sm.view.state.digging=null;
+      sm.view.state.rooms.push({...sm.view.state.rooms.find(r=>r.type==='elevator'),id:99,floor:4});`);
+    await pulse(await evaluate(`Math.max(0,${state}.nextAt-clock)+1000`));
+    await drive(`sm.calls.filter(c=>c.type==='dig').length===2&&!${pending}`,'next completed layer digs again',100);
+    assert.equal(await evaluate('sm.view.state.digging.floor'),5);
+    assert.equal(await evaluate('sm.view.state.resources.scrap'),2500-firstCost-secondCost);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['dig','dig']);
+  });
 
   const stockBudget=config({scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0});
   const currentUpgrade=scene+config()+`sm.ui20261121=true;sm.ui20261109=true;`;

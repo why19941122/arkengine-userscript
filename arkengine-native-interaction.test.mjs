@@ -19,7 +19,7 @@ test('原生关闭：同一窗口多个关闭入口选择可用项，不借用�
 function setup(path='/farm'){
   const handlers=new Map(),counts={scans:0,cancels:0},dialogs=[];
   const context={location:{pathname:path},host:{},seedWindow:null,dispatchWindow:null,dungeonWindow:null,
-    visible:dialog=>!dialog.hidden,cancelQueued(){counts.cancels++;},cancelPendingClick(){counts.cancels++;},
+    visible:dialog=>!dialog.hidden,finishNativeWindowEntrance(){},cancelQueued(){counts.cancels++;},cancelPendingClick(){counts.cancels++;},
     document:{querySelectorAll(){counts.scans++;return dialogs;},addEventListener(type,handler){
       if(!handlers.has(type))handlers.set(type,[]);handlers.get(type).push(handler);
     }}};

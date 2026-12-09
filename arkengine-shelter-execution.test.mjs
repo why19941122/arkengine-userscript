@@ -8,6 +8,9 @@ import {readyCampaignConstructionScene,growthInvestmentScene} from './arkengine-
 const source=readFileSync(process.env.ARKENGINE_TEST_SOURCE||new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
 function setup(fixture=readyCampaignConstructionScene()){
   const {api,context:c,f}=setupPowerInvestment(source,fixture);
+  // These scenarios verify admitted building projects; continuous digging has
+  // its own priority/continuation coverage and is disabled for this fixture.
+  c.shelterConstruction={...c.shelterConstruction,dig:false};
   let local=f.view.serverTime;
   Object.assign(c,{structuredClone,claimPageId:'execution-page',shelterEnabled:true,shelterPopulationContinuous:false,shelterExploreManualUntil:0,
     shelterExecutionDeferrals:new Map(),
@@ -17,6 +20,7 @@ function setup(fixture=readyCampaignConstructionScene()){
   const model=()=>{const m=api.model(f.view);c.shelterRead={model:m,at:local};return m;};
   const choice={kind:'upgrade',id:4,type:'scrap',level:2,cost:{scrap:400,parts:0},priority:1};
   const capture=(selected=choice)=>{
+    if(selected.kind==='dig')c.shelterConstruction.dig=true;
     // A healing proposal is only admitted for an injured resident.
     if(selected.kind==='stimpak')f.view.state.residents.find(p=>p.id===selected.id).hp=30;
     const m=model();return {project:selected,execution:api2.capture(m,selected,['craft','stimpak','explore-start','quest-start'].includes(selected.kind)?selected:null)};
@@ -32,6 +36,28 @@ function completedReturn(){
     at:x.f.view.serverTime-3600000,until:x.f.view.serverTime+603000,windowEnd:x.f.view.serverTime+86400000,destination:4}];
   return {...x,returnChoice:{kind:'assign',id:5,room:4,from:90,role:'training-release'}};
 }
+
+test('v170快照：普通调岗允许结算和其他探险进展，资源下降与未知字段仍撤销',()=>{
+  for(const change of ['passive','resource','unknown','injury','regressed']){
+    const x=setup(),person=x.f.view.state.residents.find(p=>p.id===5),s=x.f.view.state;
+    s.ticks=100;s.daily.counters={win:1};s.explorers=[{id:700,residentId:99,wins:1,events:1,nextEventAt:x.f.view.serverTime+1000,log:['first'],loot:{scrap:5}}];
+    const w=x.capture({kind:'assign',id:5,from:person.roomId,room:4});x.advance(5000);
+    s.ticks++;s.lastSettledAt=x.f.view.serverTime;s.season.points++;s.daily.counters.win++;
+    s.explorers[0].wins++;s.explorers[0].events++;s.explorers[0].nextEventAt+=1000;s.explorers[0].log.push('next');s.explorers[0].loot.scrap++;
+    if(change==='resource')s.resources.food--;
+    if(change==='unknown')s.explorers[0].unknown='changed';
+    if(change==='injury')person.hp--;
+    if(change==='regressed')s.daily.counters.win=0;
+    assert.equal(x.api.current(x.model(),w),change==='passive'?w.execution:null,change);
+  }
+});
+test('v170工程：赛季积分自然增加不撤销已核对工程，回退仍拦截',()=>{
+  for(const selected of [undefined,{kind:'craft',id:4,targets:[4,0],cost:{scrap:80,parts:0}}]){
+    const x=setup();x.f.view.state.season.points=10;const work=x.capture(selected);
+    x.f.view.state.season.points=11;assert.equal(x.api.current(x.model(),work),work.execution);
+    x.f.view.state.season.points=9;assert.equal(x.api.current(x.model(),work),null);
+  }
+});
 test('完成返岗期限修复：不受原训练减十分钟、他人冷却或正常结算取消，保持固定目标',()=>{
   const x=completedReturn();x.f.view.state.lastSettledAt=x.f.view.serverTime-590000;
   x.f.view.state.residents[0].familyCooldownUntil=x.f.view.serverTime+605000;

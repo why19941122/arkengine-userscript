@@ -1672,6 +1672,17 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       await evaluate(source);
     };
 
+    for(const animation of [true,false])await t.test('v170秘境：'+(animation?'归属明确的冻结入场动画恢复后只扫荡一次':'取消控件持续透明且未发送，返回主殿保留自动开关'),async()=>{
+      await setupDungeon(`dm.sweep=true;
+        const style=document.createElement('style');style.textContent=${JSON.stringify('')};
+        style.textContent=${animation?`'@keyframes enter{from{opacity:0}to{opacity:1}}[role="alertdialog"][data-open]{animation:enter 1s both paused}'`:`'[role="alertdialog"]{opacity:0!important}'`};document.head.append(style);
+        const append=document.body.append.bind(document.body);document.body.append=(...nodes)=>{for(const d of nodes)if(d.getAttribute?.('role')==='alertdialog'){d.setAttribute('data-open','');d.classList.add('data-open:animate-in','data-open:fade-in-0');}return append(...nodes);};
+        window.addEventListener('pagehide',()=>sessionStorage.setItem('v170-dungeon-exit',JSON.stringify({calls:dm.calls,pending:JSON.parse(sessionStorage.getItem('arkengine:auto-dungeon:pending:v1')),enabled:localStorage.getItem('arkengine:auto-encounter:enabled:v1')})));`,'/cultivate/dungeon');
+      if(animation){await drive(`dm.calls.some(c=>c[0]==='sweep')&&location.pathname==='/cultivate'`,'animated sweep completes',80);assert.equal(await evaluate(`dm.calls.filter(c=>c[0]==='sweep').length`),1);}
+      else {await drive(`!!sessionStorage.getItem('v170-dungeon-exit')`,'unsent dungeon recovery',90);
+        await until(()=>evaluate(`location.pathname==='/cultivate'`),'returned hall document');
+        const proof=await evaluate(`JSON.parse(sessionStorage.getItem('v170-dungeon-exit'))`);assert.deepEqual(proof.calls,[]);assert.equal(proof.pending,null);assert.equal(proof.enabled,'true');}
+    });
     const closedSheet=`const ghost=document.createElement('div');ghost.id='old-sheet';ghost.setAttribute('role','alertdialog');ghost.setAttribute('data-closed','');ghost.style='opacity:0;pointer-events:none';ghost.innerHTML='<h2>旧窗口</h2><button>确认</button>';ghost.onclick=()=>window.ghostClick=true;document.body.append(ghost);`;
     const nestedPanels=render=>`const original=${render};window.${render}=()=>{original();const layout=document.createElement('section');layout.append(...game.childNodes);game.append(layout);};`;
     await t.test('新版跨玩法：奇遇只按实际额度预约，最后奖励不被残影阻塞',async()=>{

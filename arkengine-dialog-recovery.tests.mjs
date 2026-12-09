@@ -59,7 +59,7 @@ export async function dialogRecoveryTests({t,setupDungeon,setupFarm,setupExp,eva
     await t.test(`跨玩法弹窗恢复：${f.name}缺少操作控件时超时撤销并继续`,async()=>{
       await f.setup(wrap(f,`d.querySelectorAll('button').forEach(b=>{if(!/^(取消|关闭)$/.test(b.textContent))b.remove();});`));
       await drive(`!!${dialog}`,`${f.name} window opened`);await pulse(f.wait);
-      await drive(`${noDialog}&&location.pathname==='${f.back}'`,`${f.name} missing control cancelled`);
+      await drive(`${noDialog}&&location.pathname==='${f.back}'&&JSON.parse(sessionStorage.getItem('${f.journal}'))===null`,`${f.name} missing control cancelled`);
       assert.equal(await evaluate(f.calls),0);
       await pulse();
       assert.equal(await evaluate(`JSON.parse(sessionStorage.getItem('${f.journal}'))`),null);
@@ -73,16 +73,22 @@ export async function dialogRecoveryTests({t,setupDungeon,setupFarm,setupExp,eva
       await drive(`${noDialog}&&location.pathname==='${f.back}'`,`${f.name} delayed window cancelled`);
       assert.equal(await evaluate(f.calls),0);
     });
-    await t.test(`跨玩法弹窗恢复：${f.name}关闭首击无效只补一次，两次失败或缺控件则暂停`,async()=>{
+    await t.test(`跨玩法弹窗恢复：${f.name}关闭首击无效只补一次，无法关闭时按归属恢复`,async()=>{
       for(const mode of ['second','never','missing']){
         await f.setup(`window.closeTimes=[];`+wrap(f,`d.querySelector('h2').textContent='变更后的窗口';
           ${f.name==='秘境'?`d.querySelector('div').textContent='变更后的费用';`:''}
           const close=[...d.querySelectorAll('button')].find(b=>/^(取消|关闭)$/.test(b.textContent));const original=close.onclick;
           ${mode==='missing'?`close.remove();`:`close.onclick=()=>{closeTimes.push(clock);${mode==='second'?`if(closeTimes.length===2)original();`:''}};`}`));
         await drive(`!!${dialog}`,`${f.name} open`);
+        if(f.name==='秘境')await evaluate(`window.addEventListener('pagehide',()=>sessionStorage.setItem('dungeon-close-exit',JSON.stringify({calls:${f.calls},times:closeTimes,pending:sessionStorage.getItem('${f.journal}')})));`);
         if(mode==='second'){
           await drive(`${noDialog}&&location.pathname==='${f.back}'`,`${f.name} second cancellation succeeds`);
           const times=await evaluate('closeTimes');assert.equal(times.length,2);assert.ok(times[1]-times[0]>=5000);
+        }else if(f.name==='秘境'){
+          await drive(`!!sessionStorage.getItem('dungeon-close-exit')`,'owned unsent dungeon returns safely');
+          const proof=await evaluate(`JSON.parse(sessionStorage.getItem('dungeon-close-exit'))`);
+          assert.equal(proof.times.length,mode==='never'?2:0);assert.equal(proof.calls,0);assert.equal(JSON.parse(proof.pending),null);
+          assert.notEqual(await evaluate(`localStorage.getItem('${f.enabled}')`),'false');continue;
         }else{
           await drive(`localStorage.getItem('${f.enabled}')==='false'`,`${f.name} close failure pauses`);
           assert.equal(await evaluate('closeTimes.length'),mode==='never'?2:0);

@@ -38,7 +38,7 @@ test('废料投资边界：无闲人、已预留、预算不足或未授权新�
     if(kind==='no-workers')for(const p of s.residents.filter(p=>p.roomId===null))p.away={kind:'explore'};
     if(kind==='reserved')c.reserved=[5,6];
     if(kind==='budget')c.constructionPolicy.scrapLimit=127;
-    if(kind==='spent')c.constructionPolicy.spent.scrap=9873;
+    if(kind==='spent'){c.constructionPolicy.budgetMode='daily';c.constructionPolicy.spent.scrap=9873;}
     if(kind==='reserve')c.constructionPolicy.scrapReserve=s.resources.scrap-127;
     if(kind==='disabled')c.constructionPolicy.build=false;
     if(kind==='pending')c.constructionPolicy.pending=true;
@@ -64,12 +64,13 @@ test('废料投资边界：已确认原工程备料优先，目标失效后才�
   c.materials.id=999;
   assert.ok(plan(10).candidates.some(p=>p.scrapInvestment),'原房间不存在后重新评估');
 });
-test('布局：已有人手可继续扩宽时优先三格连续空间，不塞进只剩一格的楼层',()=>{
+test('布局：已有后续人手时保留最多六格连续空间，本次仍只建一格',()=>{
   const {s,plan}=scene();
   Object.assign(s.rooms.find(r=>r.id===6),{width:3}); // floor 2 only has column 7 left.
   for(const id of [12,13])s.residents.push({...structuredClone(s.residents.find(p=>p.id===6)),id,name:`待就业居民${id}`});
   const build=plan().candidates.find(c=>c.kind==='build'&&c.type==='scrap');
-  assert.equal(build.floor,3);assert.equal(build.col,2);assert.equal(build.layout.targetWidth,3);
+  assert.equal(build.floor,3);assert.equal(build.col,2);assert.equal(build.layout.targetWidth,6);
+  assert.equal(build.cost.scrap,128);assert.equal(build.hours,1/6);
 });
 
 test('布局：仅有一格所需人手时沿用可用小位置，不为假设的增员提前改变整层安排',()=>{
