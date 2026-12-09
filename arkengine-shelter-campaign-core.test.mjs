@@ -803,6 +803,38 @@ test('综合发展：未知周任务领取不凭列表消失确认，有回执�
   p.result={campaignProof:proof};v.state.residents[3].away={kind:'quest'};assert.equal(api.confirmed(p,api.model(v)),true);
   assert.equal(api.proof(p,200,request,{view:v}),null);
 });
+test('小队认领：原回执须能逐人证明释放，损坏或互相矛盾的名单不能记账',()=>{
+  const view=campaignView(),choice={kind:'quest-claim',targets:[91],team:[5,6]},pending={id:'claim-91',kind:choice.kind,targets:choice.targets,
+    vaultNo:view.vaultNo,campaignKey:'original-claim',before:{serverTime:now,campaign:{choice,ids:[],hp:0}}};
+  const request={idempotencyKey:pending.campaignKey,action:api.action(pending.kind,pending.targets)};
+  const receipt=value=>({view:value,result:{message:'小队归来：30 废料'}});
+  const proof=api.proof(pending,200,request,receipt(view));assert.ok(proof);
+  const independent=structuredClone(view);independent.state.quests.push({id:92,team:[1]});independent.state.residents[0].away={kind:'quest'};
+  independent.state.explorers.push({id:10,residentId:2});independent.state.residents[1].away={kind:'explore'};
+  assert.equal(api.income(pending,200,request,receipt(independent))['避难所废料'],30);
+  for(const mutate of [s=>s.residents.push({...s.residents[4],away:{kind:'quest'}}),s=>s.quests.push({id:92,team:[5]}),
+    s=>s.explorers.push({id:10,residentId:6}),s=>s.quests.push(null),s=>s.quests.push({id:92,team:[1]},{id:92,team:[2]}),
+    s=>s.quests.push({id:92}),s=>{delete s.explorers;},s=>s.residents.splice(4,1)]){
+    const next=structuredClone(view);mutate(next.state);
+    assert.equal(api.proof(pending,200,request,receipt(next)),null);
+    assert.equal(api.income(pending,200,request,receipt(next)),null);
+  }
+  for(const team of [[],[5,5],[5,'6'],[1,2,3,4]]){
+    const bad=structuredClone(pending);bad.before.campaign.choice.team=team;
+    assert.equal(api.valid(bad),false);assert.equal(api.proof(bad,200,request,receipt(view)),null);
+  }
+  pending.result={campaignProof:proof};view.state.quests=[null];assert.equal(api.confirmed(pending,api.model(view)),false);
+  view.state.quests=[{id:92,team:[5]}];view.state.residents[4].away={kind:'quest'};assert.equal(api.confirmed(pending,api.model(view)),true);
+});
+test('小队认领：人工收入观察只接受领取前真实且唯一的队员归属',()=>{
+  const view=campaignView(),request={action:{type:'quest_claim',runId:91},idempotencyKey:'manual-claim-91'};
+  view.state.quests=[{id:91,team:[5,6]}];for(const member of view.state.residents.slice(4))member.away={kind:'quest'};
+  assert.deepEqual(Array.from(api.manualIncome(api.model(view),request).before.campaign.choice.team),[5,6]);
+  for(const mutate of [s=>{delete s.quests;},s=>s.quests.unshift(null),s=>s.quests.push({id:91,team:[2]}),s=>{s.quests[0].team=[];},
+    s=>{s.quests[0].team=[5,5];},s=>s.quests.push({id:92,team:[5]}),s=>s.explorers.push({id:12,residentId:5}),s=>{s.residents[4].away=null;}]){
+    const next=structuredClone(view);mutate(next.state);assert.equal(api.manualIncome(api.model(next),request),null);
+  }
+});
 test('综合发展：医疗留人先于新派遣，装备准备不能延误受伤探险召回',()=>{
   const v=campaignView();v.state.resources.stimpak=5;
   v.state.rooms.push({id:30,type:'medbay',floor:3,col:2,width:1,level:1,builtAt:0,stored:0,upgradeAt:null,incident:null,unpowered:false});

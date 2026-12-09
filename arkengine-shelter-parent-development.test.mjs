@@ -67,7 +67,7 @@ function pairScene(){
 
 test('就绪工程不饥饿：可支付的普通生产升级先开工，不被可选调岗持续抢占',()=>{
   const {v,context,api}=setup(),fixture=readyConstructionScene();Object.assign(v,fixture.view);
-  context.shelterStaffMode='production';context.shelterState=fixture.state;
+  context.shelterStaffMode='production';context.shelterState=fixture.state;context.shelterConstruction.dig=false;
   const m=api.model(v),campaign=api.campaign(m),plan=api.development(m,14,campaign,8);
   assert.equal(plan.next.status,'ready',JSON.stringify(plan.next));
   assert.equal(plan.next.project.type,'scrap');assert.ok(!plan.next.project.levelInvestment);

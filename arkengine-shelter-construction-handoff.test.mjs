@@ -5,10 +5,16 @@ import {readyCampaignConstructionScene} from './arkengine-shelter-growth-investm
 import {setupPowerInvestment} from './arkengine-shelter-power-investment.fixture.mjs';
 
 const source=readFileSync(process.env.ARKENGINE_TEST_SOURCE||new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
-function setup(role='training'){
+function setup(role='training',dig=false){
   const x=setupPowerInvestment(source,readyCampaignConstructionScene(role));
-  x.context.shelterOptimize=true;return x;
+  x.context.shelterConstruction.dig=dig;x.context.shelterOptimize=true;return x;
 }
+
+test('建设交接：同一库存开启持续下挖时，规划与实际选择都先下挖',()=>{
+  const x=setup('training',true),{m,development}=x.plan(),choice=x.api.construction(m);
+  assert.equal(development.next.project.kind,'dig');assert.equal(choice.kind,'dig');
+  assert.equal(choice.floor,m.state.depth+1);assert.equal(choice.cost.scrap,development.next.project.cost.scrap);
+});
 
 test('建设交接：关闭旧电台设置，训练和普通医疗不能绕过已就绪工程',()=>{
   for(const role of ['training','radio','medical']){

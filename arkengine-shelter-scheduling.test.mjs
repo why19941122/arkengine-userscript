@@ -430,10 +430,11 @@ test('等级投资供电边界：无在岗工人仍须原工程归属、可用�
   assert.equal(reserve(c,context.shelterConstruction,context.shelterState,api.model(v)),0);
 });
 
-function handoffSetup(){
+function handoffSetup(dig=false){
   const snapshot=JSON.parse(readFileSync(new URL('./arkengine-shelter-level-investment.fixture.json',import.meta.url),'utf8'));
   const result=setup(snapshot.view,false),{v,context}=result,s=v.state;
   context.shelterState=snapshot.state;context.shelterState.constructionLedger=[];
+  context.shelterConstruction.dig=dig;
   context.shelterPopulationTarget=30;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
   for(const r of s.rooms)if(r.upgradeAt!==null){r.level++;r.upgradeAt=null;}
   for(const r of s.rooms)if(!['quarters','storage','elevator','power'].includes(r.type))r.level=3;
@@ -473,12 +474,33 @@ test('工坊工程交接边界：预算、保留量、施工名额、未成年�
   }
 });
 
-function productionHandoffSetup(){
+function productionHandoffSetup(dig=false){
   const snapshot=JSON.parse(readFileSync(new URL('./arkengine-shelter-production-handoff.fixture.json',import.meta.url),'utf8'));
   const result=setup(snapshot.view,false),{context}=result;
+  context.shelterConstruction.dig=dig;
   context.shelterState=snapshot.state;context.shelterPopulationTarget=30;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
   return result;
 }
+
+test('工坊工程交接：开启且付得起持续下挖时不为升级扣住工人',()=>{
+  for(const scene of [handoffSetup,productionHandoffSetup]){
+    const {api,plan}=scene(true),{m,c,p}=plan(),choice=api.construction(m);
+    assert.equal(p.next.project.continuousDig,true);assert.equal(choice.continuousDig,true);
+    assert.equal(choice.floor,m.state.depth+1);assert.equal(c.workshopConstructionHandoff,undefined);
+  }
+});
+
+test('工坊工程交接：本轮已开工或已撤销时放行原复岗，下轮恢复后才为升级留人',()=>{
+  for(const flag of ['shelterConstructionDone','shelterConstructionHeld']){
+    const {api,context,v}=productionHandoffSetup(),m=api.model(v),before=JSON.stringify([v,context.shelterState]);
+    api.startCache();const ready=api.campaign(m);assert.equal(ready.workshopConstructionHandoff.workers.length,10);
+    context[flag]=true;const stopped=api.campaign(m);
+    assert.equal(stopped.workshopConstructionHandoff,undefined,flag);assert.equal(stopped.choice?.role,'workshop-release',flag);
+    assert.ok(ready.workshopConstructionHandoff.workers.includes(stopped.choice.id));
+    context[flag]=false;assert.equal(api.campaign(m).workshopConstructionHandoff.id,2);api.endCache();
+    assert.equal(JSON.stringify([v,context.shelterState]),before);
+  }
+});
 
 test('生产升级工坊交接：餐厅已备齐且停产库存足够时，十人工坊先保留至实际开工后重评',()=>{
   const {v,context,api,plan}=productionHandoffSetup(),s=v.state,before=JSON.stringify({v,state:context.shelterState});

@@ -9,7 +9,7 @@ const modelCode=source.slice(source.indexOf('  function shelterWorkerRate('),sou
 const gearCode=source.slice(source.indexOf('  function shelterGearPlan('),source.indexOf('  function shelterSwapSequences('));
 const scoreCode=source.slice(source.indexOf('  function shelterAllocationScore('),source.indexOf('  function shelterAllocationFutureSupply('));
 const {model,gear,find}=vm.runInNewContext(`${table}\n${modelCode}\n${scoreCode}\n${gearCode}\n({model:shelterModel,gear:shelterGearPlan,find:shelterFindGear})`,{
-  shelterGear:true,objectState:x=>x!==null&&typeof x==='object'&&!Array.isArray(x),
+  shelterGear:true,shelterState:{campaign:{roles:[]}},objectState:x=>x!==null&&typeof x==='object'&&!Array.isArray(x),
   staffRoomTypes:['power','diner','water','scrap'],
   shelterResources:{power:'电力',food:'食物',water:'净水',scrap:'废料',parts:'零件',stimpak:'治疗针'}});
 const now=2000000000;
@@ -87,6 +87,29 @@ test('服装整批分配：不以溢出的单项供应收益挤掉另一个仍�
   const m={production:{power:9,food:0,water:12,scrap:0},demand:{power:10,food:10,water:10}};
   const choices=[{id:1,item:101,resource:'power',gain:100},{id:2,item:101,resource:'food',gain:10}];
   const result=find(m,choices);assert.equal(result.choices[0].id,2);assert.equal(result.complete,true);
+});
+test('生产穿衣：候选超过64组时直接取当轮优先项',()=>{
+  const items=Array.from({length:65},(_,i)=>({id:100+i,slot:'outfit',bonus:{end:1+i%5}}));
+  const v=scene([resident(1,4)],items),choice=gear(model(v),v.state.residents);
+  assert.equal(choice.id,1);assert.equal(choice.item,104);assert.equal(choice.gearComparison,undefined);
+});
+test('200人生产穿衣：当轮增产相同就为另一岗位保留缺少替代的服装',()=>{
+  const people=Array.from({length:200},(_,i)=>resident(i+1,i===0?3:i===1?1:null));
+  const outfits=[{id:101,slot:'outfit',bonus:{per:5,str:4}},{id:102,slot:'outfit',bonus:{per:5}},
+    ...Array.from({length:63},(_,i)=>({id:200+i,slot:'outfit',bonus:{per:1}}))];
+  for(const items of [outfits,[...outfits].reverse()]){
+    const v=scene(people,items),baseline=direct(v);
+    const first=gear(model(v),v.state.residents);
+    assert.deepEqual([first.id,first.item],[1,102]);
+    assert.equal(first.gearComparison,undefined);
+    const result=finish(v);
+    assert.deepEqual(result.steps.map(s=>[s.id,s.item]),[[1,102],[2,101]]);
+    assert.ok(Math.abs(result.production.power-baseline.power-4.8)<1e-9);
+    assert.ok(Math.abs(result.production.water-baseline.water-4)<1e-9);
+  }
+  const stronger=structuredClone(outfits);stronger[0].bonus.per++;
+  const v=scene(people,stronger);
+  assert.equal(gear(model(v),v.state.residents).item,101,'其他岗位的需求不能降低本次实际增产');
 });
 test('服装整批分配：计算有界，达到节点或人数上限仍保留可行方案并明确未穷尽',()=>{
   const m={production:{power:20,food:20,water:20,scrap:0},demand:{power:1,food:1,water:1}};

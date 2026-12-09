@@ -133,6 +133,20 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     await drive(done,'batch outfits remain stable');assert.equal(await evaluate(`${equips}.length`),2);
   });
 
+  await t.test('生产穿衣187：超过64个组合时留出稀缺服，刷新只完成另一岗位',async()=>{
+    await setupShelter(`${gear}sm.view.state.items=[{id:101,slot:'outfit',name:'多用途服',bonus:{end:5,per:4}},
+      {id:102,slot:'outfit',name:'回收专用服',bonus:{end:5}},
+      ...Array.from({length:63},(_,i)=>({id:200+i,slot:'outfit',name:'普通回收服'+i,bonus:{end:1}}))];`);
+    const receipts=()=>evaluate(`${equips}.map(c=>[c.residentId,c.itemId])`);
+    await drive(`${equips}.length===1&&${pending}===null`,'first large-roster outfit confirmed');
+    assert.deepEqual(await receipts(),[[4,102]]);
+    await reloadShelter();await drive(done,'remaining large-roster outfit confirmed',180);
+    assert.deepEqual(await receipts(),[[4,102],[3,101]]);
+    await evaluate(`${panel}.getElementById('shelter-check').click()`);await drive(`location.pathname==='/shelter'`,'next large-roster visit');
+    await drive(done,'both large-roster outfits remain equipped');
+    assert.deepEqual(await receipts(),[[4,102],[3,101]]);
+  });
+
   await t.test('人员整体分配：三人岗位循环错配时比较整组产出，突破两两互换无收益的局限',async()=>{
     await setupShelter(cycle);await drive(done,'three-way production allocation',240);
     assert.deepEqual(await evaluate('sm.view.state.residents.slice(0,3).map(p=>p.roomId)'),[3,4,2]);

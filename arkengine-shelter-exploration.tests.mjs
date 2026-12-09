@@ -169,6 +169,7 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
       `s.items=Array.from({length:20},(_,i)=>({id:i+1}));s.explorers[0].loot.items=[{id:30}];`]){
       await setupShelter(`${scene}${flag}${extra}`);await drive(done,'preserve overflowing explorer loot');
       assert.deepEqual(await evaluate('sm.calls'),[]);assert.match(await evaluate(`${state}.exploreNote`),/溢出/);
+      assert.match(await evaluate(`${panel}.getElementById('shelter-operations').textContent`),/已归来.*背包入库可能溢出/);
     }
   });
   await t.test('探险归来：等待期间关闭开关或库存变满，撤销尚未发送的领取',async()=>{

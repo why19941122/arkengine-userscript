@@ -8,9 +8,10 @@ const segment=(from,to)=>source.slice(source.indexOf(from),source.indexOf(to));
 const declarations=['shelterRooms','shelterBuildRules','campaignDefaults'].map(n=>source.match(new RegExp(`const ${n}\\s*=[^;]*;`))[0]).join('\n');
 const implementation=[declarations,segment('  function shelterWorkerRate(','  function readShelter('),
   segment('  const staffRoomTypes =','  function shelterExploreStep('),
-  segment('  function shelterCampaignSchedule(','  function shelterDailyClaimStep(')].join('\n');
+  segment('  function shelterCampaignSchedule(','  function shelterDailyClaimStep('),
+  segment('  function shelterConstructionStaffBlock(','  function shelterConstructionCheck(')].join('\n');
 function setup(v=populationGrowthView()){
-  const context={objectState:x=>x!==null&&typeof x==='object'&&!Array.isArray(x),
+  const context={structuredClone,objectState:x=>x!==null&&typeof x==='object'&&!Array.isArray(x),
     shelterResources:{power:'电力',food:'食物',water:'净水',scrap:'废料',parts:'零件',stimpak:'治疗针'},
     shelterStaffMode:'population',shelterStaffHold:'',shelterOptimize:false,shelterGear:false,shelterPopulationTarget:30,shelterLevelTarget:6,
     shelterConstruction:{build:true,upgrade:true,dig:true,scrapLimit:10000,partsLimit:100,scrapReserve:0,partsReserve:0},

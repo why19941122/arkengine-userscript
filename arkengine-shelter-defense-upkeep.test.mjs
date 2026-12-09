@@ -80,3 +80,22 @@ test('防守收尾：没有收尾任务时继续守卫，不开启养成或新�
   assert.equal(p.defense.reserved.length,5);assert.ok(p.events.includes(30000));assert.ok(!p.events.includes(5000));
   x.s.residents[0].roomId=1;assert.ok(run(x).events.includes(5000));
 });
+test('小队收尾：过期的进行中任务不领；成功队预留奖励，失败队超仓也能归队',()=>{
+  const x=scene();x.cfg.explore=false;x.cfg.quests=true;x.traveler.away={kind:'quest'};x.s.explorers=[];
+  const reward={scrap:29.5,parts:1,itemTier:0},q={id:91,team:[x.traveler.id],status:'active',returnAt:x.v.serverTime,
+    snapshot:{title:'旧地铁站',rewards:reward}};
+  x.s.quests=[q];const {caps,itemCap}=api.model(x.v);
+  x.s.resources.scrap=caps.scrap-30;x.s.resources.parts=caps.parts-1;
+  x.s.items=Array.from({length:itemCap-1},(_,index)=>({id:index+1}));
+  assert.equal(run(x).choice,null);
+  q.status='returning';assert.equal(run(x).choice.kind,'quest-claim');
+  x.s.resources.scrap++;assert.equal(run(x).choice,null);x.s.resources.scrap--;
+  x.s.resources.parts++;assert.equal(run(x).choice,null);x.s.resources.parts--;
+  x.s.items.push({id:itemCap});assert.equal(run(x).choice,null);
+  reward.itemTier=null;assert.equal(run(x).choice.kind,'quest-claim');
+  delete q.snapshot.rewards;assert.equal(run(x).choice,null);
+  x.s.items.push({id:itemCap+1});q.status='failed';assert.equal(run(x).choice.kind,'quest-claim');
+  q.team.push(x.traveler.id);assert.equal(run(x).choice,null);q.team.pop();
+  x.traveler.away=null;const home=run(x);assert.equal(home.choice.kind,'rescue');
+  assert.ok(!home.actions.some(action=>action.kind==='quest-claim'));
+});

@@ -382,6 +382,39 @@ test('普通建设：物资与正常生产进度增长保留原项目和期限',
   assert.equal(w.execution.deadline,deadline);
 });
 
+test('建设提交复核：可用废料刚够下挖时撤销未发升级，不占用自己的预备单',()=>{
+  for(const phase of ['window','prepared']){
+    const x=setup(),stock=x.f.view.state.resources;
+    x.c.shelterConstruction.dig=true;stock.scrap=2204;
+    const project=x.native.construction(x.model());assert.equal(project.kind,'upgrade');assert.equal(project.id,4);
+    const work=x.capture(project),prepared=phase==='prepared'?{id:'upgrade-prepared',kind:'upgrade',targets:[4],
+      before:{construction:{project}},lifecycle:{page:'execution-page',phase:'prepared'}}:null;
+    x.c.shelterPending=prepared;
+    stock.scrap=2205;assert.equal(x.api.current(x.model(),work,prepared),work.execution);
+    stock.scrap=2206;assert.equal(x.api.current(x.model(),work,prepared),null,phase);
+    assert.equal(work.executionFailure.reason,'continuous-dig-ready');assert.equal(x.c.shelterPending,prepared);
+    x.c.shelterPending=null;assert.equal(x.native.construction(x.model()).floor,8);
+  }
+});
+
+test('建设提交复核：下挖关闭、已经在挖或废料仍有原单占用时，继续原升级',()=>{
+  for(const condition of ['disabled','digging','reserved']){
+    const x=setup(),s=x.f.view.state;
+    x.c.shelterConstruction.dig=condition!=='disabled';s.resources.scrap=2205;
+    if(condition==='digging')s.digging={floor:8,doneAt:x.f.view.serverTime+3600000};
+    if(condition==='reserved'){
+      x.c.shelterConstruction.scrapLimit=402;x.c.shelterState.caravan={pending:{id:'order',cost:{scrap:2,parts:0}}};
+    }
+    const project=x.native.construction(x.model());assert.equal(project.kind,'upgrade');
+    const work=x.capture(project);s.resources.scrap=2207;
+    assert.equal(x.api.current(x.model(),work),work.execution,condition);
+    if(condition==='reserved'){
+      s.resources.scrap=2208;assert.equal(x.api.current(x.model(),work),null);
+      assert.equal(work.executionFailure.reason,'continuous-dig-ready');
+    }
+  }
+});
+
 test('下挖仅为普通生产腾位置时接受存量增长，特殊或未知用途保持严格',()=>{
   for(const type of ['power','diner','water','scrap','storage','training','medbay',undefined]){
     const x=setup(),choice={kind:'dig',type:'elevator',floor:4,cost:{scrap:240,parts:0},purpose:type?{type,gain:10}:undefined};

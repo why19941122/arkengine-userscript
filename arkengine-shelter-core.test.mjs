@@ -1045,13 +1045,41 @@ test('运行提醒：已倒下和低血量探险不能误报可领取，未提�
   const {state:s,view}=developmentScene();s.explorers=[{residentId:1,returnAt:now-1},{residentId:2,returnAt:now+10000,stimpaks:0}];s.quests=[];
   s.residents[0].deadAt=now-1;s.residents[1].hp=20;
   const ops=operations(model(view));assert.equal(ops.counts.down,1);assert.equal(ops.counts.awayHurt,1);assert.equal(ops.counts.returned,0);
-  assert.match(ops.messages.join('\n'),/不会自动花废料救回/);delete s.explorers;assert.match(operations(model(view)).messages.join('\n'),/废土资料不完整/);
+  assert.match(ops.messages.join('\n'),/医疗维护未开启.*不会自动花废料救回/);
+  assert.match(operations(model(view),{medical:true}).messages.join('\n'),/报价及预算可核对时自动废料救回/);
+  delete s.explorers;assert.match(operations(model(view)).messages.join('\n'),/废土资料不完整/);
 });
 function explorerScene(){
   const x=scene();x.state.residents[0].away={kind:'explore'};
   x.state.explorers=[{id:11,residentId:1,startedAt:now-3600000,returnAt:now-1,tier:6,abyss:true,stimpaks:2,
     loot:{scrap:50.1,parts:3,stimpak:1,items:[{id:44}]}}];return x;
 }
+test('小队返程：任务状态、队员和奖励容量共同决定面板与领取',()=>{
+  const {view,state:s}=explorerScene();s.explorers=[];s.residents[0].away={kind:'quest'};
+  const q={id:27,status:'returning',team:[1],returnAt:now-1,snapshot:{title:'旧地铁站',rewards:{scrap:30,parts:1,itemTier:null}}};
+  s.quests=[q];s.resources.scrap=model(view).caps.scrap-30;
+  const report=()=>operations(model(view));
+  assert.match(report().messages.join('\n'),/完成任务后已归来/);
+  s.resources.scrap++;assert.match(report().messages.join('\n'),/归来小队奖励可能溢出/);
+  q.status='active';assert.equal(report().counts.returned,0);
+  assert.match(report().messages.join('\n'),/任务仍在进行/);
+  q.status='returning';q.team=[1,1];assert.equal(report().counts.returned,0);
+  assert.match(report().messages.join('\n'),/资料.*核对/);
+  q.team=[1];q.status='failed';s.items=Array.from({length:model(view).itemCap+1},(_,i)=>({id:i+1}));
+  const failed=report();assert.equal(failed.counts.returned,1);
+  assert.match(failed.messages.join('\n'),/带伤已归来/);assert.doesNotMatch(failed.messages.join('\n'),/奖励可能溢出/);
+});
+test('小队返程：机器人结算前后的仓位按读取窗口预留，不影响失败队',()=>{
+  const {view,state:s,room}=scene();s.explorers=[];s.residents[0].away={kind:'quest'};
+  const q={id:21,status:'returning',team:[1],returnAt:now,snapshot:{title:'补给站',rewards:{scrap:30,parts:0,itemTier:null}}};
+  s.quests=[q];room.stored=30;s.handies=[{floor:room.floor}];s.lastSettledAt=now-590000;
+  s.resources.scrap=model(view).caps.scrap-59;
+  const notice=horizon=>operations(model(view),{collectionHorizon:horizon}).messages.join('\n');
+  assert.match(notice(9999),/完成任务后已归来/);assert.match(notice(10000),/归来小队奖励可能溢出/);
+  s.resources.scrap--;assert.match(notice(10000),/完成任务后已归来/);
+  s.resources.scrap++;q.status='failed';assert.match(notice(10000),/带伤已归来/);
+  q.status='returning';s.handies=[];assert.match(notice(10000),/完成任务后已归来/);
+});
 test('探险归来模型：预留背包及携带治疗针的容量上界，按原生区域标题定位',()=>{
   const {view}=explorerScene(),c=explorers(model(view)).ready[0];
   assert.equal(c.id,11);assert.equal(c.residentId,1);assert.equal(c.reward.scrap,51);assert.equal(c.reward.stimpak,3);assert.equal(c.items,1);
@@ -1063,10 +1091,23 @@ test('探险归来模型：未到家、倒下、重复编号和未知背包字�
   s.residents[0].deadAt=null;s.explorers[0].loot.futureResource=1;assert.equal(explorers(model(view)).ready.length,0);
   delete s.explorers[0].loot.futureResource;s.explorers.push({...s.explorers[0]});assert.equal(explorers(model(view)).ready.length,0);
 });
-test('探险归来模型：缺失附加资料或规范化后重名，只限制探险领取',()=>{
+test('探险归来模型：规范化后重名须凭原生居民编号核对，缺失资料时保留奖励',()=>{
   const {state:s,view}=explorerScene();s.residents[0].name='Ａ';s.residents.push({...s.residents[0],id:2,name:'A'});
-  assert.equal(explorers(model(view)).ready.length,0);delete s.explorers;
+  const choices=explorers(model(view)).ready;
+  assert.equal(choices.length,1);assert.equal(choices[0].nativeIdRequired,true);assert.equal(choices[0].residentId,1);
+  assert.match(operations(model(view)).messages.join('\n'),/核对.*#1/);
+  delete s.explorers;
   assert.equal(explorers(model(view)).ready.length,0);assert.match(explorers(model(view)).notes[0],/资料不完整/);
+});
+test('返程提醒：库存恰足、差一单位和背包资料缺失时分别说明领取条件',()=>{
+  const {view,state:s}=explorerScene();
+  s.resources.scrap=model(view).caps.scrap-51;
+  const text=()=>operations(model(view)).messages.join('\n');
+  assert.match(text(),/已归来.*领取后/);
+  s.resources.scrap++;
+  assert.match(text(),/已归来.*背包入库可能溢出/);assert.doesNotMatch(text(),/领取后可重新安排/);
+  s.resources.scrap--;delete s.explorers[0].loot.parts;
+  assert.match(text(),/已到预计返程时间.*资料.*核对/);assert.doesNotMatch(text(),/领取后可重新安排/);
 });
 test('探险归来证明：必须原探险消失且对应居民释放，绑定原请求和账号',()=>{
   const {state:s,view}=explorerScene(),p={kind:'explore',targets:[11,1],vaultNo:77,before:{serverTime:now-2000}},
