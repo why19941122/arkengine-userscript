@@ -6168,11 +6168,13 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.residentId===5&&c.roomId===30).length'),1);
     assert.notEqual(await evaluate('sm.view.state.residents.find(p=>p.id===5).roomId'),30);
   });
-  for(const exit of ['完成一格','关闭训练'])await t.test(`历史训练浏览器：接管不重发入室，刷新固定期限，${exit}后实际返岗`,async()=>{
-    await setupShelter(scene({training:true,trainTarget:6},`s.rooms.push({id:30,type:'training',trainStat:'end',floor:3,col:2,width:1,level:1,builtAt:0,stored:0,upgradeAt:null,incident:null,unpowered:false});
+  const historicalProductionScene=`s.rooms.push({id:30,type:'training',trainStat:'end',floor:3,col:2,width:1,level:1,builtAt:0,stored:0,upgradeAt:null,incident:null,unpowered:false});
       for(const p of s.residents){p.stats.end=10;p.training=0;}
       Object.assign(s.residents[4],{roomId:30,xp:0,hp:100,training:.9});s.residents[4].stats.end=5;
-      localStorage.setItem('arkengine:auto-shelter:staff:v1','production');localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');`));
+      s.rooms.find(room=>room.id===4).width=2;
+      localStorage.setItem('arkengine:auto-shelter:staff:v1','production');localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');`;
+  for(const exit of ['完成一格','关闭训练'])await t.test(`历史训练浏览器：接管不重发入室，刷新固定期限，${exit}后实际返岗`,async()=>{
+    await setupShelter(scene({training:true,trainTarget:6},historicalProductionScene));
     await settle('adopt historical production training');
     const role=await evaluate(`${state}.campaign.roles.find(r=>r.id===5)`);
     assert.equal(role?.purpose,'production');assert.equal(role.base,5);assert.equal(role.destination,4);
@@ -6182,14 +6184,27 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(restored.until,role.until);assert.equal(restored.windowEnd,role.windowEnd);
     if(exit==='完成一格')await evaluate('const p=sm.view.state.residents.find(p=>p.id===5);p.stats.end=6;p.training=0;');
     else await evaluate(`const cfg=JSON.parse(localStorage.getItem('${key}'));cfg.training=false;localStorage.setItem('${key}',JSON.stringify(cfg));`);
+    await evaluate(`clock=Math.max(clock,${state}.nextAt);`);
     await reloadCampaign();await settle('historical training returns');
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.residentId===5&&c.roomId===30).length'),0);
-    assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.residentId===5&&c.roomId===4).length'),1);
+    assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.residentId===5&&c.roomId===4).length'),1,JSON.stringify(await diagnose()));
     const moves=await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.residentId===5).map(c=>c.roomId)');
     assert.equal(moves[0],4,'先兑现训练返岗承诺，再允许正常生产优化');
     assert.equal(new Set(moves).size,moves.length,'不重复调入同一个岗位');
     assert.ok(await evaluate(`['power','diner','water','scrap'].includes(sm.view.state.rooms.find(r=>r.id===sm.view.state.residents.find(p=>p.id===5).roomId)?.type)`));
     assert.ok(await evaluate(`${state}.campaign.roles.every(r=>r.id!==5)`));
+  });
+  await t.test('历史训练浏览器：最后一个返岗位置已被实际占用，改为练完本格，不挤占现岗',async()=>{
+    await setupShelter(scene({training:true,trainTarget:6},historicalProductionScene+`s.rooms.find(room=>room.id===4).width=1;`));
+    await settle('occupied training destination');
+    const saved=await evaluate(`${state}.campaign.roles.find(role=>role.id===5)`);
+    assert.equal(saved?.purpose,'current');assert.equal(saved.finishCurrent,true);assert.equal(saved.destination,undefined);
+    assert.equal(await evaluate('sm.view.state.residents.find(person=>person.id===6).roomId'),4);
+    assert.equal(await evaluate('sm.view.state.residents.find(person=>person.id===5).roomId'),30);
+    await reloadCampaign();await settle('occupied destination stays occupied');
+    assert.equal(await evaluate(`${state}.campaign.roles.find(role=>role.id===5).until`),saved.until);
+    assert.equal(await evaluate('sm.calls.filter(call=>call.type==="assign"&&call.residentId===5).length'),0);
+    assert.equal(await evaluate(pending),null);
   });
   await t.test('历史岗位浏览器：普通宿舍成人和已无用途的医疗工坊电台人员进入生产',async()=>{
     for(const type of ['quarters','medbay','workshop','radio']){
@@ -6206,10 +6221,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     }
   });
   await t.test('历史训练浏览器：接管记录保存失败时停止执行且不重复入室',async()=>{
-    await setupShelter(scene({training:true,trainTarget:6},`s.rooms.push({id:30,type:'training',trainStat:'end',floor:3,col:2,width:1,level:1,builtAt:0,stored:0,upgradeAt:null,incident:null,unpowered:false});
-      for(const p of s.residents){p.stats.end=10;p.training=0;}
-      Object.assign(s.residents[4],{roomId:30,xp:0,hp:100,training:.9});s.residents[4].stats.end=5;
-      localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
+    await setupShelter(scene({training:true,trainTarget:6},historicalProductionScene+`
       const original=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){
         if(k==='arkengine:auto-shelter:schedule:v1'&&JSON.parse(v)?.campaign?.roles?.some(r=>r.id===5&&r.purpose==='production'))throw Error('fixture storage full');
         return original.call(this,k,v);};`));

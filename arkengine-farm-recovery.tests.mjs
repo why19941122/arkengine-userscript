@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict';
 
 export async function farmRecoveryTests({t,setupFarm,evaluate,drive,pulse}) {
+  await t.test('收获核对：部分地块更替时保留原单，不确认、不重发',async()=>{
+    const journal="JSON.parse(sessionStorage.getItem('arkengine:auto-farm:pending:v1'))";
+    await setupFarm(`addRuns(6);fm.crops=[{plot:2,key:'crop-0',name:'小麦',at:clock-60000}];
+      sessionStorage.setItem('arkengine:auto-farm:pending:v1',JSON.stringify({action:'harvest',plots:[1,2],at:clock-3000}));`,'/farm');
+    await pulse(2500);await pulse(1000);
+    assert.deepEqual(await evaluate(`${journal}.plots`),[1,2]);
+    assert.equal(await evaluate(`fm.calls.filter(entry=>entry.type==='harvest'||entry.type==='plant').length`),0);
+    await evaluate('fm.crops[0].at=clock+600000;renderFarm()');
+    await drive(`!${journal}`,'all original plots are empty or replaced');
+    const events=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`);
+    assert.equal(events.filter(event=>event.type==='farm-harvest-reconciled').length,1);
+    assert.equal(events.filter(event=>event.type==='farm-harvest-confirmed').length,0);
+  });
   const state="JSON.parse(localStorage.getItem('arkengine:auto-farm:schedule:v1'))";
   const noDialog="!document.querySelector('[role=dialog],[role=alertdialog]')";
   const twoClosers=`const open=openSeeds;window.openSeeds=()=>{open();const dialog=document.querySelector('[role=dialog]');

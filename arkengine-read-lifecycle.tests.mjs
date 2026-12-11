@@ -30,6 +30,7 @@ export async function readLifecycleTests({t,setupShelter,setupFarm,setupFeatures
   await t.test('读取生命周期：避难所挂起读取超时后重读并领取，旧响应不重复操作',async()=>{
     await setupShelter(quiet+holdBody('/api/shelter'));await held();
     await pulse(13000);await until(()=>evaluate('heldReads[0].signal.aborted'),'shelter read times out at the next check',1500);
+    assert.ok(await evaluate(`${events}.some(event=>event.type==='shelter-read-retry'&&event.data.phase==='body'&&event.data.cancelReason==='deadline')`));
     await pulse(6000);await until(()=>evaluate('sm.reads>=2'),'main shelter read slot must be released',1500);
     await drive('sm.calls.some(c=>c.type===\'collect_all\')','collect after fresh read');
     await drive(`location.pathname==='/activities/expedition'`,'shelter yields after recovery');
@@ -47,9 +48,12 @@ export async function readLifecycleTests({t,setupShelter,setupFarm,setupFeatures
   await t.test('读取生命周期：防守巡检超时后按退避重新检查，旧响应不抢页面',async()=>{
     await setupFeatures(scene({defense:true},`localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:clock+900000,note:'later'}));
       localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({trade:false,predict:false}));`)+holdBody('/api/shelter'));
-    await held();await pulse(13000);await pulse(61000);await pulse();
-    assert.ok(await evaluate('sm.reads>=2'),'patrol must release the aborted reader and retry');
-    assert.ok(await evaluate(`${events}.some(e=>e.type==='shelter-watch-read-wait')`));
+    await held();await pulse(13000);
+    await drive(`${events}.some(event=>event.type==='shelter-watch-read-wait')`,'patrol enters read-only backoff');
+    const wait=await evaluate(`${events}.find(event=>event.type==='shelter-watch-read-wait')`);
+    assert.equal(wait.data.cancelReason,'deadline');assert.equal(wait.data.nextAt-wait.at,60000);
+    await pulse(await evaluate(`${wait.data.nextAt}-clock-1`));assert.equal(await evaluate('sm.reads'),1);
+    await pulse(1);await drive('sm.reads>=2','patrol releases the aborted reader and retries',6);
     await evaluate('heldReads[0].release();');await pulse();assert.equal(await evaluate('location.pathname'),'/activities/expedition');
   });
   for(const type of ['互助','商队'])await t.test('读取生命周期：'+type+'挂起不会占满避难所访问时间，原单不伪造',async()=>{
@@ -66,6 +70,7 @@ export async function readLifecycleTests({t,setupShelter,setupFarm,setupFeatures
     await setupShelter(scene({dailyGoals:true,caravanDaily:true},caravan)+holdBody('/api/shelter/caravan'));
     await drive(`typeof heldReads[0]?.release==='function'`,'caravan old read held');
     await evaluate(`history.pushState({},'','/activities/expedition');renderExp();`);await pulse();
+    await until(()=>evaluate('heldReads[0].signal.aborted'),'leaving shelter cancels old read');
     await evaluate(`history.pushState({},'','/shelter');renderShelter();`);await pulse();
     await drive(`sm.calls.some(c=>c.type==='caravan')`,'new visit delivers despite old body',35);
     await evaluate('heldReads[0].release();');await drive(`location.pathname==='/activities/expedition'`,'caravan settles once');

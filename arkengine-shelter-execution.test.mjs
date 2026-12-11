@@ -559,6 +559,17 @@ test('取消让路：只延后已撤销且未发送的同一动作，其他动�
   w.submitted=false;x.c.shelterPending={id:'unknown'};x.api.defer(w);assert.equal(x.api.deferred(choice),false);
 });
 
+test('闲置调岗：废料变化撤销旧单，仅允许新快照重新选人一次，不沿用旧决定',()=>{
+  const sample=setup(),choice={kind:'assign',id:5,from:90,room:4,idleEmployment:true};
+  const work=sample.capture(choice);sample.f.view.state.resources.scrap+=100;
+  const changed=sample.model();assert.equal(sample.api.current(changed,work),null);sample.api.defer(work);
+  assert.equal(sample.api.deferred(choice),true);
+  const fresh=sample.model();sample.c.shelterRead.startedAt=sample.f.view.serverTime;
+  sample.c.shelterPending={id:'pending'};sample.api.recheck(fresh);assert.equal(sample.api.deferred(choice),true);
+  sample.c.shelterPending=null;sample.api.recheck(fresh);assert.equal(sample.api.deferred(choice),false);
+  assert.equal(sample.api.current(fresh,work),null);sample.api.defer(work);sample.api.recheck(sample.model());
+  assert.equal(sample.api.deferred(choice),true);
+});
 test('执行耗时：合法导航和慢读取超过30秒仍续接，真实结算边界仍撤销',()=>{
   const x=setup();x.f.view.state.lastSettledAt=x.f.view.serverTime;
   x.f.view.env.events=[{kind:'production',startsAt:x.f.view.serverTime+120000,endsAt:x.f.view.serverTime+3600000,percent:20}];

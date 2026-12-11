@@ -212,6 +212,17 @@ test('训练收尾：保存收尾承诺并刷新后仍按同一属性和期限�
   x.api.campaign(x.api.model(x.v));
   assert.equal(JSON.stringify(x.context.shelterState.campaign.roles.find(r=>r.id===5)),JSON.stringify(role));
 });
+test('训练收尾：升级后生产返岗位停电，保留本格但不把过期升级写入新承诺',()=>{
+  const fixture=setup(),previous=fixture.run().adoptions.find(role=>role.id===fixture.p.id),now=fixture.v.serverTime;
+  assert.equal(previous.purpose,'production');Object.assign(previous,{at:now-7200000,upgradeUntil:now-3600000,until:now+3600000});
+  fixture.context.shelterState.campaign.roles=[previous];assert.ok(fixture.api.valid(fixture.context.shelterState.campaign));
+  fixture.s.rooms.find(room=>room.id===previous.destination).unpowered=true;fixture.context.shelterCampaign={...fixture.cfg};
+  fixture.api.campaign(fixture.api.model(fixture.v));const saved=fixture.context.shelterState.campaign;
+  assert.ok(fixture.api.valid(saved));const role=saved.roles.find(role=>role.id===fixture.p.id);
+  assert.equal(role.purpose,'current');assert.equal(role.finishCurrent,true);assert.equal(role.base,previous.base);
+  assert.equal(role.room,previous.room);assert.equal(role.at,now);assert.equal(role.upgradeUntil,undefined);
+  assert.ok(role.until>now&&role.until<=previous.until);assert.equal(role.destination,undefined);
+});
 test('闲置就业：家庭计算未返回或失败仍可只增不减地补现成岗位，不动原生产者',()=>{
   for(const status of ['running','failed']){
     const x=setup(),before=JSON.stringify(x.v),plan={reserved:[5],familySupplyPlanning:{status}};

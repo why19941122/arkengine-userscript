@@ -2,10 +2,46 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
-import {setupParentPreparation,parentPreparationScene} from './arkengine-shelter-parent-preparation.fixture.mjs';
+import {setupParentPreparation,parentPreparationScene,priorParentUpgrade} from './arkengine-shelter-parent-preparation.fixture.mjs';
+import {fullRosterAllocationView} from './arkengine-shelter-campaign.fixture.mjs';
 const source=readFileSync(process.env.ARKENGINE_TEST_SOURCE||new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
 const plain=x=>JSON.parse(JSON.stringify(x));
 const training=p=>p.actions.filter(a=>a.preparation);
+
+test('十二月避难所规模重建：195人向200人发展，原训练记录跨格后十对候选仍能规划，刷新不续期',()=>{
+  const now=Date.parse('2026-12-09T15:01:22.998+08:00'),seed=parentPreparationScene();
+  seed.view=fullRosterAllocationView(200,now);const state=seed.view.state;state.residents.length=195;
+  const old=priorParentUpgrade(now),[trainee,partner]=state.residents.slice(-2);
+  state.depth++;state.rooms.push({...state.rooms[0],id:old.room,type:'training',trainStat:old.stat,level:2,width:1,floor:state.depth,col:2});
+  Object.assign(trainee,{id:old.id,roomId:old.room,training:.2});trainee.stats[old.stat]=old.base+1;partner.id=956;
+  Object.assign(state.resources,{scrap:33005,power:33521,food:19479,water:17127,parts:126,stimpak:449});
+  seed.state.families=[];seed.state.parentPreparation={version:1,pairs:[{a:trainee.id,b:partner.id,target:10,at:1796528661060}]};
+  seed.state.campaign.roles=[old];const fixture=setupParentPreparation(source,seed);fixture.context.shelterPopulationTarget=200;
+  assert.ok(fixture.api.valid(fixture.context.shelterState.campaign));const before=JSON.stringify(fixture.f.view);
+  fixture.schedule();const saved=fixture.context.shelterState;
+  assert.equal(JSON.stringify(fixture.f.view),before);assert.ok(fixture.api.valid(saved.campaign));
+  assert.equal(saved.parentPreparation.pairs.length,10);assert.ok(saved.parentPreparation.pairs.some(pair=>pair.a===trainee.id&&pair.b===partner.id));
+  const roles=saved.campaign.roles.filter(role=>role.id===old.id);assert.equal(roles.length,1);
+  const [role]=roles;assert.equal(role.base,5);assert.equal(role.room,466);assert.equal(role.purpose,'parent');
+  assert.equal(role.upgradeUntil,undefined);assert.equal(role.at,now);assert.ok(role.until>now);
+  fixture.context.shelterState=plain(saved);fixture.tick();fixture.schedule();
+  assert.deepEqual(plain(fixture.context.shelterState.campaign.roles.filter(entry=>entry.id===old.id)),plain(roles));
+});
+
+for(const merged of [false,true])test('升级后父母续训：下一格不继承旧升级期限，同人只保存一条；房号变更='+merged,()=>{
+  const fixture=setupParentPreparation(source),first=training(fixture.schedule())[0];fixture.apply(first);
+  const record=fixture.context.shelterState.campaign,role=record.roles.find(entry=>entry.id===first.id);
+  const resident=fixture.f.view.state.residents.find(person=>person.id===role.id),room=fixture.f.view.state.rooms.find(entry=>entry.id===role.room);
+  Object.assign(role,{upgradeUntil:role.at+600000,until:role.at+7200000});assert.ok(fixture.api.valid(record));
+  fixture.tick(3);resident.stats[role.stat]++;resident.training=.2;
+  if(merged){room.id=999;resident.roomId=999;}
+  fixture.schedule();const saved=fixture.context.shelterState.campaign;
+  assert.ok(fixture.api.valid(saved));const roles=saved.roles.filter(entry=>entry.id===first.id);assert.equal(roles.length,1);
+  const [next]=roles;assert.equal(next.room,room.id);assert.equal(next.base,resident.stats[role.stat]);
+  assert.equal(next.at,fixture.m().now);assert.ok(next.until>next.at);assert.equal(next.upgradeUntil,undefined);
+  fixture.context.shelterState=plain(fixture.context.shelterState);fixture.tick();fixture.schedule();
+  assert.deepEqual(plain(fixture.context.shelterState.campaign.roles.find(entry=>entry.id===first.id)),plain(next));
+});
 
 function singleTrainingSupply(){
   const x=setupParentPreparation(source),s=x.f.view.state,at=x.m().now;
@@ -257,9 +293,14 @@ test('父母预培养：缺少目标属性训练室时请求补建，居民继�
   assert.ok(plan.projects.some(p=>p.type==='training'&&p.trainStat==='cha'&&!p.trainingDeadline));
   assert.ok(x.f.view.state.residents.filter(p=>[4,5,6,7].includes(p.id)).every(p=>p.roomId===4));
   Object.assign(x.context.shelterConstruction,{build:true,upgrade:true,dig:true});
-  const m=x.m(),campaign=x.schedule(),development=x.api.development(m,18,campaign,null);
-  assert.equal(development.next.status,'ready');assert.equal(development.next.project.type,'training');
-  assert.equal(development.next.project.trainStat,'cha');
+  const develop=()=>x.api.development(x.m(),18,x.schedule(),null);
+  const funded=develop();assert.equal(funded.next.project.continuousDig,true);
+  assert.ok(funded.candidates.some(project=>project.type==='training'&&project.trainStat==='cha'&&!project.blocks.length));
+  for(const [dig,scrap] of [[true,3000],[false,5000]]){
+    x.context.shelterConstruction.dig=dig;x.f.view.state.resources.scrap=scrap;
+    const development=develop();assert.equal(development.next.status,'ready');assert.equal(development.next.project.type,'training');
+    assert.equal(development.next.project.trainStat,'cha');
+  }
 });
 
 test('父母预培养：未知请求、人工暂停与防守期间不选择或改写候选',()=>{

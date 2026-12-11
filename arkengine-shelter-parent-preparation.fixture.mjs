@@ -2,6 +2,12 @@ import vm from 'node:vm';
 import {campaignView} from './arkengine-shelter-campaign.fixture.mjs';
 import {setupPowerInvestment} from './arkengine-shelter-power-investment.fixture.mjs';
 
+export function priorParentUpgrade(now){
+  const offset=now-1796799682998;
+  return {id:258,room:466,role:'training',at:1796731646541+offset,stat:'int',base:4,purpose:'parent',
+    until:1796792751314+offset,preparation:true,upgradeUntil:1796786751314+offset};
+}
+
 export function parentPreparationScene(){
   const view=campaignView(),s=view.state,base=s.residents[3],room=s.rooms[0];
   s.residents=s.residents.slice(0,3);

@@ -426,6 +426,7 @@ test('父母训练房间变更：原房消失后沿用原格基线和期限，�
 test('父母训练房间变更：已完成一格随原房消失后仍返岗，不把提升后的属性当作新起点',()=>{
   const x=parentRoomChanged();x.p.stats.cha++;x.p.training=0;
   const plan=x.api.campaign(x.api.model(x.v)),release=plan.actions.find(a=>a.id===x.p.id);
+  assert.deepEqual(JSON.parse(JSON.stringify(x.context.shelterState.campaign.roles.find(role=>role.id===x.p.id))),{...x.role,room:x.room.id});
   assert.equal(release?.role,'training-release',JSON.stringify({roles:x.context.shelterState.campaign.roles,actions:plan.actions}));x.apply(release);
   assert.ok(x.context.shelterState.campaign.trainingRest.some(r=>r.id===x.p.id));
   assert.ok(!x.run().actions.some(a=>a.id===x.p.id&&a.role==='training'));

@@ -4,6 +4,52 @@ import {recoveryScene,assignmentHold,equipmentPending,recoveryBrowserSetup} from
 export async function shelterRecoveryTests({t:testContext,setupShelter,reloadShelter,evaluate,drive,pulse}){
   const pending="JSON.parse(localStorage.getItem('arkengine:auto-shelter:pending:v1'))";
   const schedule="JSON.parse(localStorage.getItem('arkengine:auto-shelter:schedule:v1'))";
+  await testContext.test('避难所检查容错：无原单的检查异常仅退避一次，重复异常留证停机',async()=>{
+    await setupShelter(`sm.checkFailures=2;`);
+    await drive(`${schedule}?.checkRetryAt>clock`,'first read-only failure deferred');
+    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')`),'true');
+    assert.equal(await evaluate(`sm.calls.filter(action=>action.type!=='read').length`),0);
+    await pulse(61000);
+    await drive(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')==='false'`,'repeat error stops safely');
+    const events=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`);
+    assert.equal(events.filter(event=>event.type==='shelter-check-error').length,1);
+    const stop=events.find(event=>event.type==='shelter-paused');assert.equal(stop?.data.error,'TypeError');
+    assert.ok(stop.data.frames.some(frame=>frame.includes('shelterStep')));
+  });
+  await testContext.test('避难所检查容错：重查预约写不进去时同时保留两次异常，不报已预约也不重试',async()=>{
+    await setupShelter(`sm.checkFailures=1;sm.retryWrites=0;
+      const write=Storage.prototype.setItem;Storage.prototype.setItem=function(key,value){
+        if(key==='arkengine:auto-shelter:schedule:v1'&&JSON.parse(value)?.checkRetryAt){sm.retryWrites++;
+          throw new DOMException('fixture-private-storage-detail','QuotaExceededError');}
+        return write.call(this,key,value);};`);
+    await drive(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')==='false'`,'retry schedule write refused');
+    await pulse(61000);
+    const events=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`);
+    const stops=events.filter(event=>event.type==='shelter-paused');assert.equal(stops.length,1);
+    assert.equal(stops[0].data.phase,'visit-budget');assert.equal(stops[0].data.error,'TypeError');
+    assert.equal(stops[0].data.retryFailure?.phase,'retry-save');assert.equal(stops[0].data.retryFailure.error,'QuotaExceededError');
+    assert.doesNotMatch(JSON.stringify(stops),/fixture-private-storage-detail/);
+    assert.ok(!events.some(event=>event.type==='shelter-check-error'));
+    assert.equal(await evaluate('sm.retryWrites'),1);assert.equal(await evaluate('sm.calls.length'),0);
+    assert.equal(await evaluate(`Boolean(${schedule}?.checkRetryAt)`),false);
+  });
+  await testContext.test('避难所检查容错：有未决写入时立即停，保留原单、不自动重试',async()=>{
+    const sample=recoveryScene(),saved=equipmentPending(sample.view,'weapon');
+    await setupShelter(recoveryBrowserSetup(sample)+`sm.checkFailures=1;
+      localStorage.setItem('arkengine:auto-shelter:pending:v1',JSON.stringify(${JSON.stringify(saved)}));`);
+    await drive(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')==='false'`,'unresolved write stops');
+    assert.deepEqual(await evaluate(pending),saved);
+    const events=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`);
+    assert.equal(events.filter(event=>event.type==='shelter-check-error').length,0);
+    assert.equal(events.find(event=>event.type==='shelter-paused')?.data.pending,true);
+    assert.equal(await evaluate('sm.calls.length'),0);
+  });
+  await testContext.test('避难所检查容错：汇总生成失败不丢预约、不关闭功能',async()=>{
+    await setupShelter(`sm.summaryFailure=true;`);
+    await drive(`(await window.__arkTestLogs.read('expedition',undefined,Infinity))?.events.some(event=>event.type==='shelter-diagnostic-error')`,'summary isolated',90);
+    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')`),'true');
+    assert.ok(await evaluate(`${schedule}.nextAt>0`));
+  });
   await testContext.test('恢复回归浏览器：隔离发电者不提议调离90%训练者，闲人继续就业',async()=>{
     const sample=recoveryScene();sample.record.assignmentHolds=[assignmentHold(sample.view,sample.state.residents[0])];
     await setupShelter(recoveryBrowserSetup(sample));

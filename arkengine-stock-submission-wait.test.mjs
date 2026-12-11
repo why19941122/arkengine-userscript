@@ -14,7 +14,7 @@ const key=vm.runInNewContext(keyHelper+'\n(a)=>'+keyExpression);
 const segment=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b));
 function clockFixture(random){
   let now=100,id=0;const timers=new Map(),sent=[];
-  const ctx={queued:null,nextStepAt:0,offered:false,Date:{now:()=>now},
+  const ctx={queued:null,nextStepAt:0,offered:false,auctionExclusive:false,Date:{now:()=>now},
     Math:Object.assign(Object.create(Math),{random:()=>random}),inShelter:()=>false,shelterEmergency:()=>false,
     accountStopReason:()=>null,setEnabled:()=>assert.fail('unexpected pause'),schedule:()=>{},say:()=>{},log:{add:()=>{}},
     setTimeout:(fn,delay)=>{timers.set(++id,{fn,delay});return id;},clearTimeout:id=>timers.delete(id)};
@@ -68,4 +68,12 @@ test('股市提交等待：取消后旧计时器不能发送，新一轮保持�
   const x=clockFixture(0);x.offer(buy);const timer=[...x.timers.values()][0];x.api.cancel();
   x.at(2100);timer.fn();assert.equal(x.sent.length,0);x.offer({...buy,reason:'rechecked'});
   assert.equal(x.ctx.queued.dueAt,4100);assert.equal(x.sent.length,0);
+});
+test('股市提交等待：等待到期时遇拍卖独占取消旧单，解除后须重新等待',()=>{
+  const x=clockFixture(0);x.offer(buy);const timer=[...x.timers.values()][0];
+  x.at(2100);x.ctx.auctionExclusive=true;timer.fn();x.offer(buy);
+  assert.equal(x.ctx.queued,null);assert.equal(x.timers.size,0);assert.deepEqual(x.sent,[]);
+  x.ctx.auctionExclusive=false;x.offer(buy);assert.equal(x.ctx.queued.dueAt,4100);
+  x.at(4099);x.offer(buy);assert.deepEqual(x.sent,[]);
+  x.at(4100);x.offer(buy);assert.deepEqual(x.sent,[buy]);
 });

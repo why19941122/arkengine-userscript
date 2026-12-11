@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {parentPreparationScene} from './arkengine-shelter-parent-preparation.fixture.mjs';
+import {parentPreparationScene,priorParentUpgrade} from './arkengine-shelter-parent-preparation.fixture.mjs';
 
 export async function shelterParentPreparationTests({t,setupShelter,reloadShelter,evaluate,pulse,drive}){
   const state=`JSON.parse(localStorage.getItem('arkengine:auto-shelter:schedule:v1'))`,
@@ -16,6 +16,28 @@ export async function shelterParentPreparationTests({t,setupShelter,reloadShelte
     localStorage.setItem('arkengine:auto-shelter:campaign:v1',JSON.stringify(${JSON.stringify(f.campaign)}));
     localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(${JSON.stringify(f.construction)}));
     localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify(${JSON.stringify({...f.state,vaultNo:77,nextAt:0,note:'parent preparation fixture'})}));${extra}`;};
+  for(const action of ['collect','stimpak','entry'])await t.test('十二月避难所停机重建：'+action+' 后升级训练跨格不关停也不重发',async()=>{
+    await setupShelter(scene(`const s=sm.view.state,trainee=s.residents.find(person=>person.id===4);
+      const room=s.rooms.find(room=>room.trainStat==='int');room.id=466;room.level=2;
+      trainee.id=258;trainee.roomId=466;trainee.stats.int=5;trainee.training=.2;
+      const partner=s.residents.find(person=>person.id===5);partner.id=956;
+      const stored=${state};stored.parentPreparation={version:1,pairs:[{a:258,b:956,target:10,at:clock-86400000}]};
+      stored.campaign.roles=[(${priorParentUpgrade.toString()})(clock)];
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify(stored));
+      ${action==='collect'?`s.rooms.find(room=>room.type==='scrap').stored=378;`:action==='stimpak'?`const cfg=JSON.parse(localStorage.getItem('arkengine:auto-shelter:campaign:v1'));
+        cfg.medical=true;localStorage.setItem('arkengine:auto-shelter:campaign:v1',JSON.stringify(cfg));s.residents.find(person=>person.id===1).hp=25;`:''}`));
+    const stopped=`localStorage.getItem('arkengine:auto-shelter:enabled:v1')==='false'`;
+    await drive(`${stopped}||${state}?.campaign.roles.some(role=>role.id===258&&role.base===5)`,'next training cell or stop');
+    const events=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`);
+    const confirmed=events.findIndex(event=>event.type==='shelter-confirmed'&&event.data.kind===action);
+    if(action!=='entry')assert.notEqual(confirmed,-1);
+    assert.equal(await evaluate(stopped),false);
+    assert.ok(events.slice(confirmed+1).some(event=>event.type==='shelter-training-adopted'&&event.data.roles.some(role=>role.id===258&&role.base===5)));
+    const saved=await evaluate(`${state}.campaign.roles.filter(role=>role.id===258)`);assert.equal(saved.length,1);assert.equal(saved[0].upgradeUntil,undefined);
+    if(action==='entry')assert.equal(await evaluate('sm.calls.length'),0);
+    else assert.equal(await evaluate(`sm.calls.filter(call=>${action==='collect'?`call.type.startsWith('collect')`:`call.type==='stimpak'&&call.residentId===1`}).length`),1);
+    assert.equal(await evaluate(pending),null);
+  });
   await t.test('发展提速：普通赛季档不抢首次送训，确认岗位后仍领原档',async()=>{
     await setupShelter(scene(`sm.ui20261201=true;sm.view.state.season.points=60;`));
     await drive(`sm.calls.some(call=>call.type==='claim_season')&&sm.calls.some(call=>call.type==='assign'&&call.roomId===93)`,'train and collect',180);
