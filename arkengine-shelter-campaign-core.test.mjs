@@ -1,4 +1,4 @@
-import {campaignView,fourExplorerView,worldGrowthView} from './arkengine-shelter-campaign.fixture.mjs';
+import {campaignView,fourExplorerView,worldGrowthView,worldScoutReserveView} from './arkengine-shelter-campaign.fixture.mjs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {readFileSync} from 'node:fs';
@@ -427,6 +427,48 @@ test('大世界汽水：按本所领取回执的北京时间切日，零点前�
   assert.equal(api.sodaQuota({...model,now:start-1},entries).today,null);
   assert.equal(api.sodaQuota({...model,now:start+86400000},entries).today,0);
   assert.equal(api.sodaQuota(model,[receipt,receipt]).today,null);
+});
+test('大世界汽水：食水有盈余但未达20%，闲人和多人回收岗可出发，电食水岗位不动',()=>{
+  const view=worldScoutReserveView(),s=view.state,flags=cfg({explore:true,sodaEfficiency:true});
+  const model=api.model(view);
+  for(const [key,need] of Object.entries(model.demand)){
+    assert.ok(model.production[key]>need&&model.production[key]<1.2*need,key);
+  }
+  const next=(record={})=>api.worldScout(model,flags,record,200);
+  for(const p of s.residents)p.locked=p.id!==200;
+  assert.equal(next().choice?.id,200);
+  assert.equal(next({familyReserved:[200]}).choice,null);
+  assert.equal(api.plan(model,flags,{},200).actions.some(a=>a.kind==='explore-start'),false);
+  for(const p of s.residents)p.locked=p.id===200;
+  const choice=next().choice;
+  assert.equal(choice?.kind,'explore-start');
+  const room=s.residents.find(p=>p.id===choice.id).roomId;
+  assert.equal(s.rooms.find(r=>r.id===room).type,'scrap');
+  for(const p of s.residents)p.locked=!['power','diner','water'].includes(s.rooms.find(r=>r.id===p.roomId)?.type);
+  assert.equal(next().choice,null);
+});
+test('大世界汽水：余量不足20%时仍核对实际供需、全程库存、灾变、留守、药量和最后一名工人',()=>{
+  const view=worldScoutReserveView(),s=view.state,model=api.model(view);
+  const next=(extra={},flags={})=>api.worldScout({...model,...extra},cfg({explore:true,sodaEfficiency:true,...flags}),{},200);
+  assert.equal(next().choice?.kind,'explore-start');
+  for(const [key,need] of Object.entries(model.demand)){
+    const stop=next({production:{...model.production,[key]:need-1}});
+    assert.equal(stop.choice,null);assert.match(stop.notes.join(' '),/产量不足/);
+    const stock=s.resources[key];s.resources[key]=5*need-1;
+    assert.equal(next().choice,null);s.resources[key]=stock;
+  }
+  view.env.disaster={type:'acid_rain',prepEndsAt:now+3600000,peakEndsAt:now+14400000};
+  assert.equal(next().choice,null);delete view.env.disaster;
+  assert.equal(next({},{guardResidents:200}).choice,null);
+  view.env.events=[{kind:'production',percent:120,startsAt:now-60000,endsAt:now+3600000}];
+  assert.equal(next().choice,null);view.env.events=[];
+  s.resources.stimpak=3;assert.equal(next().choice,null);s.resources.stimpak=495;
+  for(const p of s.residents)p.locked=p.id!==4;
+  assert.equal(next().choice?.id,4);
+  assert.equal(next({},{guardPowerPercent:100}).choice,null);
+  assert.equal(next({production:{...model.production,scrap:30}}).choice,null);
+  for(const p of s.residents)if(p.roomId===4&&p.id!==4)p.roomId=null;
+  assert.equal(api.worldScout(api.model(view),cfg({explore:true,sodaEfficiency:true}),{},200).choice,null);
 });
 test('大世界汽水：200人六个名额逐次重算，优先保值班与留守，深渊裂谷只走普通出发',()=>{
   const view=worldGrowthView(),state=view.state;

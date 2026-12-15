@@ -527,6 +527,68 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.equal(await evaluate('sm.calls[0].roomId'),2004);
     assert.ok(await evaluate('sm.view.state.rooms.find(room=>room.id===2004).upgradeAt>clock'));
   });
+  const upgradeScene=growth({build:false,dig:false})+`sm.collapsedManagement=true;`;
+  await t.test('大世界升级复核：原生确认后回执晚到，等到新快照再记账，无五分钟误停',async()=>{
+    await setupShelter(upgradeScene+`
+      const previous=window.fetch;
+      window.fetch=(url,options)=>{
+        const response=previous(url,options);
+        if(url==='/api/shelter/action')return response.then(r=>new Promise(resolve=>{sm.releaseUpgrade=()=>resolve(r);}));
+        if(url==='/api/shelter'&&sm.upgradeReleased)sm.readAfterUpgrade=true;
+        return response;
+      };`);
+    await drive('!!sm.releaseUpgrade','pending upgrade response');
+    for(let i=0;i<8;i++)await pulse(1000);
+    assert.ok(await evaluate(`${pending}?.kind==='upgrade'&&${state}.pendingReadOnly!==${pending}.id`));
+    assert.equal(await evaluate(`(${state}.constructionLedger||[]).length`),0);
+    await evaluate('sm.upgradeReleased=true;sm.releaseUpgrade();');
+    await checkGrowth('upgrade',200);
+    assert.equal(await evaluate('sm.readAfterUpgrade'),true);
+    assert.equal(await evaluate(`${events}.some(e=>e.type==='shelter-check'&&e.data.pendingReadOnly)`),false);
+  });
+  await t.test('大世界升级复核：收到回执后首份快照仍是旧仓库，短等重读，不重发',async()=>{
+    await setupShelter(upgradeScene+`
+      const previous=window.fetch,before=structuredClone(sm.view);
+      sm.afterUpgradeReads=0;
+      window.fetch=(url,options)=>{
+        if(url==='/api/shelter'&&sm.calls.length&&++sm.afterUpgradeReads===1)
+          return Promise.resolve(new Response(JSON.stringify({...before,serverTime:clock}),{headers:{'Content-Type':'application/json'}}));
+        return previous(url,options);
+      };`);
+    await checkGrowth('upgrade',200);
+    assert.ok(await evaluate('sm.afterUpgradeReads>=2'));
+    assert.equal(await evaluate(`${events}.some(e=>e.type==='shelter-check'&&e.data.pendingReadOnly)`),false);
+  });
+  await t.test('大世界升级复核：没有成功凭据时限时返回，保留原单且不重发',async()=>{
+    await setupShelter(upgradeScene+`sm.mode='unknown';`);
+    await drive(waiting,'unknown world upgrade');
+    assert.deepEqual(await evaluate('sm.calls.map(row=>row.type)'),['upgrade']);
+    assert.equal(await evaluate(`(${state}.constructionLedger||[]).length`),0);
+    assert.equal(await evaluate(`${pending}.kind`),'upgrade');
+    assert.ok(await evaluate(`clock-${pending}.lifecycle.boundAt<60000`));
+    await evaluate(`clock=${state}.nextAt+1000;sm.view.state.lastSettledAt=clock`);
+    await pulse();await drive(waiting,'unknown world upgrade recheck');
+    assert.equal(await evaluate('sm.calls.length'),1);
+  });
+  await t.test('大世界升级复核：刷新后先核实保留的仓库升级，再恢复普通探险，不重复扣料',async()=>{
+    await setupShelter(upgradeScene+scoutMode+`sm.fixtureSearch=location.search;sm.view.drops.minMinutes=120;
+      const previous=window.fetch,before=structuredClone(sm.view);
+      window.fetch=(url,options)=>url==='/api/shelter'&&sm.calls.length?
+        Promise.resolve(new Response(JSON.stringify({...before,serverTime:clock}),{headers:{'Content-Type':'application/json'}})):
+        previous(url,options);`);
+    await drive(waiting,'world upgrade awaiting a current room state');
+    assert.ok(await evaluate(`!!${pending}?.result?.constructionProof`));
+    assert.equal(await evaluate(`(${state}.constructionLedger||[]).length`),0);
+    await evaluate(`clock=${state}.nextAt+1000;sm.view.state.lastSettledAt=clock;sm.view.state.resources.stimpak=4;`);
+    await reloadGrowth();
+    await checkGrowth('upgrade',200);
+    await evaluate(`clock=${state}.nextAt+1000;sm.view.state.lastSettledAt=clock;`);
+    await pulse();await drive(`sm.view.state.explorers.length===1&&${pending}===null`,'scouting after confirmed upgrade');
+    assert.deepEqual(await evaluate('sm.calls.map(row=>row.type)'),['upgrade','explore_start']);
+    assert.equal(await evaluate('sm.calls[1].abyss'),false);
+    assert.equal(await evaluate('sm.view.state.resources.stimpak'),2);
+    assert.equal(await evaluate(`${state}.constructionLedger.length`),1);
+  });
   const swapSetup=(view,changes={})=>growth({...lifeConfig,...changes},view)+`sm.fixtureSearch=location.search;
     localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');`;
   const swapScene=swapSetup(worldSwapView('water'));

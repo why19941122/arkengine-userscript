@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync} from 'node:fs';
-import {workshopBudgetCycleView,reservedGrowthView,familyTrainingSeatView,fourExplorerView} from './arkengine-shelter-campaign.fixture.mjs';
+import {workshopBudgetCycleView,reservedGrowthView,familyTrainingSeatView,fourExplorerView,worldScoutReserveView} from './arkengine-shelter-campaign.fixture.mjs';
 import {powerInvestmentScene} from './arkengine-shelter-power-investment.fixture.mjs';
 import {growthInvestmentScene,readyConstructionScene,readyCampaignConstructionScene} from './arkengine-shelter-growth-investment.fixture.mjs';
 import {laborInvestmentScene,laborExpansionScene} from './arkengine-shelter-labor-investment.fixture.mjs';
@@ -5523,6 +5523,32 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await settle('adaptive sample recorded');await reloadCampaign();await settle('adaptive sample retained');
     assert.deepEqual(await evaluate(`${state}.scoutHistory.map(row=>[row.tier,row.minutes,row.outcome,row.drop])`),[[0,120,'safe',0]]);
     assert.equal(await evaluate(`sm.calls.filter(row=>row.type==='explore_claim').length`),1);
+  });
+  const reserveView=worldScoutReserveView();
+  const reserveScene=`Object.assign(s,${JSON.stringify(reserveView.state)});s.lastSettledAt=clock;sm.ui20261121=true;
+    sm.view.drops=${JSON.stringify(reserveView.drops)};sm.view.env.unlockedTechs=['tech_drone_network'];
+    sm.view.progress=${JSON.stringify(reserveView.progress)};`;
+  await t.test('大世界汽水：200人小幅盈余时依次派满六人，保留基础生产和最后一名回收工',async()=>{
+    await setupShelter(scene(scoutFlags,reserveScene));
+    await drive(`sm.calls.length>=6&&${pending}===null`,'world modest surplus departure',240);
+    const calls=await evaluate('sm.calls'),residents=reserveView.state.residents;
+    assert.equal(calls.length,6);assert.equal(new Set(calls.map(row=>row.residentId)).size,6);
+    for(const call of calls){
+      assert.equal(call.type,'explore_start');assert.equal(call.abyss,false);
+      const room=residents.find(p=>p.id===call.residentId).roomId;
+      if(room===null)continue;
+      assert.equal(reserveView.state.rooms.find(r=>r.id===room).type,'scrap');
+      assert.ok(residents.some(p=>p.roomId===room&&!calls.some(row=>row.residentId===p.id)));
+    }
+    assert.equal(await evaluate('sm.view.state.explorers.length'),6);
+    assert.equal(await evaluate('sm.view.state.resources.stimpak'),483);
+  });
+  await t.test('大世界汽水：200人食物实际亏损不派遣，检查日志说明阻塞原因',async()=>{
+    await setupShelter(scene(scoutFlags,reserveScene+`for(const p of s.residents)p.stats.agi=0;`));
+    await settle('world real food deficit');
+    assert.deepEqual(await evaluate('sm.calls.filter(row=>row.type==="explore_start")'),[]);
+    const check=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(event=>event.type==='shelter-check').at(-1)`);
+    assert.match(check.data.exploreCheck.reasons.join(' '),/食物产量不足/);
   });
   await t.test('大世界汽水：50层六个普通名额，深渊裂谷不勾门票，每人只发一次',async()=>{
     await setupShelter(scene(scoutFlags,`Object.assign(s,${JSON.stringify(fourExplorerView().state)});

@@ -54,6 +54,24 @@ export function worldGrowthView(){
   state.residents.at(-1).roomId=null;
   return syncWorldLevel(view);
 }
+// 200 人，电力和食水均有盈余但不到 20%，另有一名闲人和多人回收站。
+export function worldScoutReserveView(){
+  const view=worldGrowthView(),s=view.state,base=s.rooms[0];
+  s.depth=50;
+  for(let floor=28;floor<=s.depth;floor++)s.rooms.push({...base,id:3000+floor,type:'elevator',floor,col:1,width:1,level:1});
+  s.rooms.push({...base,id:900,type:'door',floor:1,col:0,width:1,level:1});
+  for(let i=0;i<15;i++)s.rooms.push({...base,id:500+i,type:'scrap',floor:28+Math.floor(i/2),col:i%2?5:2,level:i<5?3:2});
+  let workers=0;
+  for(const room of s.rooms.filter(r=>['power','diner','water'].includes(r.type))){
+    room.level=2;
+    const people=s.residents.filter(p=>p.roomId===room.id);
+    for(const p of people.slice(0,2))Object.assign(p.stats,{str:6,agi:4,per:room.id<=16?5:4});
+    for(const p of people.slice(2))p.roomId=500+Math.floor(workers++/6);
+  }
+  Object.assign(s.resources,{power:28184,food:11162,water:10712,scrap:93654,stimpak:495});
+  Object.assign(view.drops,{minMinutes:120,tierPermille:[50,70,90,110,130,150]});
+  return syncWorldLevel(view);
+}
 export function industryView(view){
   const product=(key,room,scrap,parts,soda,dailyLimit)=>({key,sourceModule:'shelter',owned:0,craftedToday:0,
     dailyLimit,shelterRecipe:{scrap,parts,soda,requiresRoom:room}});

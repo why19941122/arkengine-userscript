@@ -1,8 +1,10 @@
 # Ark Engine 油猴脚本
 
-**[安装或更新 Ark Engine 1.19.2](https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js?v=1.19.2)**（2026-12-15）
+**[安装或更新 Ark Engine 1.19.3](https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js?v=1.19.3)**（2026-12-15）
 
-在篡改猴中确认安装或更新，刷新游戏页，核对面板版本为 1.19.2。已有用户无需清空设置或操作记录。
+在篡改猴中确认安装或更新，刷新游戏页，核对面板版本为 1.19.3。已有用户无需清空设置或操作记录。
+
+1.19.3 修复了大世界食水有盈余时仍不派人探险的问题。基础供应余量低于 20% 时，库存足够覆盖往返并多留两小时，且没有灾变，脚本会考虑合适的闲人和多人回收岗。升级房间后会重新读取状态，短时间内复查迟到的回执和开工进度。仍无法确认时保留原单，避免重复扣料。
 
 1.19.2 修复了首层大门被误判为房间重叠的问题。脚本单独核对第 0 列的一格宽大门和第 1 列的电梯，再从第 2 列检查其他房间。异常日志会记录房型和宽度。
 
