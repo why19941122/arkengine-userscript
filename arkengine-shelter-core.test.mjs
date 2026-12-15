@@ -502,7 +502,54 @@ test('长期发展：七项补齐、满员训练室、人工在训、已完成�
   const back=next();assert.equal(back.id,199);assert.notEqual(back.room,5001);
   confirmLife(view,record,back);assert.equal(record.worldDuties.length,1);
   view.state.residents.at(-1).roomId=null;assert.equal(world.duties(model(view),record).length,0);
-  trainee.roomId=5001;assert.notEqual(next()?.id,199);
+  trainee.roomId=5001;trainee.stats.end=9;trainee.training=.45;
+  assert.notEqual(next()?.id,199);
+  trainee.stats.end=10;trainee.training=0;
+  assert.equal(next()?.id,199);assert.notEqual(next()?.room,5001);
+});
+test('训练室巡检：无记录的满项学员先转训，保留真实生产来源，七项全满后归岗',()=>{
+  const view=worldLifeView(true),s=view.state,p=s.residents.at(-2),record={};
+  s.rooms.push({...s.rooms.at(-1),id:5002,col:3,trainStat:'int'});syncWorldLevel(view);
+  const next=()=>develop(view,{...lifeConfig,training:true},record).choice;
+  p.roomId=5001;p.stats.end=10;p.stats.int=9;
+  const change=next();assert.deepEqual([change?.id,change?.from,change?.room],[199,5001,5002]);
+  confirmLife(view,record,change);
+  assert.equal(record.worldDuties[0].origin,null);assert.equal(record.worldDuties[0].stat,'int');
+  p.stats.int=10;
+  const back=next();assert.equal(back.id,199);assert.equal(s.rooms.find(r=>r.id===back.room).type,'scrap');
+  confirmLife(view,record,back);assert.equal(record.worldDuties.length,0);
+  const original=back.room;
+  Object.assign(p.stats,{end:9,int:9});
+  for(const other of s.residents)if(other!==p)other.locked=true;
+  const start=next();assert.equal(start.id,199);confirmLife(view,record,start);
+  p.stats[start.worldDuty.stat]=10;
+  const transfer=next();assert.equal(transfer.id,199);assert.notEqual(transfer.room,original);confirmLife(view,record,transfer);
+  assert.equal(record.worldDuties[0].origin,original);
+  p.stats[transfer.worldDuty.stat]=10;assert.equal(next().room,original);
+});
+test('训练室巡检：只认本项基础值，保护未满、锁定、预约、异常房间和训练开关',()=>{
+  const view=worldLifeView(true),s=view.state,p=s.residents.at(-2),room=s.rooms.at(-1);
+  p.roomId=room.id;p.outfitId=7999;s.items.push({id:p.outfitId,bonus:{end:3}});
+  const moves=(record={},flags={},mode='production')=>develop(view,{...lifeConfig,training:true,...flags},record,'auto',mode).choice?.id===p.id;
+  assert.equal(moves(),false);p.stats.end=10;assert.equal(moves(),true);
+  for(const option of ['worldGrowth','worldStaff','worldLife','training'])assert.equal(moves({},{[option]:false}),false,option);
+  assert.equal(moves({}, {},'off'),false);
+  for(const key of ['locked','away','deadAt','romance']){
+    const previous=p[key];p[key]=key==='deadAt'?now-1:key==='away'?{kind:'explore'}:key==='romance'?{partnerId:200}:true;
+    assert.equal(moves(),false,key);p[key]=previous;
+  }
+  for(const field of ['damaged','sleeping','unpowered','upgradeQueuedAt']){
+    room[field]=field==='upgradeQueuedAt'?now+1:true;assert.equal(moves(),false,field);delete room[field];
+  }
+  assert.equal(moves({familyReserved:[199]}),false);
+  assert.equal(moves({campaign:{assignmentHolds:[{id:199}]}}),false);
+  assert.equal(moves({campaign:{defenseManual:[199]}}),false);
+  const old={id:p.id,room:room.id,role:'training',stat:'end',base:9,at:now-1000};
+  assert.equal(moves({campaign:{roles:[old]}}),true);
+  assert.equal(moves({campaign:{roles:[{...old,stat:'str'}]}}),false);
+  assert.equal(moves({campaign:{roles:[{...old,purpose:'parent'}]}}),false);
+  p.hp=60;assert.equal(moves(),false);p.hp=100;
+  assert.equal(moves(),true);
 });
 test('长期发展：持续训练至10不逐级来回，撤销训练后不调岗，供给紧张时在完整一格后返回',()=>{
   const view=worldLifeView(true),record={},student=view.state.residents.at(-2);
@@ -534,6 +581,26 @@ test('长期发展：缺项仅提示，仓容仍优先，不花建造或升级�
   assert.notEqual(next()?.type,'training');
   view.state.rooms.push({...view.state.rooms[0],type:'training',id:5001,floor:27,col:2,width:1,level:1,trainStat:'end'});
   syncWorldLevel(view);assert.notEqual(next({upgrade:true,scrapLimit:2000})?.type,'training');
+});
+test('训练室巡检：供给紧张或其他课满席时先返岗，不转训也不占用已满课程',()=>{
+  const view=worldLifeView(true),s=view.state,p=s.residents.at(-2),settings={...lifeConfig,training:true};
+  s.rooms.push({...s.rooms.at(-1),id:5002,col:3,trainStat:'int'});syncWorldLevel(view);
+  p.roomId=5001;p.stats.end=10;p.stats.int=9;
+  const next=()=>develop(view,settings).choice;
+  s.resources.water=1;
+  assert.equal(next().id,p.id);assert.equal(s.rooms.find(r=>r.id===next().room).type,'scrap');
+  s.resources.water=1500;
+  for(const q of s.residents.slice(20,22)){q.roomId=5002;q.stats.int=6;}
+  assert.equal(next().id,p.id);assert.equal(s.rooms.find(r=>r.id===next().room).type,'scrap');
+});
+test('训练室巡检：满席中第7号耐力毕业先腾位，未满人员保留，下一轮按新空位补员',()=>{
+  const view=worldAcademyView(),record={},student=view.state.residents[6],config={...lifeConfig,training:true};
+  student.stats.end=10;
+  const choice=develop(view,config,record).choice;
+  assert.equal(choice.id,7);assert.equal(choice.from,5001);assert.equal(choice.room,5003);
+  confirmLife(view,record,choice);
+  assert.equal(develop(view,config,record).choice?.id,199);
+  assert.equal(view.state.residents.filter(p=>p.roomId===5001).length,5);
 });
 test('长期发展：七项各六格三级按84席调度，满席跳过，已在训14人仍能补位，休眠损坏停用不扩建',()=>{
   const view=worldAcademyView(),config={...lifeConfig,training:true};

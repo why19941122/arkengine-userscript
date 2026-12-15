@@ -177,6 +177,47 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.equal(await evaluate(`${state}.worldDuties.length`),0);
     assert.deepEqual(await evaluate('sm.calls.map(action=>[action.type,action.residentId])'),[['assign',199],['assign',199]]);
   });
+  await t.test('训练室巡检：旧档两人占席，一人转训、另一人返岗，刷新后接续且不重复',async()=>{
+    const view=worldLifeView(true),s=view.state;
+    s.rooms.push({...s.rooms.at(-1),id:5002,col:3,trainStat:'int'});
+    for(const p of s.residents.slice(-2)){p.roomId=5001;p.stats.end=10;}
+    s.residents.at(-2).stats.int=9;
+    await setupShelter(growth(lifeConfig,syncWorldLevel(view))+trainingMode+'sm.fixtureSearch=location.search;');
+    await drive(done,'graduate transfers to intelligence');
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.residentId,a.roomId])'),[['assign',199,5002]]);
+    assert.equal(await evaluate(`${state}.worldDuties[0].origin`),null);
+    await evaluate(`clock=${state}.nextAt+1000;sm.view.state.lastSettledAt=clock`);
+    await reloadGrowth();await drive(done,'second graduate goes to work');
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.residentId])'),[['assign',199],['assign',200]]);
+    assert.equal(await evaluate('sm.view.state.rooms.find(r=>r.id===sm.calls[1].roomId)?.type'),'scrap');
+    await evaluate(`sm.view.state.residents.at(-2).stats.int=10;clock=${state}.nextAt+1000;sm.view.state.lastSettledAt=clock`);
+    await pulse();await drive(done,'transfer graduates');
+    assert.equal(await evaluate(`${state}.worldDuties.length`),0);
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.residentId])'),[['assign',199],['assign',200],['assign',199]]);
+    assert.equal(await evaluate(pending),null);
+  });
+  await t.test('训练室巡检：只在返岗确认后释放旧训练预约，其他居民的记录不动',async()=>{
+    const view=worldLifeView(true),p=view.state.residents.at(-2);
+    p.roomId=5001;p.stats.end=10;
+    await setupShelter(growth(lifeConfig,view)+trainingMode+`
+      const roles=[{id:199,room:5001,role:'training',stat:'end',base:9,at:clock-60000},{id:200,room:99,role:'medical',at:clock-60000}];
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({vaultNo:77,nextAt:0,note:'旧训练',campaign:{roles,trips:[],attempts:[],heals:[],trainingRest:[]}}));`);
+    await drive(done,'legacy training finished');
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.residentId])'),[['assign',199]]);
+    assert.deepEqual(await evaluate(`${state}.campaign.roles.map(r=>r.id)`),[200]);
+    assert.equal(await evaluate(pending),null);
+  });
+  await t.test('训练室巡检：长期发展关闭时只提示本项已满和锁定人数，保留课程',async()=>{
+    const view=worldLifeView(true);
+    for(const p of view.state.residents.slice(-2)){p.roomId=5001;p.stats.end=10;}
+    view.state.residents.at(-1).locked=true;
+    await setupShelter(growth({...lifeConfig,worldLife:false},view)+trainingMode);
+    await drive(done,'training control disabled');
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+    assert.match(await evaluate(`${panel}.getElementById('shelter-lifecycle-report').textContent`),/本项已满 2 人，七项全满 2 人，已锁定 1 人.*长期发展/);
+    assert.deepEqual(await evaluate(`${events}.filter(e=>e.type==='shelter-check').at(-1).data.industrySnapshot.trainingCheck`),
+      {completed:2,full:2,locked:1,missing:['长期发展']});
+  });
   await t.test('长期发展：七项各六格三级，使用第15席并只读展开7天和30天库存',async()=>{
     const view=worldAcademyView();
     for(const room of view.state.rooms.filter(room=>room.type==='training'&&room.col===2))room.width=6;

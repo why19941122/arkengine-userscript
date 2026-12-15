@@ -116,7 +116,12 @@ export function worldAcademyView(){
     for(const offset of [0,1])state.rooms.push({...state.rooms[0],id:5001+index*2+offset,type:'training',trainStat,
       floor,col:2+3*offset,width:3,level:3});
   }
-  for(const [index,person] of state.residents.slice(2,16).entries())person.roomId=5001+Math.floor(index/6);
+  // 补位样本的 14 名学员都还没练满当前课程。
+  for(const [index,person] of state.residents.slice(2,16).entries()){
+    person.roomId=5001+Math.floor(index/6);
+    const stat=index<12?'end':'int';
+    person.stats[stat]=Math.min(person.stats[stat],9);
+  }
   Object.assign(state.residents.at(-2).stats,{end:9,int:9});
   return syncWorldLevel(view);
 }

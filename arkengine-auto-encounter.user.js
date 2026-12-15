@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ark Engine 自动奇遇、秘境、远征与农场
 // @namespace    local.arkengine.auto-encounter
-// @version      1.19.3
+// @version      1.19.4
 // @updateURL    https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.meta.js
 // @downloadURL  https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js
 // @description  单页挂机：奇遇、秘境、远征、农场、避难所与股市按预约统一调度，保留原请求与七日本地日志。
@@ -1779,7 +1779,7 @@
     }
     return result;
   }
-  const SCRIPT_VERSION = '1.19.3';
+  const SCRIPT_VERSION = '1.19.4';
   function setPanelProperty(element,key,value) {
     if(element[key]!==value)element[key]=value;
   }
@@ -7215,10 +7215,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     return lines.join('\n');
   }
-  function shelterIndustrialRoster(model,record,rooms,occupied,sourceType='scrap') {
-    const {state,now,view}=model,campaign=record.campaign||{};
+  function shelterWorldHeld(model,record,completedRoles=null) {
+    const {state}=model,campaign=record.campaign||{};
     const held=new Set([...(model.reservedResidents||[]),...(record.familyReserved||[]),...shelterOperationHeld(campaign,state),
-      ...(campaign.roles||[]).map(role=>role.id),...(campaign.defense||[]).map(role=>role.id),
+      ...(campaign.roles||[]).filter(role=>!completedRoles?.has(role)).map(role=>role.id),...(campaign.defense||[]).map(role=>role.id),
       ...(record.swap?.people||[]).map(person=>person.id),...(state.explorers||[]).map(trip=>trip.residentId),
       ...(state.quests||[]).flatMap(quest=>quest.team||[])]);
     for(const pair of [record.pair,...(record.families||[])])if(pair){held.add(pair.a);held.add(pair.b);}
@@ -7230,6 +7230,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       seen.add(person.id);
       if(person.romance)held.add(person.romance.partnerId);
     }
+    return held;
+  }
+  function shelterIndustrialRoster(model,record,rooms,occupied,sourceType='scrap') {
+    const {state,now,view}=model,held=shelterWorldHeld(model,record);
     const sources=new Map(rooms.filter(room=>room.type===sourceType&&!room.damaged&&!room.craft&&room.upgradeQueuedAt==null&&occupied.get(room.id)<=room.width*2)
       .map(room=>[room.id,room]));
     const people=[];
@@ -7719,7 +7723,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   function shelterLifeConfirmed(model,record,operation) {
     const duty=operation.before.worldDuty,rows=shelterLifeDuties(model,record).filter(row=>row.id!==operation.targets[0]);
     if(duty&&operation.kind==='assign'&&duty.id===operation.targets[0]&&duty.room===operation.targets[1]&&
-        duty.origin===operation.before.room&&duty.vaultNo===operation.vaultNo)rows.push(duty);
+        duty.origin===operation.before.room&&duty.vaultNo===operation.vaultNo){
+      // 转训请求须绑定实际出发房间。确认到岗后只继承原生产岗，避免把上一间训练室当作返岗位置。
+      const transfer=duty.type==='training'&&model.state.rooms.some(r=>r.id===duty.origin&&r.type==='training');
+      const previous=transfer&&record.worldDuties?.find(r=>r.vaultNo===duty.vaultNo&&r.id===duty.id&&r.room===duty.origin&&r.type==='training');
+      rows.push(transfer?{...duty,origin:previous?.origin??null}:duty);
+    }
     return shelterLifeDuties(model,{worldDuties:rows});
   }
   function shelterDisasterRecovery(model,record,works,demand,canStaff,event) {
@@ -7761,6 +7770,25 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   }
   function shelterLifeFull(person) {
     return Object.keys(shelterLifeStats).every(stat=>person.stats?.[stat]===10);
+  }
+  function shelterWorldGraduates(model) {
+    const {state,now}=model,rooms=new Map(state.rooms.filter(r=>r.type==='training'&&r.builtAt<=now&&
+      Object.hasOwn(shelterLifeStats,r.trainStat)).map(r=>[r.id,r]));
+    return state.residents.filter(p=>p.deadAt===null&&p.away===null&&p.adultAt<=now&&rooms.has(p.roomId)&&
+      p.stats?.[rooms.get(p.roomId).trainStat]===10);
+  }
+  function shelterCompletedTrainingRole(role,person,room) {
+    return role.role==='training'&&role.purpose!=='parent'&&role.id===person?.id&&room?.type==='training'&&
+      role.room===room.id&&role.stat===room.trainStat&&person.stats[role.stat]===10;
+  }
+  function shelterWorldTrainingCheck(model,policy,mode,training) {
+    const graduates=shelterWorldGraduates(model),missing=[];
+    if(!policy.worldGrowth)missing.push('大世界持续发展');
+    if(!policy.worldStaff)missing.push('允许大世界补岗');
+    if(mode==='off')missing.push('人员管理');
+    if(!policy.worldLife)missing.push('长期发展');
+    if(!training)missing.push('居民训练');
+    return {completed:graduates.length,full:graduates.filter(shelterLifeFull).length,locked:graduates.filter(p=>p.locked).length,missing};
   }
   function shelterLifeTraining(model,works) {
     const rows=Object.keys(shelterLifeStats).map(stat=>({stat,cells:0,top:0,occupied:0,free:0,rooms:[]}));
@@ -7859,7 +7887,23 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const pairAllowed=family&&radioReady&&!growing.recovering&&state.births.every(birth=>shelterBirthParents(state,birth))&&
       (growing.futureMouths<model.populationCap||model.populationCap===200);
     const keepTraining=safe([]);
-    for(const row of duties){
+    const graduates=[];
+    if(result.training){
+      const completed=new Set((record.campaign?.roles||[]).filter(role=>{
+        const person=people.get(role.id);
+        return person?.roomId===role.room&&shelterCompletedTrainingRole(role,person,rooms.find(r=>r.id===role.room));
+      }));
+      const held=shelterWorldHeld(model,record,completed);
+      for(const person of shelterWorldGraduates(model)){
+        if(held.has(person.id)||protectedIds.has(person.id)||record.campaign?.defenseManual?.includes(person.id)||
+          person.familyCooldownUntil>now||person.awakened||!healthy(person)||person.romance||
+          !Object.keys(shelterLifeStats).every(k=>Number.isInteger(person.stats[k])&&person.stats[k]>=0&&person.stats[k]<=10))continue;
+        const room=rooms.find(r=>r.id===person.roomId);
+        const prior=[...completed].find(role=>role.id===person.id);
+        graduates.push({id:person.id,room:room.id,type:'training',stat:room.trainStat,origin:prior?.destination??null,returnFirst:!!prior?.destination});
+      }
+    }
+    for(const row of [...duties,...graduates]){
       if(row.disaster)continue;
       const person=people.get(row.id),room=rooms.find(item=>item.id===row.room);
       if(!healthy(person)||!works.active(room)||room.damaged||person.romance)continue;
@@ -7867,6 +7911,15 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         if(!result.training)continue;
         const progress=shelterTrainingValue(person,row.stat);
         if(person.stats[row.stat]<10&&(keepTraining||person.stats[row.stat]<=row.base||progress!==0))continue;
+        if(person.stats[row.stat]===10&&keepTraining&&!row.returnFirst&&!person.awakened&&!shelterLifeFull(person)){
+          const next=shelterLifeTraining(model,works).filter(r=>r.free>0&&Number.isInteger(person.stats[r.stat])&&
+            person.stats[r.stat]>=0&&person.stats[r.stat]<10).sort((a,b)=>b.rooms[0].level-a.rooms[0].level)[0];
+          if(next){
+            const target=next.rooms[0],stat=next.stat,base=person.stats[stat];
+            result.release=assign(person,target,`${shelterLifeStats[row.stat]}已满，转至 ${target.floor} 层训练${shelterLifeStats[stat]} ${base} → 10`,{stat,base});
+            return result;
+          }
+        }
       }else{
         const mate=people.get(row.partner);
         if(!family)continue;
@@ -9211,7 +9264,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       catch{advice='一、二星：资料不完整，暂不建议兑换。';}
     }
     renderWorldPreview(shelterFields['lifecycle-report'],()=>{
-      const report=model.worldPreview?shelterLifeReport(model,record,shelterConstruction,growth):'普通布局沿用原调度。';
+      const check=model.worldPreview&&shelterWorldTrainingCheck(model,shelterConstruction,shelterStaffMode,shelterCampaign.training);
+      const report=check?shelterLifeReport(model,record,shelterConstruction,growth)+
+        `\n训练室本项已满 ${check.completed} 人，七项全满 ${check.full} 人，已锁定 ${check.locked} 人。`+
+        (check.completed&&check.missing.length?`自动调岗未开启，请核对「${check.missing.join('」「')}」。`:''):'普通布局沿用原调度。';
       const missing=[];
       if(shelterStaffMode==='off')missing.push('人员管理');
       if(!shelterOptimize)missing.push('优化生产岗位分配');
@@ -20352,6 +20408,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       residentProgress:progress?.summary??undefined,
       batchLearning:snapshot?shelterBatchLearning(snapshot,shelterClaimReserve(snapshot)).summary:undefined,
       industrySnapshot:snapshot?.worldPreview?{at:snapshot.now,stock:{scrap:snapshot.state.resources.scrap,parts:snapshot.state.resources.parts},
+        trainingCheck:shelterWorldTrainingCheck(snapshot,shelterConstruction,shelterStaffMode,shelterCampaign.training),
         ...(shelterConstruction.worldLife?{life:shelterLifeSummary(snapshot,undefined,!!(shelterConstruction.worldGrowth&&shelterConstruction.worldStaff&&
           shelterConstruction.worldFamily&&shelterStaffMode==='population'))}:{}),
         forecastPerHour:{netScrap:shelterNetScrap(snapshot),parts:snapshot.production.parts},
@@ -21235,8 +21292,14 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
             {operation:confirmed.id,vaultNo:confirmed.vaultNo,explorerId:confirmed.targets[0]});
         }
         if(confirmed.before.campaign)recordShelterCampaign(confirmed,m);
-        if(confirmed.kind==='assign'&&(confirmed.before.worldDuty||shelterState.worldDuties?.length))
-          saveShelter({...shelterState,worldDuties:shelterLifeConfirmed(m,shelterState,confirmed)});
+        if(confirmed.kind==='assign'&&(m.worldPreview||confirmed.before.worldDuty||shelterState.worldDuties?.length)){
+          const campaign=shelterState.campaign,source=m.state.rooms.find(r=>r.id===confirmed.before.room);
+          const person=m.state.residents.find(p=>p.id===confirmed.targets[0]);
+          const roles=m.worldPreview&&source?.type==='training'&&campaign?.roles.filter(role=>!shelterCompletedTrainingRole(role,person,source));
+          if(confirmed.before.worldDuty||shelterState.worldDuties?.length||roles&&roles.length!==campaign.roles.length)
+            saveShelter({...shelterState,worldDuties:shelterLifeConfirmed(m,shelterState,confirmed),
+              ...(roles?{campaign:{...campaign,roles}}:{})});
+        }
         if(confirmed.before.worldSwap){
           const authorized=shelterConstruction.worldGrowth&&shelterConstruction.worldStaff&&shelterConstruction.worldLife&&
             shelterOptimize&&shelterStaffMode!=='off'&&m.worldPreview;
