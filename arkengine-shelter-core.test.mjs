@@ -778,6 +778,41 @@ test('大世界持续发展：过热先加同层冷却，灾变先建净化，�
   delete view.env.disaster;state.rooms[0].incident={kind:'fire'};assert.match(develop(view).reason,/事件/);
   state.rooms[0].incident=null;view.switches.frozen=true;assert.match(develop(view).reason,/维护/);
 });
+test('大世界首层大门：第0列大门和第1列电梯不占生产格，既有工程恢复',()=>{
+  const view=worldGrowthView(),s=view.state,original=develop(view).choice;
+  const gate={...s.rooms[0],type:'door',id:4010,floor:1,col:0,width:1,level:1};
+  s.rooms.push(gate);
+  const before=structuredClone(view),works=world.works(model(view));
+  assert.equal(works.layout,true,JSON.stringify(works.layoutCheck));
+  assert.equal(works.layoutCheck,undefined);
+  assert.ok(works.floors.get(1).includes(gate));
+  assert.equal(works.sites.some(site=>site.floor===1),false);
+  assert.equal(world.rows(s.rooms,works).has(1),false);
+  assert.equal(original.kind,'build');
+  assert.deepEqual(develop(view).choice,original);
+  assert.deepEqual(view,before);
+  const diner=s.rooms.find(r=>r.id===2);
+  diner.width=2;
+  assert.equal(world.works(model(view)).sites.find(site=>site.floor===1)?.col,7);
+});
+test('大世界首层大门：真实布局样本的1号门位于电梯左侧',()=>{
+  const fixture=JSON.parse(readFileSync(new URL('./arkengine-shelter-family-power.fixture.json',import.meta.url),'utf8'));
+  const snapshot=model(fixture.view),works=world.works(snapshot);
+  assert.deepEqual(works.floors.get(1).find(r=>r.id===1)?.type,'door');
+  assert.equal(works.layout,true,JSON.stringify(works.layoutCheck));
+});
+test('大世界首层大门：门错层、错列、过宽、重复或普通房占第0列，仍禁止施工',()=>{
+  for(const extra of [{floor:2},{col:1},{col:2},{width:2},{type:'storage'},{}]){
+    const view=worldGrowthView(),s=view.state;
+    const gate={...s.rooms[0],type:'door',id:4010,floor:1,col:0,width:1,level:1,...extra};
+    s.rooms.push(gate);
+    if(!Object.keys(extra).length)s.rooms.push({...gate,id:4011});
+    const result=develop(syncWorldLevel(view)),issue=result.layoutCheck?.issues[0];
+    assert.equal(result.choice,undefined);
+    assert.match(result.reason,/暂停施工/);
+    assert.deepEqual([issue.floor,issue.col,issue.type,issue.width],[gate.floor,gate.col,gate.type,gate.width]);
+  }
+});
 function partialPowerView(){
   const view=worldGrowthView(),{state}=view;
   const generators=new Set(state.rooms.filter(r=>r.type==='power').map(r=>r.id));

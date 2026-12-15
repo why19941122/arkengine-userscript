@@ -1,8 +1,10 @@
 # Ark Engine 油猴脚本
 
-**[安装或更新 Ark Engine 1.19.1](https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js?v=1.19.1)**（2026-12-15）
+**[安装或更新 Ark Engine 1.19.2](https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js?v=1.19.2)**（2026-12-15）
 
-在篡改猴中确认安装或更新，刷新游戏页，核对面板版本为 1.19.1。已有用户无需清空设置或操作记录。
+在篡改猴中确认安装或更新，刷新游戏页，核对面板版本为 1.19.2。已有用户无需清空设置或操作记录。
+
+1.19.2 修复了首层大门被误判为房间重叠的问题。脚本单独核对第 0 列的一格宽大门和第 1 列的电梯，再从第 2 列检查其他房间。异常日志会记录房型和宽度。
 
 大世界中，单层缺电梯、房间断档、重叠或房号异常时，已核对楼层仍可按授权补岗。异常层的人员和空岗不参与这次调度。布局恢复前暂停自动施工和下挖。发展面板和默认日志会指出异常位置，详见[使用说明](arkengine-auto-encounter-使用说明.md)。
 

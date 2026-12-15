@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ark Engine 自动奇遇、秘境、远征与农场
 // @namespace    local.arkengine.auto-encounter
-// @version      1.19.1
+// @version      1.19.2
 // @updateURL    https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.meta.js
 // @downloadURL  https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js
 // @description  单页挂机：奇遇、秘境、远征、农场、避难所与股市按预约统一调度，保留原请求与七日本地日志。
@@ -1779,7 +1779,7 @@
     }
     return result;
   }
-  const SCRIPT_VERSION = '1.19.1';
+  const SCRIPT_VERSION = '1.19.2';
   function setPanelProperty(element,key,value) {
     if(element[key]!==value)element[key]=value;
   }
@@ -7368,7 +7368,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if(floor===null)global=true;
       else invalid.add(floor);
       count++;
-      if(issues.length<8)issues.push({floor,room:room?.id??null,col:Number.isInteger(room?.col)?room.col:null,reason});
+      if(issues.length<8)issues.push({floor,room:room?.id??null,col:Number.isInteger(room?.col)?room.col:null,
+        type:room?.type??null,width:room?.width??null,reason});
     };
     if(!validDepth)reject(null,null,'总层数无效');
     for(const room of rooms){
@@ -7385,8 +7386,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       const row=floors.get(floor)||[],lifts=row.filter(room=>room.type==='elevator');
       if(lifts.length!==1){reject(floor,lifts[1],lifts.length?'电梯重复':'缺少电梯');continue;}
       if(lifts[0].col!==1||lifts[0].width!==1){reject(floor,lifts[0],'电梯位置或宽度异常');continue;}
+      // 首层固定大门位于电梯左侧，仍参与该层的施工和事件检查。
+      const doors=row.filter(room=>room.type==='door'),door=doors[0];
+      if(doors.length>1){reject(floor,doors[1],'大门重复');continue;}
+      if(door&&(floor!==1||door.col!==0||door.width!==1)){reject(floor,door,'大门位置或宽度异常');continue;}
       let col=2,previous=null;
-      for(const room of row.filter(r=>r.type!=='elevator').sort((a,b)=>a.col-b.col)){
+      for(const room of row.filter(r=>r!==lifts[0]&&r!==door).sort((a,b)=>a.col-b.col)){
         if(room.col!==col){
           reject(floor,room,`${room.col<col?'房间重叠':'格位断档'}，应从第 ${col} 列开始，实际第 ${room.col} 列`);
           break;

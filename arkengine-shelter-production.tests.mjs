@@ -762,6 +762,32 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.equal(await evaluate('sm.calls.length'),0);assert.equal(await evaluate(pending),null);
     assert.equal(await evaluate(`${state}.constructionLedger.length`),1);assert.equal(await evaluate('sm.view.state.resources.scrap'),37907);
   });
+  const gateGrowthView=()=>{
+    const view=worldGrowthView(),s=view.state,generator=s.rooms.find(r=>r.id===1);
+    generator.id=4010;
+    for(const person of s.residents)if(person.roomId===1)person.roomId=generator.id;
+    s.rooms.unshift({...generator,id:1,type:'door',floor:1,col:0,width:1,level:1,stored:0});
+    return view;
+  };
+  await t.test('大世界首层大门浏览器：1号门在第0列，正常开工且没有重叠误报',async()=>{
+    await setupShelter(growth({},gateGrowthView()));
+    await checkGrowth('build',1000);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.room,c.floor,c.col])'),[['drone_bay',25,6]]);
+    assert.doesNotMatch(await evaluate(growthText),/重叠|布局待核对/);
+    assert.equal(await evaluate(`${events}.filter(e=>e.type==='shelter-check').at(-1).data.layoutCheck??null`),null);
+  });
+  await t.test('大世界首层大门浏览器：提交前大门挤占电梯，撤销工程，日志保留房型和宽度',async()=>{
+    await setupShelter(growth({},gateGrowthView()));
+    await drive(`!!document.querySelector('[data-construction-dialog]')`,'valid gate before build confirmation');
+    await evaluate('sm.view.state.rooms.find(r=>r.id===1).width=2;');
+    await drive(done,'changed gate cancels build');
+    assert.equal(await evaluate('sm.calls.length'),0);
+    assert.equal(await evaluate(pending),null);
+    assert.equal(await evaluate('sm.view.state.resources.scrap'),37907);
+    assert.equal(await evaluate(`${state}.constructionLedger?.length||0`),0);
+    const issue=await evaluate(`${events}.filter(e=>e.type==='shelter-check').at(-1).data.layoutCheck.issues[0]`);
+    assert.deepEqual([issue.floor,issue.room,issue.col,issue.type,issue.width],[1,1,0,'door',2]);
+  });
   const partialPowerView=()=>{
     const view=worldGrowthView(),s=view.state;
     s.rooms.find(r=>r.id===2004).col=6;
