@@ -28,13 +28,14 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     await evaluate(`${panel}.getElementById('shelter-preset').click()`);
     await reloadShelter();assert.deepEqual(await evaluate(worldToggles),[false,false,false]);
     if(legacy)assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem('${budgetKey}'))`),
-      {...oldBudget,budgetMode:'daily',worldGrowth:false,worldStaff:false,worldClaims:false});
+      {...oldBudget,budgetMode:'daily',worldGrowth:false,worldStaff:false,worldClaims:false,worldLife:true});
     assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
     assert.deepEqual(await evaluate('sm.calls'),[]);
   });
-  await t.test('大世界默认：旧预览只开受限领取时，不追加授权',async()=>{
+  await t.test('大世界默认：旧配置只有受限领取时补全缺失项，建造升级下挖继续关闭',async()=>{
     await setupShelter(paused+`localStorage.setItem('${budgetKey}',JSON.stringify(${JSON.stringify({...oldBudget,worldClaims:true})}));`);
-    assert.deepEqual(await evaluate(worldToggles),[false,false,true]);
+    assert.deepEqual(await evaluate(worldToggles),[true,true,true]);
+    assert.deepEqual(await evaluate(`['build','upgrade','dig'].map(id=>${panel}.getElementById('shelter-'+id).checked)`),[false,false,false]);
   });
   await t.test('大世界避难所：新建筑能读档，展示热量和预留而不动资源、岗位和开关',async()=>{
     await setupShelter(industry);await drive(done,'world industry preview');
@@ -238,10 +239,10 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.equal(Object.values(summary.jobs).reduce((total,count)=>total+count,0),summary.home);
     assert.equal(await evaluate('sm.calls.length'),1);
   });
-  await t.test('长期发展：默认不改旧授权，独立保存两个选项，刷新可关闭',async()=>{
+  await t.test('长期发展：缺省开启，满属性家庭独立授权，手动关闭后刷新仍关闭',async()=>{
     const controls=`['world-life','world-family'].map(id=>${panel}.getElementById('shelter-'+id))`;
     await setupShelter(paused+growth({},worldLifeView()));
-    assert.deepEqual(await evaluate(`${controls}.map(element=>element.checked)`),[false,false]);
+    assert.deepEqual(await evaluate(`${controls}.map(element=>element.checked)`),[true,false]);
     for(const checked of [true,false]){
       await evaluate(`${controls}.forEach(element=>element.checked=${checked});${growthSave}`);
       await reloadShelter();assert.deepEqual(await evaluate(`${controls}.map(element=>element.checked)`),[checked,checked]);
@@ -266,6 +267,18 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.equal(await evaluate('sm.view.state.residents.at(-1).roomId===sm.view.state.rooms.at(-1).id'),true);
     assert.match(await evaluate(growthText),/施工 0\/4/);
     assert.equal(await evaluate(`${state}.constructionLedger.length`),1);
+  });
+  await t.test('三星商队：报价未知时暂停付费工程，满项学员仍可返岗',async()=>{
+    await setupShelter(growth({steelTarget:0,upgrade:false,dig:false,worldPriority:'drone_bay'},worldGrowthView())+'sm.caravan={offers:[]};');
+    await drive(done,'hold construction without a quote');
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+    const view=worldLifeView(true),student=view.state.residents.at(-2);
+    student.stats.end=10;
+    student.roomId=5001;
+    await setupShelter(growth(lifeConfig,view)+trainingMode+'sm.caravan={offers:[]};');
+    await drive(done,'graduate returns despite missing quote');
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.residentId])'),[['assign',199]]);
+    assert.equal(await evaluate('sm.view.state.rooms.find(r=>r.id===sm.calls[0].roomId)?.type'),'scrap');
   });
   await t.test('三星商队：200人避难所按今日订单锁料，已交付才释放工程本金',async()=>{
     const view=worldGrowthView();
@@ -630,9 +643,15 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.equal(await evaluate('sm.view.state.resources.stimpak'),2);
     assert.equal(await evaluate(`${state}.constructionLedger.length`),1);
   });
-  const swapSetup=(view,changes={})=>growth({...lifeConfig,...changes},view)+`sm.fixtureSearch=location.search;
+  const swapSetup=(view,changes={},train=false)=>growth({...lifeConfig,...changes},view)+(train?'':trainingMode.replace('training:true','training:false'))+`sm.fixtureSearch=location.search;
     localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');`;
   const swapScene=swapSetup(worldSwapView('water'));
+  await t.test('满员互换：训练默认开启时先安排有空位的课程，不启动岗位互换',async()=>{
+    await setupShelter(swapSetup(worldSwapView('water'),{},true));
+    await drive(done,'training before optional swap');
+    assert.deepEqual(await evaluate('sm.calls.map(row=>[row.type,row.residentId,row.roomId])'),[['assign',199,5001]]);
+    assert.equal(await evaluate(`!!${state}.worldSwap`),false);
+  });
   const nextSwap=async()=>{
     await evaluate(`clock=${state}.nextAt+1000;sm.view.state.lastSettledAt=clock`);
     await pulse();await drive(done,'world swap review');

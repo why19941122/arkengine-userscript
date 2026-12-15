@@ -5431,19 +5431,17 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     sm.caravan={offers:[{slot:1,difficulty:1,scrap:960,parts:16,reward:100,delivered:false},
       {slot:7,difficulty:3,scrap:2880,parts:50,reward:0,delivered:false,canChooseSupplies:true,supplies:{itemTier:6,boundSoda:1,available:true}}]};`;
   const supplies={caravanReserve:true,caravanSoda:true};
-  await t.test('三星商队：四项授权由面板独立保存，推荐不扩大授权',async()=>{
-    const options=`['caravanReserve','caravanSoda','sodaOvernight','sodaAdaptive'].map(name=>${panel}.getElementById('shelter-campaign-'+name))`;
+  await t.test('三星商队：固定交补给，无独立开关，跨日和选区仍可独立保存',async()=>{
+    const options=`['sodaOvernight','sodaAdaptive'].map(name=>${panel}.getElementById('shelter-campaign-'+name))`;
     await setupShelter(scene({},worldScout+`localStorage.setItem('arkengine:auto-expedition:enabled:v1','false');`));
-    assert.deepEqual(await evaluate(`${options}.map(field=>field.checked)`),[false,false,false,false]);
+    assert.equal(await evaluate(`${panel}.querySelectorAll('#shelter-campaign-caravanReserve,#shelter-campaign-caravanSoda').length`),0);
+    assert.deepEqual(await evaluate(`${options}.map(field=>field.checked)`),[false,false]);
     await evaluate(`${panel}.getElementById('shelter-preset').click()`);await reloadShelter();
-    assert.deepEqual(await evaluate(`${options}.map(field=>field.checked)`),[false,false,false,false]);
-    await evaluate(`${options}[1].checked=true;${panel}.getElementById('shelter-campaign-save').click()`);
-    assert.equal(await evaluate(`!!JSON.parse(localStorage.getItem('${key}')).caravanSoda`),false);
+    assert.deepEqual(await evaluate(`${options}.map(field=>field.checked)`),[false,false]);
     await evaluate(`for(const field of ${options})if(!field.checked)field.click();${panel}.getElementById('shelter-campaign-save').click()`);await reloadShelter();
-    assert.deepEqual(await evaluate(`${options}.map(field=>field.checked)`),[true,true,true,true]);
+    assert.deepEqual(await evaluate(`${options}.map(field=>field.checked)`),[true,true]);
     await evaluate(`${options}[0].click();${panel}.getElementById('shelter-campaign-save').click()`);await reloadShelter();
-    assert.deepEqual(await evaluate(`${options}.map(field=>field.checked)`),[false,false,true,true]);
-    assert.equal(await evaluate(`${options}[1].disabled`),true);
+    assert.deepEqual(await evaluate(`${options}.map(field=>field.checked)`),[false,true]);
     assert.deepEqual(await evaluate('sm.calls'),[]);
   });
   await t.test('三星商队：只交补给、按原回执入账，刷新不重交',async()=>{
@@ -5460,15 +5458,22 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.deepEqual(await evaluate('sm.calls.map(row=>row.slot)'),[7,3]);
     assert.deepEqual(await evaluate(`${state}.constructionLedger.map(row=>row.scrap)`),[2880,1400]);
   });
-  for(const [label,flags,extra] of [['仅预留',{caravanReserve:true},''],['旧授权',{caravanDaily:true,dailyGoals:true},''],
-    ['先付后返',supplies,'s.resources.parts=49;'],['保留手动代币',supplies,`sm.supplyMode='tokens';`],
+  for(const [label,flags] of [['无旧配置',{}],['旧版关闭',{caravanReserve:false,caravanSoda:false}],['旧版仅预留',{caravanReserve:true}],['日常商队',{caravanDaily:true,dailyGoals:true}]]){
+    await t.test('三星商队：'+label+'自动选补给，三星只交一次',async()=>{
+      await setupShelter(scene(flags,supplyScene+`sm.supplyMode='tokens';`));await settle('switch to supplies');
+      assert.deepEqual(await evaluate('sm.calls.map(row=>[row.type,row.slot,row.rewardMode])'),[['caravan',7,'supplies']]);
+      assert.equal(await evaluate(`${state}.caravan.pending`),null);
+    });
+  }
+  for(const [label,flags,extra] of [['无报价',{},'sm.caravan={offers:[]};'],['预算不足',{},`localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:false,dig:false,upgrade:false,scrapLimit:2879,partsLimit:100,scrapReserve:0,partsReserve:0,budgetMode:'daily'}));`],
+    ['先付后返',supplies,'s.resources.parts=49;'],
     ['接收受限',supplies,'sm.caravan.offers[1].canChooseSupplies=false;'],['非唯一订单',supplies,'sm.caravan.offers[0].difficulty=3;'],
     ['奖励漂移',supplies,'sm.displaySoda=0;'],['错误请求',supplies,`sm.requestMode='tokens';`],
-    ['跨页面撤权',supplies,`sm.beforeCaravan=()=>localStorage.setItem('${key}',JSON.stringify(${JSON.stringify(defaults)}));`]]){
+    ['跨页面撤权',supplies,`sm.beforeCaravan=()=>{const k='arkengine:auto-shelter:construction:v1';localStorage.setItem(k,JSON.stringify({...JSON.parse(localStorage.getItem(k)),worldGrowth:false}));};`]]){
     await t.test('三星商队：'+label+'不花材料',async()=>{
       await setupShelter(scene(flags,supplyScene+extra));await settle('three-star blocked '+label);
       assert.deepEqual(await evaluate('sm.calls'),[]);
-      if(label==='仅预留')assert.match(await evaluate(`${panel}.getElementById('shelter-world').textContent`),/预留 2880 废料、50 零件/);
+      if(label==='预算不足')assert.match(await evaluate(`${panel}.getElementById('shelter-world').textContent`),/预留 2880 废料、50 零件/);
     });
   }
   await t.test('三星商队：未知原单跨日不重放',async()=>{

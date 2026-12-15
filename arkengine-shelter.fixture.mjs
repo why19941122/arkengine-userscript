@@ -57,7 +57,8 @@ window.fetch=async (url,options)=>{
    return new Response(JSON.stringify({...sm.industry,serverTime:clock}),{status:sm.industryStatus||200});
   }
   if(url==='/api/shelter/caravan'){
-   if(options?.method!=='POST')return new Response(JSON.stringify(sm.caravan));
+   if(options?.method!=='POST')return new Response(JSON.stringify(sm.caravan===undefined?
+     {offers:[{slot:3,difficulty:3,scrap:2880,parts:50,reward:0,delivered:true}]}:sm.caravan));
    const body=JSON.parse(options.body);sm.calls.push({type:'caravan',...body});
    const receiptKey='caravan:'+body.idempotencyKey;if(sm.receipts[receiptKey])return new Response(JSON.stringify(sm.receipts[receiptKey]));
    if(sm.caravanUnknown)return new Response('{}',{status:503});
@@ -490,6 +491,7 @@ window.renderShelter=()=>{
      for(const mode of ['supplies','tokens']){
        const label=document.createElement('label'),input=document.createElement('input');
        input.type='radio';input.name='caravan-reward';input.checked=sm.supplyMode===mode;
+        input.onchange=()=>{if(input.checked){sm.supplyMode=mode;renderShelter();}};
        label.append(input,mode==='supplies'?'装备/补给':'代币（不足时补给）');field.append(label);
      }
      root.insertBefore(field,root.lastChild);

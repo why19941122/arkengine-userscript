@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ark Engine 自动奇遇、秘境、远征与农场
 // @namespace    local.arkengine.auto-encounter
-// @version      1.19.4
+// @version      1.20.0
 // @updateURL    https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.meta.js
 // @downloadURL  https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js
 // @description  单页挂机：奇遇、秘境、远征、农场、避难所与股市按预约统一调度，保留原请求与七日本地日志。
@@ -1779,7 +1779,7 @@
     }
     return result;
   }
-  const SCRIPT_VERSION = '1.19.4';
+  const SCRIPT_VERSION = '1.20.0';
   function setPanelProperty(element,key,value) {
     if(element[key]!==value)element[key]=value;
   }
@@ -1793,32 +1793,127 @@
     setPanelText(element,`大世界 · 只读估算 ${new Date().toLocaleTimeString('zh-CN')}\n${text}`);
     return text;
   }
+  /* Panel icons from https://lucide.dev (embedded for offline use).
+     ISC License
+
+     Copyright (c) 2026 Lucide Icons and Contributors
+
+     Permission to use, copy, modify, and/or distribute this software for any
+     purpose with or without fee is hereby granted, provided that the above
+     copyright notice and this permission notice appear in all copies.
+
+     THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+     WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+     MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+     ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+     WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+     ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+     OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+     ---
+
+     The following Lucide icons are derived from the Feather project:
+
+     airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circle, arrow-down-left, arrow-down-right, arrow-down, arrow-left-circle, arrow-left, arrow-right-circle, arrow-right, arrow-up-circle, arrow-up-left, arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down, chevron-left, chevron-right, chevron-up, chevrons-down, chevrons-left, chevrons-right, chevrons-up, circle, clipboard, clock, code, columns, command, compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up, corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair, database, divide-circle, divide-square, dollar-sign, download, external-link, feather, frown, hash, headphones, help-circle, info, italic, key, layout, life-buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize, minimize-2, minus-circle, minus-square, minus, monitor, moon, more-horizontal, more-vertical, move, music, navigation-2, navigation, octagon, pause-circle, percent, plus-circle, plus-square, plus, power, radio, rss, search, server, share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet, target, terminal, trash-2, trash, triangle, tv, type, upload, x-circle, x-octagon, x-square, x, zoom-in, zoom-out
+
+     The MIT License (MIT) (for the icons listed above)
+
+     Copyright (c) 2013-present Cole Bemis
+
+     Permission is hereby granted, free of charge, to any person obtaining a copy
+     of this software and associated documentation files (the "Software"), to deal
+     in the Software without restriction, including without limitation the rights
+     to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+     copies of the Software, and to permit persons to whom the Software is
+     furnished to do so, subject to the following conditions:
+
+     The above copyright notice and this permission notice shall be included in all
+     copies or substantial portions of the Software.
+
+     THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+     IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+     FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+     AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+     SOFTWARE.
+  */
   function mountPanelControls(shadow,group) {
     const box=shadow.querySelector('.box'),title=box.querySelector('strong'),fullTitle=title.textContent;
     const key=`arkengine:auto-panel:${group}:collapsed:v1`;
     const style=document.createElement('style');
-    style.textContent=`.panel-header{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
-      .panel-heading{min-width:0}.panel-heading strong{display:block;font-size:13px}
-      .panel-header{position:sticky;top:-12px;z-index:1;background:#1b2033;padding:8px 0}
-      .panel-tools{display:flex;align-items:center;gap:6px;flex-shrink:0}.panel-tools button{box-sizing:border-box;width:64px;min-height:36px;padding:4px 6px;white-space:nowrap}
-      .panel-version{display:block;color:#acbde1;font-size:11px}
-      #panel-content[hidden]{display:none}
-      .panel-section{margin-top:8px;border:1px solid #616e9c;border-radius:4px;overflow-wrap:anywhere}
-      .panel-section>summary{padding:0 10px;font-weight:600;background:#252d45}
-      [data-panel-section]>summary{box-sizing:border-box;min-height:44px;display:flex;align-items:center;gap:8px;cursor:pointer;list-style:none}
-      [data-panel-section]>summary::-webkit-details-marker{display:none}
-      [data-panel-section]>summary::before{content:'›';font-size:18px;line-height:1;flex-shrink:0}
-      [data-panel-section][open]>summary::before{transform:rotate(90deg)}
-      .panel-section>summary::after{content:'展开';margin-left:auto;font-size:12px;font-weight:400;color:#acbde1;flex-shrink:0}
-      .panel-section[open]>summary::after{content:'收起'}
-      [data-panel-section]>summary:focus-visible{outline:2px solid white;outline-offset:-3px}
-      .panel-section>summary:hover{background:#303a56}
-      .panel-section-body{padding:4px 10px 10px}
-      .panel-subsection{border-top:1px solid #414e70;margin-top:8px}
-      .panel-subsection>summary{color:#c9d7f3}
-      .panel-actions{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
-      #panel-content input[type=number]{box-sizing:border-box;max-width:100%;min-height:32px;color:#e6edf9;background:#1b2033;border:1px solid #616e9c;border-radius:3px;padding:4px}
-      #panel-content input:focus-visible{outline:2px solid white;outline-offset:2px}`;
+    style.textContent=`
+      .box{--muted:#b4bfc9;--accent:#73e1c2;--line:#37404a;--base:#171d24;--hover:#29333d;
+        box-sizing:border-box;width:316px;max-width:calc(100vw - 24px);max-height:min(78vh,760px);padding:0 13px 8px;
+        background:var(--base);border:1px solid #49545f;border-radius:8px;overflow:auto;overscroll-behavior:contain;
+        scrollbar-width:thin;scrollbar-color:#61707e transparent;scroll-padding-top:56px;box-shadow:0 6px 24px #0004;color:#f1f5f8}
+      .box [hidden]{display:none!important}
+      #panel-content>#local-log>summary,#panel-content>#log-summary:not([open])>summary{display:none}
+      #panel-content>#log-summary>summary{white-space:pre-line;line-height:1.8;color:inherit;cursor:pointer}
+      .panel-header,.panel-heading,.panel-tools,.box button,.panel-actions,.primary-actions,#panel-content summary{display:flex;align-items:center;gap:7px}
+      .panel-header{position:sticky;inset-block-start:0;z-index:2;justify-content:space-between;min-height:48px;background:var(--base);border-bottom:1px solid var(--line)}
+      .panel-heading{min-width:0;flex-wrap:wrap;gap:3px 8px}.panel-heading strong{font-size:14px;font-weight:650}
+      .panel-version{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+      .box button{box-sizing:border-box;justify-content:center;padding:6px 10px;min-height:36px;border-radius:5px;max-width:100%;font:inherit;
+        line-height:1.4;background:var(--hover);color:inherit;cursor:pointer}
+      .box button:hover,.box summary:hover{background:#303e47;color:white}.box button:active{filter:brightness(.88)}
+      .box button:disabled{cursor:default;opacity:.55}
+      .panel-tools{gap:2px;flex-shrink:0;margin-right:-6px}
+      .panel-tools button{width:36px;height:36px;min-height:36px;background:transparent;padding:0;font-size:0;gap:0;color:var(--muted)}
+      .box:has(#panel-content[hidden]){padding-bottom:0}.box:has(#panel-content[hidden]) .panel-header{border-color:transparent}
+      .box .hint,.box a{color:var(--muted)}
+      #status{margin:11px 0;line-height:1.55;padding-left:15px;position:relative}
+      #status::before{content:'';position:absolute;left:0;top:6px;width:7px;height:7px;border-radius:50%;background:#efba70}
+      .box:has(#toggle[aria-pressed=true]) #status::before{background:var(--accent)}
+      .primary-actions{display:grid;grid-template-columns:1.22fr 1fr;gap:8px;margin:10px 0 12px}
+      .primary-actions button{padding:6px;min-height:39px;font-weight:550}
+      .box #toggle,.box .preset-button,.box #shelter-development-save,.box #shelter-campaign-save,.box #stock-save{
+        background:var(--accent);color:#0c2922}
+      .box #toggle:hover,.box .preset-button:hover{background:#96f2d8}
+      .box .preset-button{min-height:44px}
+      .panel-nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-top:1px solid var(--line);padding-top:6px;gap:3px}
+      .panel-nav button{padding:6px 2px;font-size:12px;background:transparent;color:var(--muted);gap:5px}
+      .panel-nav button[aria-expanded=true]{background:#223d3b;color:#93f0d7}
+      #shelter-gaps,#shelter-blocker,#auction-review{margin:8px 0;color:#ffcf92;font-size:12px;overflow-wrap:anywhere}
+      #shelter-gaps{display:flex;align-items:center;gap:6px;justify-content:space-between}
+      #shelter-gaps button{flex:none;font-weight:550}
+      #shelter-gaps span{min-width:0;line-height:1.5}
+      #panel-content summary{box-sizing:border-box;cursor:pointer;list-style:none;min-height:42px;line-height:1.45;padding:5px 0}
+      #panel-content summary::-webkit-details-marker{display:none}
+      #panel-content summary::after,.panel-tools button::before,.panel-nav button::before,.primary-actions button::before{
+        content:'';display:inline-block;flex:none;width:16px;height:16px;background:currentColor;mask:var(--icon) center/contain no-repeat}
+      #panel-content summary::after{margin-left:auto;color:var(--muted)}
+      #panel-content details[open]>summary::after{transform:rotate(180deg)}
+      .panel-tools button::before{width:18px;height:18px}
+      #panel-content>details[open]{margin:6px 0 0;border-top:1px solid var(--line);padding-top:5px}
+      .panel-section,.panel-subsection{overflow-wrap:anywhere}
+      .panel-section+.panel-section,.panel-section+.panel-subsection,.panel-section-body details{border-top:1px solid var(--line)}
+      .panel-section>summary{font-weight:600}.panel-section[open]>summary{color:var(--accent)}
+      .panel-section-body{padding:0 2px 8px 7px}
+      .panel-section-body details>summary{color:#d3dce5}
+      .panel-actions{flex-wrap:wrap;gap:6px;margin:8px 0}.panel-actions>button{flex:1 1 auto}
+      #panel-content input[type=number],#panel-content select{box-sizing:border-box;max-width:100%;min-height:34px;
+        color:inherit;background:#10151a;border:1px solid #566674;border-radius:4px;padding:4px}
+      #panel-content input[type=number]{width:82px;font-variant-numeric:tabular-nums}
+      #panel-content input[type=checkbox]{margin:0;accent-color:var(--accent);height:16px;width:16px}
+      #panel-content .staff-option{display:flex;align-items:center;gap:8px;min-height:34px;margin:4px 0;line-height:1.5}
+      #panel-content .staff-option:has(select){display:block}
+      #panel-content .staff-option:has(input[type=number]){justify-content:space-between;flex-wrap:wrap}
+      .staff-option input{flex-shrink:0}
+      .box :focus-visible{outline:2px solid #a2f9de;outline-offset:1px}.box summary:focus-visible{outline-offset:-2px}
+      .box p:empty{display:none}
+      @media(max-width:350px){.box{padding-inline:9px}.primary-actions button{font-size:12px;gap:4px;padding:5px 2px}}
+      @media(pointer:coarse){.box button,#panel-content summary,#panel-content .staff-option{min-height:44px}.panel-tools button{width:44px}}
+      #log-export{--icon:url("data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22black%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22M12 15V3%22 %2F%3E%3Cpath d=%22M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4%22 %2F%3E%3Cpath d=%22m7 10 5 5 5-5%22 %2F%3E%3C%2Fsvg%3E")}
+      #panel-fold{--icon:url("data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22black%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22m7 6 5 5 5-5%22 %2F%3E%3Cpath d=%22m7 13 5 5 5-5%22 %2F%3E%3C%2Fsvg%3E")}
+      #panel-fold[aria-expanded=false]{--icon:url("data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22black%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22m17 11-5-5-5 5%22 %2F%3E%3Cpath d=%22m17 18-5-5-5 5%22 %2F%3E%3C%2Fsvg%3E")}
+      #panel-income{--icon:url("data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22black%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22M5 21v-6%22 %2F%3E%3Cpath d=%22M12 21V3%22 %2F%3E%3Cpath d=%22M19 21V9%22 %2F%3E%3C%2Fsvg%3E")}
+      #panel-settings{--icon:url("data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22black%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22M14 17H5%22 %2F%3E%3Cpath d=%22M19 7h-9%22 %2F%3E%3Ccircle cx=%2217%22 cy=%2217%22 r=%223%22 %2F%3E%3Ccircle cx=%227%22 cy=%227%22 r=%223%22 %2F%3E%3C%2Fsvg%3E")}
+      #panel-logs{--icon:url("data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22black%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22M15 12h-5%22 %2F%3E%3Cpath d=%22M15 8h-5%22 %2F%3E%3Cpath d=%22M19 17V5a2 2 0 0 0-2-2H4%22 %2F%3E%3Cpath d=%22M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3%22 %2F%3E%3C%2Fsvg%3E")}
+      #shelter-check{--icon:url("data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22black%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8%22 %2F%3E%3Cpath d=%22M21 3v5h-5%22 %2F%3E%3Cpath d=%22M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16%22 %2F%3E%3Cpath d=%22M8 16H3v5%22 %2F%3E%3C%2Fsvg%3E")}
+      #toggle{--icon:url("data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22black%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z%22 %2F%3E%3C%2Fsvg%3E")}
+      #toggle[aria-pressed=true]{--icon:url("data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22black%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Crect x=%2214%22 y=%223%22 width=%225%22 height=%2218%22 rx=%221%22 %2F%3E%3Crect x=%225%22 y=%223%22 width=%225%22 height=%2218%22 rx=%221%22 %2F%3E%3C%2Fsvg%3E")}
+      #panel-content details>summary{--icon:url("data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22black%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22m6 9 6 6 6-6%22 %2F%3E%3C%2Fsvg%3E")}`;
     shadow.append(style);
     const header=document.createElement('header');header.className='panel-header';
     const heading=document.createElement('div');heading.className='panel-heading';
@@ -1826,15 +1921,42 @@
     version.textContent=`v${SCRIPT_VERSION}`;heading.append(title,version);
     const fold=document.createElement('button');fold.id='panel-fold';fold.type='button';
     const toolbar=document.createElement('div');toolbar.className='panel-tools';
-    toolbar.append(shadow.getElementById('log-export'),fold);
+    const exportLog=shadow.getElementById('log-export');
+    exportLog.setAttribute('aria-label','导出全部玩法日志');
+    toolbar.append(exportLog,fold);
     fold.setAttribute('aria-controls','panel-content');header.append(heading,toolbar);
     const content=document.createElement('div');content.id='panel-content';
     while(box.firstChild)content.append(box.firstChild);
     box.append(header,content);
+    const navigation=shadow.getElementById('panel-nav');
+    for(const [id,view] of [['income','log-summary'],['settings','module-settings'],['logs','local-log']]){
+      const button=shadow.getElementById('panel-'+id),section=shadow.getElementById(view);
+      section.name='panel-view';
+      button.setAttribute('aria-controls',view);
+      const sync=()=>button.setAttribute('aria-expanded',String(section.open));
+      button.addEventListener('click',()=>{
+        section.open=!section.open;
+        sync();box.scrollTop=0;
+      });
+      section.addEventListener('toggle',sync);
+      sync();
+    }
+    navigation.addEventListener('keydown',event=>{
+      if(!['ArrowRight','ArrowLeft'].includes(event.key))return;
+      const buttons=[...navigation.querySelectorAll('button')],i=buttons.indexOf(event.target);
+      if(i<0)return;
+      event.preventDefault();buttons[(i+(event.key==='ArrowLeft'?-1:1)+buttons.length)%buttons.length].focus();
+    });
+    content.addEventListener('keydown',event=>{
+      if(event.key!=='Escape'||event.defaultPrevented||event.target.matches('select,input,textarea'))return;
+      const open=navigation.querySelector('[aria-expanded="true"]');
+      if(open){event.stopPropagation();open.click();open.focus();}
+    });
     const render=collapsed=>{
       content.hidden=collapsed;
       title.textContent=collapsed?'方舟挂机助手':fullTitle;
       fold.textContent=collapsed?'展开':'折叠';
+      fold.setAttribute('aria-label',collapsed?'展开面板':'折叠面板');
       fold.setAttribute('aria-expanded',String(!collapsed));
       fold.title=collapsed?'展开脚本面板':'折叠面板，脚本继续运行';
       box.scrollTop=0;
@@ -1855,6 +1977,7 @@
         const saved=localStorage.getItem(sectionKey);
         if(saved==='true' || saved==='false')section.open=saved==='false';
       } catch { /* 无法读取偏好时使用 HTML 默认状态 */ }
+      if(section.id==='module-settings')shadow.getElementById('panel-settings').setAttribute('aria-expanded',String(section.open));
       let lastOpen=section.open;
       section.addEventListener('toggle',()=>{
         if(section.open===lastOpen)return;
@@ -2570,7 +2693,7 @@
       const income=document.createElement('details');income.className='hint';income.id='log-summary';income.style.whiteSpace='pre-line';
       logSummaryHint=document.createElement('summary');logSummaryHint.style.cursor='pointer';logSummaryHint.title='展开查看实收资源、支出和待核对项';
       logIncomeDetails=document.createElement('p');logIncomeDetails.id='log-income-details';
-      income.append(logSummaryHint,logIncomeDetails);box.querySelector('#toggle').after(income);
+      income.append(logSummaryHint,logIncomeDetails);box.querySelector('#panel-nav').after(income);
       window.addEventListener('focus',refreshIncomeDay);
       window.addEventListener('pageshow',refreshIncomeDay);
       document.addEventListener('visibilitychange',refreshIncomeDay);
@@ -4230,10 +4353,20 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     <div class="box">
       <strong>方舟挂机助手</strong>
       <p id="status" role="status" aria-live="polite"></p>
-      <button type="button" id="toggle"></button>
-      <label class="staff-option"><input type="checkbox" id="auction-enabled" checked>汽水拍卖优先 · 单价 &lt;40万 · 每轮至多1瓶，遵守网页日限额</label>
+      <div class="primary-actions">
+        <button type="button" id="toggle"></button>
+        <button type="button" id="shelter-check">检查避难所</button>
+      </div>
+      <div id="shelter-gaps" hidden><span id="shelter-gap-label"></span>
+        <button type="button" id="shelter-complete" aria-describedby="shelter-gap-label">一键补齐</button>
+      </div>
+      <div id="panel-nav" class="panel-nav" role="group" aria-label="面板视图">
+        <button type="button" id="panel-income">今日收益</button>
+        <button type="button" id="panel-settings">设置</button>
+        <button type="button" id="panel-logs">最近日志</button>
+      </div>
       <button type="button" id="auction-review" hidden>核对旧拍卖订单</button>
-      <details class="panel-subsection" data-panel-section="settings"><summary>设置与运行详情</summary>
+      <details id="module-settings" data-panel-section="settings"><summary hidden>设置与运行详情</summary>
       <details class="panel-section" data-panel-section="cultivate">
       <summary>奇遇与秘境</summary><div class="panel-section-body">
       <p class="hint" id="cultivate-status">等待检查奇遇</p>
@@ -4243,7 +4376,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       <button type="button" id="dungeon-toggle"></button>
       </div></details>
       <details class="panel-section" data-panel-section="expedition">
-      <summary>远征</summary><div class="panel-section-body">
+      <summary>远征与汽水拍卖</summary><div class="panel-section-body">
+      <label class="staff-option"><input type="checkbox" id="auction-enabled" checked>汽水拍卖优先 · 单价 &lt;40万 · 每轮至多1瓶，遵守网页日限额</label>
       <p class="hint">常态和突发都只派基础 8 小时的完整行程，每批最多 6 队。运输加成可缩短实际时长。<br>突发：北京时间 01:00～02:00 优先；错过且额度完整未用时补派。</p>
       <p class="hint">自动领取 · 完整行程 · 点击前随机等 2～5 秒</p>
       </div></details>
@@ -4261,13 +4395,15 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       </div></div></details>
       <details class="panel-section" data-panel-section="shelter">
       <summary>方舟避难所</summary><div class="panel-section-body">
+      <div class="panel-actions"><button type="button" id="shelter-toggle"></button></div>
       <p class="hint" id="shelter-status"></p>
-      <p class="hint world-preview" id="shelter-world">大世界 · 只读分析，等下一次避难所检查。</p>
+      <details class="panel-subsection" data-panel-section="shelter-lifecycle"><summary>居民成长与训练</summary>
+      <p class="hint world-preview" id="shelter-lifecycle-report">等待检查岗位、家庭和训练。</p></details>
+      <details class="panel-subsection" data-panel-section="shelter-reports"><summary>供给与建设报告</summary>
+      <p class="hint world-preview" id="shelter-world">等待检查大世界供给。</p>
       <p class="hint world-preview" id="shelter-growth">检查后显示等级分、施工位和下一步。</p>
       <details class="panel-subsection" data-panel-section="shelter-research" id="shelter-research-details" hidden><summary>科技优先级与首格预算（只读）</summary>
       <p class="hint world-preview" id="shelter-research-report">等待核对科技与库存。</p></details>
-      <details class="panel-subsection" data-panel-section="shelter-lifecycle"><summary>居民成长与传承（只读）</summary>
-      <p class="hint world-preview" id="shelter-lifecycle-report">检查后显示岗位、家庭、训练、传承和退休建议。</p></details>
       <details class="panel-subsection" id="shelter-outlook-details"><summary>全所建筑与 7 / 30 天库存（只读）</summary>
       <p class="hint world-preview" id="shelter-outlook-plan">检查后展开，按原班组和现有仓容试算。</p></details>
       <details class="panel-subsection" id="shelter-world-details"><summary>大世界建设规划（只读）</summary>
@@ -4285,9 +4421,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       <label>农机<input id="shelter-order-machines" type="number" min="0" max="9999" value="0"></label>
       <label>汽水<input id="shelter-order-soda" type="number" min="0" max="9999" placeholder="未知"></label>
       </div><p class="hint world-preview" id="shelter-order-plan"></p></details>
-      <div class="panel-actions"><button type="button" id="shelter-toggle"></button>
-      <button type="button" id="shelter-check">检查避难所</button>
-      </div>
+      </details>
       <button type="button" id="shelter-cancel-old-assignment" hidden>解除已取消的旧调岗等待</button>
       <details class="panel-subsection" data-panel-section="shelter-plan"><summary>当前计划与运行提醒</summary>
       <label class="staff-option"><input type="checkbox" id="shelter-diagnostics"> 记录详细诊断（普通布局，含居民、房间和工程明细；排查后可关闭）</label>
@@ -4298,9 +4432,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       <p class="hint" id="shelter-development-trace" style="white-space:pre-line"></p>
       <p class="hint" id="shelter-operations" style="white-space:pre-line">检查后显示停产、供应、施工和废土返程情况。</p></details>
       <details class="panel-subsection" data-panel-section="shelter-advanced"><summary>高级设置（可选）</summary>
+      <details class="panel-subsection"><summary>推荐配置</summary>
       <p class="hint" id="shelter-config-summary"></p>
       <p class="hint preset-summary" id="shelter-preset-summary"></p>
-      <button type="button" class="preset-button" id="shelter-preset">应用推荐并开启避难所</button>
+      <button type="button" class="preset-button" id="shelter-preset">应用推荐并开启避难所</button></details>
       <details class="panel-subsection" data-panel-section="shelter-staff"><summary>生产与人口</summary>
       <label for="shelter-staff">避难所人员管理</label>
       <select id="shelter-staff">
@@ -4309,8 +4444,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         <option value="family">自动生产＋已有配对生育轮换</option>
         <option value="population">自动生产＋人口发展（安排新配对）</option>
       </select>
-      <label class="staff-option"><input type="checkbox" id="shelter-population-continuous" disabled> 人口固定上限200</label>
-      <label class="staff-option">人口总上限<input id="shelter-population" type="number" min="200" max="200" step="1" value="200" disabled> 人</label>
+      <input type="checkbox" id="shelter-population-continuous" hidden disabled>
+      <input id="shelter-population" type="number" min="200" max="200" step="1" value="200" hidden disabled>
       <p class="hint" id="shelter-population-status">目标固定200人，按口粮与床位逐批推进，预留待产和恢复人口。</p>
       <label class="staff-option"><input type="checkbox" id="shelter-level-continuous" checked> 持续追级（默认开启）</label>
       <label class="staff-option">指定等级目标<input id="shelter-level-target" type="number" min="1" step="1"> 级</label>
@@ -4336,8 +4471,6 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-craftDaily"> 每日制作：为已有制作房补员做0档，完工返岗，共用建设额度</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-surplusGear"> 余料造六档装备：先备工程零件，再补装备材料；废料达九成仓制作，完工无下一单就返岗，不花汽水</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-caravanDaily"> 每日商队：有目标时交付最低成本订单，保留建设本金</label>
-      <label class="staff-option"><input type="checkbox" id="shelter-campaign-caravanReserve"> 大世界：预留今日三星补给单全额材料，订单不明时暂停新工程</label>
-      <label class="staff-option"><input type="checkbox" id="shelter-campaign-caravanSoda"> 允许自动交付上述三星单换绑定汽水（需先开启预留，遵守建设预算）</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-help"> 每日互助：选择有废料奖励的避难所</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-radio" disabled> 主动广播已关闭，历史值班自动释放</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-combatGear"> 自动装备：出发前配装、留守武器及制作服装</label>
@@ -4365,10 +4498,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       <label class="staff-option"><input type="checkbox" id="shelter-world-staff"> 允许大世界补岗（需持续发展和人员管理）</label>
       <label class="staff-option"><input type="checkbox" id="shelter-world-life"> 长期发展：按需补建配套与住房，利用现有训练室，统筹生产与练级</label>
       <label class="staff-option"><input type="checkbox" id="shelter-world-family"> 满属性家庭：允许新配对、满员预备和空位生育（需长期发展及人口发展模式）</label>
-      <p class="hint">两项需单独开启。调岗需允许补岗；居民训练开启后，大世界按七项基础属性全 10 培养，不新建或升级训练室。生产集中与探险轮换需优化生产。配对前请暂停电台招募。不会自动退休、遣散、购买课程或花传承点。</p>
+      <p class="hint">培养目标为七项基础属性全 10。满属性家庭单独开启，配对前需暂停电台招募。</p>
       <label class="staff-option">优先建首格<select id="shelter-world-priority"><option value="">按需建设</option></select></label>
       <label class="staff-option"><input type="checkbox" id="shelter-world-research"> 科技优先级（只读，不自动研发）</label>
-      <p class="hint">大世界三项默认开启，取消勾选后请保存。建造、升级、下挖分别授权；只补岗可全关。指定首格会等科技、人手和预算，保供、抗灾和散热优先。普通探险另按「探险、任务与养成」设置执行。</p>
+      <p class="hint">大世界持续发展会优先预留三星订单材料，预算足够时自动换绑定汽水。建造、升级、下挖和普通探险仍按各自设置执行。</p>
       <label class="staff-option"><input type="checkbox" id="shelter-world-industry"> 按需备料（大世界持续发展，三星优先）</label>
       <label class="staff-option">合金钢份数（0–10）<input id="shelter-steel-target" type="number" min="0" max="10" step="1" style="width:65px"></label>
       <label class="staff-option">防灾核心份数（0–6）<input id="shelter-core-target" type="number" min="0" max="6" step="1" style="width:65px"></label>
@@ -5588,15 +5721,18 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   const SHELTER_CONSTRUCTION = 'arkengine:auto-shelter:construction:v1';
   const SHELTER_CAMPAIGN = 'arkengine:auto-shelter:campaign:v1';
   const campaignFlags=['explore','quests','training','medical','radio','combatGear','defense','dailyGoals','help','craftDaily','surplusGear','caravanDaily','parentPreparation'];
-  const campaignOptions=['sodaEfficiency','sodaOvernight','sodaAdaptive','caravanReserve','caravanSoda'];
+  const campaignOptions=['sodaEfficiency','sodaOvernight','sodaAdaptive'];
   const campaignNumbers={tier:[0,100],hours:[6,24],stimpaks:[0,10],reserve:[0,100],chance:[50,99],attempts:[1,3],trainTarget:[2,10],guardResidents:[0,200],guardPowerPercent:[0,100]};
   const campaignDefaults={explore:false,quests:false,training:false,medical:false,radio:false,combatGear:false,parentPreparation:true,
     tier:0,hours:6,stimpaks:2,reserve:2,chance:70,attempts:1,trainTarget:6,guardResidents:2,guardPowerPercent:50};
-  const validCampaignConfig=v=>objectState(v)&&campaignFlags.every(k=>typeof v[k]==='boolean'||['defense','dailyGoals','help','craftDaily','surplusGear','caravanDaily','parentPreparation'].includes(k)&&v[k]===undefined)&&
+  const validCampaignConfig=v=>objectState(v)&&campaignFlags.every(k=>typeof v[k]==='boolean'||['training','defense','dailyGoals','help','craftDaily','surplusGear','caravanDaily','parentPreparation'].includes(k)&&v[k]===undefined)&&
     campaignOptions.every(key=>v[key]===undefined||typeof v[key]==='boolean')&&
     Object.entries(campaignNumbers).every(([k,[min,max]])=>['guardResidents','guardPowerPercent'].includes(k)&&v[k]===undefined||Number.isInteger(v[k])&&v[k]>=min&&v[k]<=max);
-  let shelterCampaign=loadState(localStorage,SHELTER_CAMPAIGN,campaignDefaults,'shelter',validCampaignConfig);
-  shelterCampaign={...shelterCampaign,radio:false,parentPreparation:true};
+  function shelterCampaignSettings(storage) {
+    const saved=loadState(storage,SHELTER_CAMPAIGN,{...campaignDefaults,training:true},'shelter',validCampaignConfig);
+    return {...saved,training:saved.training??true,radio:false,parentPreparation:true};
+  }
+  let shelterCampaign=shelterCampaignSettings(localStorage);
   let shelterCampaignForm='',shelterCampaignNote='',shelterRecallWork=null,shelterCampaignEditing=false,shelterCampaignHeld='',shelterQuestSelection=null,shelterWorkConfirm=null,shelterCampaignWork=null;
   const shelterExecutionDeferrals=new Map();
   const campaignKind=kind=>['explore-start','explore-recall','quest-start','quest-claim','stimpak','craft','dismissal-xp'].includes(kind);
@@ -5614,7 +5750,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const saved=loadState(storage,SHELTER_CONSTRUCTION,
       {build:false,upgrade:false,dig:false,scrapLimit:0,partsLimit:0,scrapReserve:0,partsReserve:0},'shelter',validConstructionConfig);
     const defaults=!['worldClaims','worldGrowth','worldStaff','worldPriority'].some(key=>Object.hasOwn(saved,key));
-    return {...saved,worldGrowth:saved.worldGrowth??defaults,worldStaff:saved.worldStaff??defaults,worldClaims:saved.worldClaims??defaults};
+    return {...saved,worldGrowth:saved.worldGrowth??true,worldStaff:saved.worldStaff??true,
+      worldLife:saved.worldLife??true,worldClaims:saved.worldClaims??defaults};
   }
   let shelterConstruction=shelterConstructionSettings(localStorage);
   const constructionKind=kind=>['build','upgrade','dig'].includes(kind);
@@ -5641,7 +5778,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   const shelterExploreSkipped=new Map();
   const shelterExploreLookup=new Map();
   const staffModes = ['off','production','family','population'];
-  let shelterStaffMode = localStorage.getItem(SHELTER_STAFF) || 'off';
+  let shelterStaffMode = localStorage.getItem(SHELTER_STAFF) ?? 'production';
   if (!staffModes.includes(shelterStaffMode)) shelterStaffMode = 'off';
   let shelterWork = null, shelterStaffHold = false, shelterStaffNote = '';
   let shelterRescueWork=null;
@@ -5793,11 +5930,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     shelterState=loadState(storage,SHELTER_STATE,shelterState,'shelter',validShelterState);
     shelterPending=loadState(storage,SHELTER_PENDING,null,'shelter',validShelterPending);
     shelterConstruction=shelterConstructionSettings(storage);
-    shelterCampaign=loadState(storage,SHELTER_CAMPAIGN,shelterCampaign,'shelter',validCampaignConfig);
-    shelterCampaign={...shelterCampaign,radio:false,parentPreparation:true};
+    shelterCampaign=shelterCampaignSettings(storage);
     if(stateFault('shelter')||shelterStopFault)shelterEnabled=false;
     const staff=storage.getItem(SHELTER_STAFF);
-    shelterStaffMode=staffModes.includes(staff)?staff:'off';
+    shelterStaffMode=staff===null?'production':staffModes.includes(staff)?staff:'off';
     shelterGear=storage.getItem(SHELTER_GEAR)==='true';
     shelterOptimize=storage.getItem(SHELTER_OPTIMIZE)==='true';
     shelterExploreClaim=storage.getItem(SHELTER_EXPLORE_CLAIM)==='true';
@@ -6041,12 +6177,14 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     shelterFields['campaign-defense'].indeterminate=legacy;
     shelterFields['defense-legacy'].hidden=!legacy;
     for(const key of campaignOptions)shelterFields[`campaign-${key}`].checked=Boolean(shelterCampaign[key]);
-    shelterFields['campaign-caravanSoda'].disabled=!shelterCampaign.caravanReserve;
     for(const key of Object.keys(campaignNumbers))shelterFields[`campaign-${key}`].value=shelterCampaign[key]??campaignDefaults[key];
     shelterCampaignForm=configText;
   }
   function shelterHint() {
     if (stateFault('shelter')||shelterStopFault) shelterEnabled = false;
+    const missing=shelterMissingOptions(shelterConstruction,shelterStaffMode,shelterCampaign.training);
+    setPanelProperty(shelterFields.gaps,'hidden',!missing.length||!!stateFault('shelter')||!!shelterStopFault);
+    if(missing.length)setPanelText(shelterFields['gap-label'],`未开启 · ${missing.join('、')}`);
     const left = Math.max(0, shelterState.nextAt - Date.now());
     const watchNote=shelterEnabled&&shelterDefenseEnabled(shelterCampaign)&&!inShelter()?
       shelterWatchRaid?'；巡检发现可处理的事件或复岗，优先进入避难所（原请求或人工操作未结束时等待）':
@@ -6166,6 +6304,31 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       }catch(error){if(!shelterRetryChange(error))pauseShelter('避难所设置无法保存，已暂停并保留原记录');}
     });
   }
+  shelterControl('complete','click',()=>{
+    const missing=shelterMissingOptions(shelterConstruction,shelterStaffMode,shelterCampaign.training);
+    if(!missing.length){shelterHint();return;}
+    const write=(key,value)=>{
+      localStorage.setItem(key,value);
+      if(localStorage.getItem(key)!==value)throw Error('人员设置未保存');
+    };
+    const patchOptions=(key,current,extra)=>{
+      const saved=JSON.parse(localStorage.getItem(key))??current;
+      write(key,JSON.stringify({...saved,...extra}));
+    };
+    cancelQueued();cancelShelterRead();cancelShelterAuxReads();
+    if(!shelterCampaign.training)patchOptions(SHELTER_CAMPAIGN,shelterCampaign,{training:true});
+    if(!shelterConstruction.worldGrowth||!shelterConstruction.worldStaff||!shelterConstruction.worldLife)
+      patchOptions(SHELTER_CONSTRUCTION,shelterConstruction,{worldGrowth:true,worldStaff:true,worldLife:true});
+    if(shelterStaffMode==='off')write(SHELTER_STAFF,'production');
+    shelterReload();
+    // 保留其他还没点保存的表单值，补齐本次修改的控件。
+    for(const name of ['world-growth','world-staff','world-life','campaign-training'])shelterFields[name].checked=true;
+    shelterCampaignForm=JSON.stringify(shelterCampaign);
+    shelterConstructionForm=JSON.stringify(shelterConstruction);
+    shelterHint();say('避难所设置已补齐'+(!enabled?'，总开关仍暂停':!shelterEnabled?'，避难所仍暂停':''));
+    shadow.getElementById('shelter-check').focus({preventScroll:true});
+    schedule();
+  });
   shelterControl('preset','click',()=>{
     const next=shelterRecommended(),write=(key,value)=>{
       localStorage.setItem(key,value);if(localStorage.getItem(key)!==value)throw Error('推荐配置未完整保存');
@@ -6282,11 +6445,6 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     shelterExploreNote='';shelterExploreSkipped.clear();cancelShelterRead();cancelQueued();
     saveShelter({...shelterState,exploreNote:'',nextAt:0,note:'探险归来领取设置已更新'});schedule();
   });
-  shelterFields['campaign-caravanReserve'].addEventListener('change',()=>{
-    const auto=shelterFields['campaign-caravanSoda'];
-    auto.disabled=!shelterFields['campaign-caravanReserve'].checked;
-    if(auto.disabled)auto.checked=false;
-  });
   shelterControl('campaign-save','click',()=>{
     if(shelterCampaignForm!==JSON.stringify(shelterCampaign)){
       shelterFillCampaign();say('探险设置已变化，请按当前设置重新核对');return;
@@ -6296,7 +6454,6 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     next.radio=false;next.parentPreparation=true;
     for(const key of campaignOptions)
       next[key]=shelterFields[`campaign-${key}`].checked;
-    if(next.caravanSoda&&!next.caravanReserve){say('自动交付三星单需要同时开启三星材料预留');return;}
     for(const k of Object.keys(campaignNumbers)){const value=shelterFields[`campaign-${k}`].value.trim();next[k]=value===''?NaN:Number(value);}
     if(!validCampaignConfig(next)){say('探险与养成数值须为输入框范围内的整数');return;}
     const raw=JSON.stringify(next);localStorage.setItem(SHELTER_CAMPAIGN,raw);
@@ -6318,7 +6475,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     next.worldClaims=shelterFields['world-claims'].checked;
     next.worldGrowth=shelterFields['world-growth'].checked;
     next.worldStaff=shelterFields['world-staff'].checked;
-    if(shelterFields['world-life'].checked)next.worldLife=true;
+    next.worldLife=shelterFields['world-life'].checked;
     if(shelterFields['world-family'].checked)next.worldFamily=true;
     if(shelterFields['world-industry'].checked)next.worldIndustry=true;
     if(shelterFields['world-research'].checked)next.worldResearch=true;
@@ -7781,13 +7938,17 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     return role.role==='training'&&role.purpose!=='parent'&&role.id===person?.id&&room?.type==='training'&&
       role.room===room.id&&role.stat===room.trainStat&&person.stats[role.stat]===10;
   }
-  function shelterWorldTrainingCheck(model,policy,mode,training) {
-    const graduates=shelterWorldGraduates(model),missing=[];
+  function shelterMissingOptions(policy,mode,training) {
+    const missing=[];
     if(!policy.worldGrowth)missing.push('大世界持续发展');
     if(!policy.worldStaff)missing.push('允许大世界补岗');
     if(mode==='off')missing.push('人员管理');
     if(!policy.worldLife)missing.push('长期发展');
     if(!training)missing.push('居民训练');
+    return missing;
+  }
+  function shelterWorldTrainingCheck(model,policy,mode,training) {
+    const graduates=shelterWorldGraduates(model),missing=shelterMissingOptions(policy,mode,training);
     return {completed:graduates.length,full:graduates.filter(shelterLifeFull).length,locked:graduates.filter(p=>p.locked).length,missing};
   }
   function shelterLifeTraining(model,works) {
@@ -9196,10 +9357,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if(shelterIndustryEnabled(model,shelterConstruction)&&(!model.industryPlan?.batch||
         shelterIndustryNeeded(model,shelterConstruction)&&!shelterIndustryCurrent(model)))
         return {reason:model.industryPlan?.stop||'按需备料待核对，暂缓工程。'};
-      if(model.worldPreview&&shelterConstruction.worldGrowth&&shelterCampaign.caravanReserve&&
+      const holdCost=model.worldPreview&&shelterConstruction.worldGrowth&&
         (!model.sodaOrder||JSON.stringify(model.sodaOrder)!==JSON.stringify(shelterSodaOrderCurrent(model))||
-          !shelterRewardPeriodCurrent('daily',model.now,shelterRead?.at)))
-        return {reason:shelterCaravanNote||'三星商队报价未核实，保留材料，暂缓工程。'};
+          !shelterRewardPeriodCurrent('daily',model.now,shelterRead?.at));
       const policy=shelterConstructionPolicy(shelterConstruction,shelterState,pending,Date.now(),model.now,model);
       if(policy.worldLife){
         policy.training=shelterCampaign.training;
@@ -9208,9 +9368,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         policy.medical=shelterCampaign.medical;
         policy.crafting=shelterCampaign.craftDaily||shelterCampaign.surplusGear;
       }
-      const key=JSON.stringify([policy,shelterState,shelterStaffMode,shelterLevelTarget,pending?.id]);
+      const key=JSON.stringify([policy,shelterState,shelterStaffMode,shelterLevelTarget,pending?.id,holdCost,model.sodaOrder]);
       if(worldDecisionCache?.model===model&&worldDecisionCache.key===key)return worldDecisionCache.result;
       const result=shelterWorldDevelopment(model,policy,pending?null:shelterState,shelterLevelTarget,shelterStaffMode,preview);
+      if(holdCost&&result.choice&&result.choice.kind!=='assign')
+        return {...result,choice:null,reason:shelterCaravanNote||'三星商队报价未核实，保留材料，暂缓工程。'};
       worldDecisionCache={model,key,result};
       return result;
     }catch{return {reason:'发展所需数据无法核对，暂不调岗或消费。'};}
@@ -9228,7 +9390,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         {stop:shelterVisitPeriod?.industry?'工坊资料过期或读取失败，暂缓工程。':'等待核对工坊库存与今日配额。'};}
       catch{model.industryPlan={stop:'工坊资料异常，暂缓工程。'};}
     }else delete model.industryPlan;
-    if(model.worldPreview&&shelterConstruction.worldGrowth&&shelterCampaign.caravanReserve)
+    if(model.worldPreview&&shelterConstruction.worldGrowth)
       model.sodaOrder=shelterSodaOrderCurrent(model);
     else delete model.sodaOrder;
     let policy,plan;
@@ -18121,7 +18283,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const offers=shelterCaravanOffersCurrent(m,shelterCaravanRead);
     if(!offers)return null;
     const order=shelterSodaOffer(offers);
-    return order&&!order.delivered?{...order,auto:shelterCampaign.caravanSoda===true}:order;
+    return order&&!order.delivered?{...order,auto:true}:order;
   }
   function shelterSodaOrderText(m) {
     const order=m.sodaOrder;
@@ -18130,13 +18292,18 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(order.delivered)return order.confirmed?'已确认 1 瓶绑定汽水。':'今日已交付，不推算汽水。';
     const gap=key=>Math.max(0,Math.ceil(order[key]-m.state.resources[key]));
     return `预留 ${order.scrap} 废料、${order.parts} 零件（仅订单还缺 ${gap('scrap')} 废料、${gap('parts')} 零件）；`+
-      (shelterCaravanNote||(!shelterCampaign.caravanSoda?'仅预留，请手动选装备/补给':shelterSodaTrade(m,shelterConstruction,shelterState,Date.now())||'待核对装备/补给'));
+      (shelterCaravanNote||shelterSodaTrade(m,shelterConstruction,shelterState,Date.now())||'待核对装备/补给');
   }
-  function shelterSodaButton(order) {
+  function shelterSupplyRadio() {
     const section=locator.pick([...document.querySelectorAll('section')].filter(node=>visible(node)&&textOf(node.querySelector('h2'))==='今日商队'));
     if(!section)return null;
-    const choices=[...section.querySelectorAll('input[type="radio"][name="caravan-reward"]')].filter(field=>field.checked);
-    if(choices.length!==1||choices[0].disabled||textOf(choices[0].closest('label'))!=='装备/补给')return null;
+    return locator.pick([...section.querySelectorAll('input[type="radio"][name="caravan-reward"]')].filter(field=>
+      !field.disabled&&textOf(field.closest('label'))==='装备/补给'));
+  }
+  function shelterSodaButton(order) {
+    const reward=shelterSupplyRadio();
+    if(!reward?.checked)return null;
+    const section=reward.closest('section');
     const {scrap,parts,itemTier}=order;
     const expected=`★★★交付${scrap}废料+${parts}零件返还${Math.floor(scrap/5)}废料、${Math.floor(parts/5)}零件+1件至少${itemTier}档装备+1瓶绑定汽水。不支付代币。交付`;
     const row=locator.pick([...section.querySelectorAll('li')].filter(node=>visible(node)&&textOf(node).replace(/[\s,]/g,'')===expected));
@@ -18164,7 +18331,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       return false;
     }
     if(captureShelterCaravan?.cancelled){shelterCaravanNote='等待旧商队准备结束；其他玩法继续，刷新页面也可重新核对';return false;}
-    const authorized=()=>soda?m.worldPreview&&shelterConstruction.worldGrowth&&shelterCampaign.caravanReserve&&
+    const authorized=()=>soda?m.worldPreview&&shelterConstruction.worldGrowth&&
       !shelterStaffHold&&!shelterCampaignHeld&&!shelterConstructionHeld&&!shelterWorldBlock(m,shelterConstruction,true):
       !m.worldPreview&&shelterCampaign.dailyGoals&&shelterCampaign.caravanDaily;
     if(!authorized()||dialogs.length||shelterEmergency()||shelterPending||
@@ -18196,7 +18363,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     let chosen;
     if(soda){
       chosen=shelterSodaOrderCurrent(m);
-      if(!chosen||chosen.delivered||!shelterCampaign.caravanSoda||shelterSodaTrade(m,shelterConstruction,shelterState,Date.now()))return false;
+      if(!chosen||chosen.delivered||shelterSodaTrade(m,shelterConstruction,shelterState,Date.now()))return false;
     }else{
       const project=shelterDevelopmentPlan(m,shelterPopulationTarget,shelterCampaignSchedule(m),shelterLevelTarget).next.project;
       const plan=shelterCaravanPlan(m,goal,shelterCaravanRead.data.offers.filter(row=>row.difficulty!==3),shelterConstruction,shelterState,shelterPending,Date.now(),project);
@@ -18206,7 +18373,17 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const tab=shelterReadyTab(m,'商队');if(!tab)return !shelterUiSkipped.has('商队');
     if(tab.getAttribute('aria-selected')!=='true'){offer('shelter:caravan-tab','核对今日商队交付',()=>tab.click());return true;}
     let button;
-    if(soda)button=shelterSodaButton(chosen);
+    if(soda){
+      const supplies=shelterSupplyRadio();
+      if(supplies&&!supplies.checked&&usable(supplies)&&!shelterVisitPeriod.supplySelected){
+        offer('shelter:caravan-supplies','三星商队选择装备/补给',()=>{
+          if(!authorized()||shelterRead?.model!==m||shelterSupplyRadio()!==supplies||!usable(supplies)||
+            JSON.stringify(chosen)!==JSON.stringify(shelterSodaOrderCurrent(m))||Date.now()<shelterExploreManualUntil)return;
+          shelterVisitPeriod.supplySelected=true;supplies.click();
+        });return true;
+      }
+      button=shelterSodaButton(chosen);
+    }
     else{
       const rows=[...document.querySelectorAll('li')].filter(li=>visible(li)&&textOf(li).replace(/,/g,'').includes(`交付 ${chosen.scrap} 废料`));
       const row=locator.pick(rows.filter(li=>chosen.parts?textOf(li).replace(/,/g,'').includes(`+ ${chosen.parts} 零件`):!textOf(li).includes('零件')));
@@ -18221,7 +18398,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(queued?.key===key&&Date.now()>=queued.dueAt&&Date.now()-shelterRead.at>1500){offered=true;readShelter();return true;}
     const quote=shelterCaravanRead;
     offer(key,soda?'三星商队：装备/补给换 1 瓶绑定汽水':'交付最低成本每日商队订单',()=>{
-      if(soda&&(shelterSodaButton(chosen)!==button||shelterRead?.model!==m||!authorized()||!shelterCampaign.caravanSoda||
+      if(soda&&(shelterSodaButton(chosen)!==button||shelterRead?.model!==m||!authorized()||
         JSON.stringify(chosen)!==JSON.stringify(m.sodaOrder)||shelterSodaTrade(m,shelterConstruction,shelterState,Date.now())))return;
       const p={id:crypto.randomUUID(),day:m.state.daily.day,vaultNo:m.view.vaultNo,slot:chosen.slot,at:Date.now(),cost:{scrap:chosen.scrap,parts:chosen.parts},
         ...(soda?{sodaDay:shelterSodaDay(m.now)}:{}),
@@ -18232,7 +18409,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         if(capture.sent||capture.cancelled||Date.now()-p.at>=15000||!enabled||!active||!shelterEnabled||!authorized()||accountStopReason()||
           !inShelter()||shelterState.vaultNo!==p.vaultNo||shelterState.caravan?.pending?.id!==p.id||
           !shelterRewardPeriodCurrent('daily',m.now,shelterRead?.at)||Object.keys(body).sort().join(',')!==(soda?'idempotencyKey,rewardMode,slot':'idempotencyKey,slot')||
-          soda&&(!shelterCampaign.caravanSoda||body.rewardMode!=='supplies'||quote!==shelterCaravanRead||Date.now()-quote.at>10000||
+          soda&&(body.rewardMode!=='supplies'||quote!==shelterCaravanRead||Date.now()-quote.at>10000||
             shelterRead?.model!==m||Date.now()-shelterRead.at>2500||Date.now()<shelterExploreManualUntil||shelterPending||pageFrozen)||
           body.slot!==p.slot||!/^[A-Za-z0-9-]{8,64}$/.test(body.idempotencyKey))throw Error('商队原请求不匹配');
         saveShelter({...shelterState,caravan:{...record,pending:{...p,key:body.idempotencyKey,
@@ -19032,8 +19209,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         assignmentInProgress:Boolean(shelterState.swap||shelterState.pair)
       },shelterPopulationTarget);
       shelterCampaignNote=[...notes,...(choice?[`下一项：${choice.reason}`]:[])].join('\n');
-      if(shelterRead?.model===m)shelterRead.exploreCheck={
-        enabled:true,active:m.state.explorers.length,slots:shelterExploreSlots(m,shelterState.campaign||{}),
+      if(shelterRead?.model===m&&shelterVisitPeriod)shelterVisitPeriod.exploreCheck={
+        at:m.now,enabled:true,active:m.state.explorers.length,slots:shelterExploreSlots(m,shelterState.campaign||{}),
         stimpaks:m.state.resources.stimpak,minimumStimpaks:shelterCampaign.reserve+shelterCampaign.stimpaks,
         next:choice?.kind??null,reasons:notes.slice(-3).map(note=>note.slice(0,160))};
       return maintenanceOnly&&choice?.kind!=='explore-recall'?null:choice;
@@ -19272,7 +19449,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(!execution&&shelterExecutionDeferred(c))return false;
     if(!execution&&m.worldPreview&&c?.kind==='explore-start'&&shelterConstruction.worldPriority&&
       shelterConstruction.worldStaff&&shelterStaffMode!=='off'){
-      if(shelterCampaign.caravanReserve&&!m.sodaOrder&&shelterCaravanStep(m,dialogs,true,true))return true;
+      if(!m.sodaOrder&&shelterCaravanStep(m,dialogs,true,true))return true;
       if(shelterIndustryEnabled(m,shelterConstruction)&&shelterIndustryNeeded(m,shelterConstruction)&&shelterIndustryStep(m))return true;
     }
     if(w&&(w.cancelled||!c||c.kind!=='explore-recall'||c.targets[0]!==w.id||shelterLeave||!shelterCampaignAllowed(c)))return closeShelterRecall();
@@ -20439,7 +20616,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         active:Array.isArray(m.state.explorers)?m.state.explorers.length:null,slots:shelterExploreSlots(m,shelterState.campaign||{}),
         defense:Boolean(diagnosticCampaign?.defense?.busy),stimpaks:m.state.resources.stimpak,minimumStimpaks:shelterCampaign.reserve+shelterCampaign.stimpaks,
         next:diagnosticCampaign?.choice?.kind??null,
-        reasons:diagnosticCampaign?.notes.filter(note=>/探险|携针|汽水/.test(note)).slice(-3).map(note=>note.slice(0,160))}:shelterRead?.exploreCheck,
+        reasons:diagnosticCampaign?.notes.filter(note=>/探险|携针|汽水/.test(note)).slice(-3).map(note=>note.slice(0,160))}:shelterVisitPeriod?.exploreCheck,
       exploreClaimEnabled:shelterExploreClaim,exploreNote:shelterExploreNote,collection,developmentNext,
       constructionCheck:m?shelterConstructionCheck(m,diagnosticPlan,diagnosticCampaign):undefined,
       developmentStage:validShelterDevelopmentTrace(developmentTrace)?{active:developmentTrace.active,last:developmentTrace.history.at(-1)||null}:null,
@@ -21111,7 +21288,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if(shelterIndustryStep(model))return;
       finishShelter(null,'大世界受限领取完成；调岗、建设和消费仍关闭');return;
     }
-    if(shelterCampaign.caravanReserve&&shelterCaravanStep(model,dialogs,true))return;
+    if(shelterCaravanStep(model,dialogs,true))return;
     if(shelterIndustryStep(model))return;
     const {choice,reason,cancelWorldSwap,layoutCheck}=shelterWorldDecision(model);
     if(cancelWorldSwap){
@@ -21745,6 +21922,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     enabled = value;
     try { localStorage.setItem(PREF, String(value)); } catch { /* 内存开关仍然有效 */ }
     toggle.textContent = value ? '暂停全部自动操作' : '开始全部自动操作';
+    toggle.setAttribute('aria-pressed',String(value));
     syncDialogAnimations(value&&!pageFrozen);
     if (!value) { if (active) log.stop(reason || '人工暂停'); cancelQueued(); releaseLock?.(); say(reason || '已暂停'); }
     schedule();
@@ -21767,6 +21945,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     } catch { setEnabled(false, '无法保存原领取核对状态，已暂停；请检查站点存储'); }
   });
   toggle.textContent = enabled ? '暂停全部自动操作' : '开始全部自动操作';
+  toggle.setAttribute('aria-pressed',String(enabled));
 
   function savePlan(value) {
     // 出发前保存本脚本的意图；恢复时只确认属于这次自动派遣的原请求。
@@ -23743,6 +23922,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       enabled = sharedEnabledAfterEvent(event,enabled);
       if (event.newValue === 'false') { cultivation.cancel(); cancelQueued(); }
       toggle.textContent = enabled ? '暂停全部自动操作' : '开始全部自动操作';
+      toggle.setAttribute('aria-pressed',String(enabled));
       if (!enabled) { cancelFarmRead(); cancelShelterRead(); cancelShelterAuxReads(); cancelShelterWatch(); cancelStockRead(); cancelQueued(); releaseLock?.(); say(accountStopReason()||'已暂停'); }
     } else if ([FARM_PREF,FARM_CROP,FARM_STATE].includes(event.key)) {
       try {
@@ -23784,16 +23964,21 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           write(STOCK_CONFIG,JSON.stringify(next));stockReload();stockFillSettings();
         }else{
           const next=shelterRecommended();
+          // 即使旧存档没有初装标记，也不覆盖已保存的人员模式、训练开关和模块暂停。
+          const wasPaused=localStorage.getItem(SHELTER_PREF)==='false';
+          const staff=localStorage.getItem(SHELTER_STAFF)===null?'population':shelterStaffMode;
+          next.campaign.training=shelterCampaign.training;
           if(Object.keys(JSON.parse(localStorage.getItem(SHELTER_CONSTRUCTION))||{}).length===7&&
             ['build','upgrade','dig'].every(k=>shelterConstruction[k]===false)&&
             ['scrapLimit','partsLimit','scrapReserve','partsReserve'].every(k=>shelterConstruction[k]===0))
             next.construction={...next.construction,build:true,upgrade:true,dig:true,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0};
           write(SHELTER_PREF,'false');shelterEnabled=false;
-          for(const [key,value] of [[SHELTER_STAFF,'population'],[SHELTER_POPULATION,String(next.population)],
+          for(const [key,value] of [[SHELTER_STAFF,staff],[SHELTER_POPULATION,String(next.population)],
             [SHELTER_POPULATION_CONTINUOUS,'false'],[SHELTER_LEVEL_TARGET,'auto'],[SHELTER_GEAR,'true'],
             [SHELTER_OPTIMIZE,'true'],[SHELTER_EXPLORE_CLAIM,'true'],
             [SHELTER_CAMPAIGN,JSON.stringify(next.campaign)],[SHELTER_CONSTRUCTION,JSON.stringify(next.construction)]])write(key,value);
-          write(SHELTER_PREF,'true');shelterReload();
+          if(!wasPaused)write(SHELTER_PREF,'true');
+          shelterReload();
         }
         log.add('automation-defaults','已自动启用默认配置；保留账本、原请求及后续人工暂停',{scope,version:SCRIPT_VERSION});
       }catch{
