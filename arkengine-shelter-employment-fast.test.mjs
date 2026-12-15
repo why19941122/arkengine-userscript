@@ -3,6 +3,7 @@ import {test} from 'node:test';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import {campaignView} from './arkengine-shelter-campaign.fixture.mjs';
+import {setupPowerInvestment} from './arkengine-shelter-power-investment.fixture.mjs';
 const source=readFileSync(process.env.ARKENGINE_TEST_SOURCE||new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
 const segment=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b));
 function setup(){
@@ -36,6 +37,30 @@ test('fast employment: an open solo trip reserves its chosen resident but not th
   Object.assign(x.context.shelterCampaign,{explore:true,reserve:2,stimpaks:2});x.s.explorers=[];
   x.context.shelterCampaignSchedule=()=>({departureResidents:[selected]});
   const other=x.choose();assert.ok(other);assert.notEqual(other.id,selected);
+});
+test('快速就业：41人名单与完整出发决策一致，不启动工程、写入训练用途或污染后续规划',()=>{
+  const fixture=JSON.parse(readFileSync(new URL('./arkengine-shelter-latest-maintenance.fixture.json',import.meta.url),'utf8'));
+  fixture.view.serverTime=1794388999553;
+  const state=fixture.view.state;
+  state.explorers=state.explorers.filter(entry=>entry.residentId!==13);
+  Object.assign(state.residents.find(person=>person.id===13),{hp:140,away:null});state.resources.stimpak--;
+  const {context,api,f}=setupPowerInvestment(source,fixture,'population');
+  context.shelterPopulationTarget=200;context.shelterLevelTarget=null;
+  const model=api.model(f.view),roles=structuredClone(context.shelterState.campaign.roles);
+  const development=context.shelterDevelopmentPlan;
+  context.shelterDevelopmentPlan=()=>assert.fail('不应为补岗展开建设规划');
+  api.schedule.cache={};
+  const shortlist=api.schedule(model,true);
+  assert.deepEqual(structuredClone(shortlist),{departureResidents:[21]});
+  assert.equal(api.schedule(model,true),shortlist);
+  assert.deepEqual(context.shelterState.campaign.roles,roles);
+  context.shelterDevelopmentPlan=development;
+  const complete=api.schedule(model);
+  assert.notEqual(complete,shortlist);assert.ok(complete.actions.length>0);
+  assert.deepEqual([...complete.departureResidents],[...shortlist.departureResidents]);
+  assert.equal(api.schedule(model,true),complete);
+  context.shelterCampaign={...context.shelterCampaign,explore:false};
+  assert.deepEqual([...api.schedule(model,true).departureResidents],[]);
 });
 test('fast employment: actual training does not reserve a future job, including expired historical records',()=>{
   const x=setup(),s=x.s;s.rooms.find(r=>r.id===4).width=1;

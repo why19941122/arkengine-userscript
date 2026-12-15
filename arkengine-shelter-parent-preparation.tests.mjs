@@ -38,10 +38,12 @@ export async function shelterParentPreparationTests({t,setupShelter,reloadShelte
     else assert.equal(await evaluate(`sm.calls.filter(call=>${action==='collect'?`call.type.startsWith('collect')`:`call.type==='stimpak'&&call.residentId===1`}).length`),1);
     assert.equal(await evaluate(pending),null);
   });
-  await t.test('发展提速：普通赛季档不抢首次送训，确认岗位后仍领原档',async()=>{
+  await t.test('发展提速：已达成的免费赛季档优先领取一次，同轮仍实际送训',async()=>{
     await setupShelter(scene(`sm.ui20261201=true;sm.view.state.season.points=60;`));
     await drive(`sm.calls.some(call=>call.type==='claim_season')&&sm.calls.some(call=>call.type==='assign'&&call.roomId===93)`,'train and collect',180);
-    const calls=await evaluate('sm.calls');assert.ok(calls.findIndex(call=>call.type==='assign'&&call.roomId===93)<calls.findIndex(call=>call.type==='claim_season'));
+    const calls=await evaluate('sm.calls');
+    assert.equal(calls.filter(call=>call.type==='claim_season').length,1);
+    assert.ok(calls.findIndex(call=>call.type==='claim_season')<calls.findIndex(call=>call.type==='assign'&&call.roomId===93));
   });
   const entryScene=(notice,quick)=>scene(`sm.quickAssign=${quick};sm.trainingEntryNotice=${JSON.stringify(notice)};
     const person=sm.view.state.residents.find(p=>p.id===4);person.id=327;person.name='周北辰';person.trainingByStat={end:1};
@@ -233,18 +235,21 @@ export async function shelterParentPreparationTests({t,setupShelter,reloadShelte
     assert.equal(await evaluate(`${state}.campaign.roles.some(r=>r.id===4)`),false,'unknown receipt cannot invent a confirmed role');
   });
 
-  await t.test('父母预培养浏览器：旧配置自动兼容，新开关保存关闭后刷新保持',async()=>{
+  await t.test('父母预培养浏览器：旧配置自动兼容，预培养固定开启但居民训练可独立关闭',async()=>{
     const panel=`document.getElementById('ark-auto-expedition').shadowRoot`;
     await setupShelter(scene(`const cfg=JSON.parse(localStorage.getItem('arkengine:auto-shelter:campaign:v1'));
       delete cfg.parentPreparation;localStorage.setItem('arkengine:auto-shelter:campaign:v1',JSON.stringify(cfg));
       localStorage.setItem('arkengine:auto-expedition:enabled:v1','false');`));
     await pulse(1000);
-    assert.equal(await evaluate(`${panel}.getElementById('shelter-campaign-parentPreparation').checked`),true);
+    const settings=`['parentPreparation','training'].map(key=>{const field=${panel}.getElementById('shelter-campaign-'+key);return [field.checked,field.disabled]})`;
+    assert.deepEqual(await evaluate(settings),[[true,true],[true,false]]);
     await evaluate(`${panel}.querySelector('[data-panel-section="shelter-campaign"]').open=true;`);
     await evaluate(`${panel}.getElementById('shelter-campaign-parentPreparation').checked=false;
+      ${panel}.getElementById('shelter-campaign-training').click();
       ${panel}.getElementById('shelter-campaign-save').click();`);
     await reloadShelter();await pulse(1000);
-    assert.equal(await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-shelter:campaign:v1')).parentPreparation`),false);
-    assert.equal(await evaluate(`${panel}.getElementById('shelter-campaign-parentPreparation').checked`),false);
+    const saved=await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-shelter:campaign:v1'))`);
+    assert.equal(saved.parentPreparation,true);assert.equal(saved.training,false);
+    assert.deepEqual(await evaluate(settings),[[true,true],[false,false]]);
   });
 }

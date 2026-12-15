@@ -57,7 +57,7 @@ const source = rawSource.replace('const logStore = createLogStore();', 'const lo
   .replace('function farmHint() {','$& if(window.sm?.confirmPanelCostMs&&document.querySelector("[role=alertdialog]")){clock+=sm.confirmPanelCostMs;sm.confirmPanelCalls=(sm.confirmPanelCalls||0)+1;}')
   .replace('function step() {','$& if(window.schedulerProbe)schedulerProbe.checks++;')
   .replace('function checkPage() {','$& if(window.cultivateProbe)cultivateProbe.checks++;')
-  .replace('function syncDialogAnimations() {','$& if(window.cultivateProbe)cultivateProbe.animations++;')
+  .replace('function syncDialogAnimations(allowed=true) {','$& if(window.cultivateProbe)cultivateProbe.animations++;')
   .replace('function updateDungeonHint() {','$& if(window.cultivateProbe)cultivateProbe.hints++;')
   .replace('function shelterCampaignPlan(m,cfg={},record={},target=14) {',
     'function shelterCampaignPlan(m,cfg={},record={},target=14) { if(typeof window!=="undefined"&&window.sm?.maintenanceCostMs&&cfg.maintenanceOnly){clock+=sm.maintenanceCostMs;sm.maintenanceCalls=(sm.maintenanceCalls||0)+1;}' +
@@ -165,13 +165,20 @@ const loginMarkup = `<!doctype html><meta charset="utf-8"><main>
 <form aria-label="备用账号登录"><input name="login"><input type="password" name="password"></form>
 </main><script>window.loginFixture=true;</script>`;
 
-// 五百余项顺序执行的完整验收已耗时约44分钟；整轮留60分钟，单步/CDP超时保持不变。
 test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查', { timeout: 3600000 }, async t => {
-  // Node 按父测试匹配名称时会包含全部子项；显式筛选用于修改后的定向复测。
-  if (process.env.ARKENGINE_TEST_PATTERN) {
-    const pattern = new RegExp(process.env.ARKENGINE_TEST_PATTERN);
+  const shard = process.env.ARKENGINE_TEST_SHARD;
+  const pattern = process.env.ARKENGINE_TEST_PATTERN && new RegExp(process.env.ARKENGINE_TEST_PATTERN);
+  let registered = 0, selected = 0;
+  if (shard !== undefined || pattern) {
+    const [index, count] = (shard ?? '1/1').split('/').map(Number);
+    assert.ok(shard === undefined || /^[1-9]\d*\/[1-9]\d*$/.test(shard) && Number.isSafeInteger(count) && index <= count,
+      'ARKENGINE_TEST_SHARD 应为从 1 开始的 分片号/总片数');
     const register = t.test.bind(t);
-    t.test = (name, run) => register(name, { skip: !pattern.test(name) }, run);
+    t.test = (name, run) => {
+      const include = registered++ % count === index - 1 && (!pattern || pattern.test(name));
+      if (include) selected++;
+      return register(name, { skip: !include }, run);
+    };
   }
   let expeditionRequests = 0;
   let diagnosticRequests = 0;
@@ -349,13 +356,26 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       assert.deepEqual(await clickLog(),[]);
       assert.equal(await status(),'已暂停');
       assert.equal(await evaluate(`sessionStorage.getItem('arkengine:auto-encounter:action:v1')`),null);
-      await evaluate(`window.dispatchEvent(new StorageEvent('storage',{key:'arkengine:auto-encounter:enabled:v1',newValue:'true'}));clock+=5000;window.dispatchEvent(new Event('focus'));`);
+      assert.equal(await evaluate(`window.dispatchEvent(new StorageEvent('storage',{key:'arkengine:auto-encounter:enabled:v1',newValue:'true'}));clock+=5000;window.dispatchEvent(new Event('focus'));
+        document.getElementById('ark-auto-expedition').shadowRoot.getElementById('cultivate-toggle').textContent`),'开启奇遇与秘境');
       await delay(200);
       assert.deepEqual(await clickLog(),[],'旧开启通知不能越过已保存的暂停');
       await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('cultivate-toggle').click();`);
       await until(async()=>(await status())?.includes('随机等待 2.0 秒'),'new delay after explicit resume');
       assert.deepEqual(await clickLog(),[]);
       await evaluate(`clock+=2000;window.dispatchEvent(new Event('focus'));`);
+      await expectClick(2);
+    });
+    await t.test('共享暂停延迟：恢复后收到旧暂停通知仍保持开启，过期倒计时不直接点击',async()=>{
+      await setup(`window.clock=10000;Date.now=()=>clock;choices(['修为 +1','修为 +2','修为 +3']);`);
+      await until(async()=>(await status())?.includes('随机等待'),'choice scheduled before delayed notification');
+      await evaluate(`clock=11000;window.dispatchEvent(new Event('focus'));`);
+      await until(async()=>(await status())?.includes('随机等待 1.0 秒'),'one second elapsed');
+      assert.equal(await evaluate(`clock=12000;window.dispatchEvent(new StorageEvent('storage',{key:'arkengine:auto-encounter:enabled:v1',newValue:'false'}));
+        window.dispatchEvent(new Event('focus'));document.getElementById('ark-auto-expedition').shadowRoot.getElementById('cultivate-toggle').textContent`),'暂停奇遇与秘境');
+      await until(async()=>(await status())?.includes('随机等待 2.0 秒'),'stale pause discards old queue only');
+      assert.deepEqual(await clickLog(),[]);
+      await evaluate(`clock=14000;window.dispatchEvent(new Event('focus'));`);
       await expectClick(2);
     });
     await t.test('等待期间奖励变化时重新比较，不点击旧的最高奖励', async () => {
@@ -368,17 +388,24 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       await evaluate(`clock = 14000; game.append(document.createElement('hr'));`);
       await expectClick(1);
     });
-    await t.test('等待期间重新冷却时不寻访，冷却缩短后按按钮继续', async () => {
+    await t.test('等待期间重新冷却时不寻访，冷却缩短仍等预约，到期后按新按钮重新计时', async () => {
       await setup(`window.clock = 10000; Date.now = () => clock; seek.disabled = false;
+        localStorage.setItem('arkengine:auto-farm:schedule:v1',JSON.stringify({nextAt:clock+3600000,expeditionAt:clock+2400000}));
         seek.textContent = '寻找奇遇'; seek.onclick = () => clicks.push('seek');`);
       await until(async () => (await status())?.includes('随机等待'), 'queued seek');
       await evaluate(`clock = 15000; seek.disabled = true; seek.textContent = '奇遇冷却 0:03';`);
-      await until(async () => (await status()) === '奇遇冷却 0:03', 'cancel seek on new cooldown');
+      const hint=`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('cultivate-status').textContent`;
+      await until(()=>evaluate(`${hint}.includes('北京时间 08:06:15 复查')`), 'cancel seek on new cooldown');
+      const appointment=`JSON.parse(localStorage.getItem('arkengine:auto-encounter:schedule:v1')).nextAt`;
+      assert.equal(await evaluate(appointment),375000);
       assert.deepEqual(await clickLog(), []);
-      await evaluate(`clock = 18000; seek.disabled = false; seek.textContent = '寻找奇遇';`);
-      await until(async () => (await status())?.includes('随机等待 2.0 秒'), 'short cooldown ends');
+      await evaluate(`clock = 374999; seek.disabled = false; seek.textContent = '寻找奇遇';window.dispatchEvent(new Event('focus'));`);
+      await delay(600);assert.equal(await evaluate(appointment),375000);
       assert.deepEqual(await clickLog(), []);
-      await evaluate(`clock = 20000; game.append(document.createElement('hr'));`);
+      await evaluate(`clock = 375000;window.dispatchEvent(new Event('focus'));`);
+      await until(async () => (await status())?.includes('随机等待 2.0 秒'), 'appointment requires a fresh delay');
+      assert.deepEqual(await clickLog(), []);
+      await evaluate(`clock = 377000; game.append(document.createElement('hr'));`);
       await expectClick('seek');
     });
 
@@ -404,13 +431,15 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         [['钻石 +5 · 修为 +200', '钻石 +5 · 修为 +100'], 0],
       ]) {
         await setup(`window.clock = 10000; Date.now = () => clock;
+          localStorage.setItem('arkengine:auto-farm:schedule:v1',JSON.stringify({nextAt:clock+3600000,expeditionAt:clock+2400000}));
           window.removeAfterChoice = true; choices(${JSON.stringify(rewards)});`);
         await until(async () => (await status())?.includes('随机等待 2.0 秒'), 'two choices queue with delay');
         assert.deepEqual(await clickLog(), []);
         await evaluate(`clock = 12000; game.append(document.createElement('hr'));`);
         await expectClick(expected);
         await evaluate(`clock = 14000; game.append(document.createElement('hr'));`);
-        await until(async () => (await status())?.includes('奇遇冷却'), 'two-choice encounter completes');
+        await until(()=>evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('cultivate-status').textContent.includes('奇遇已预约')`), 'two-choice encounter completes');
+        assert.equal(await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-encounter:schedule:v1')).nextAt`),374000);
         assert.deepEqual(await clickLog(), [expected]);
       }
     });
@@ -418,7 +447,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       await setup(`window.clock = 10000; Date.now = () => clock; choices(['修为 +100', '修为 +200']);`);
       await until(async () => (await status())?.includes('随机等待 2.0 秒'), 'two choices queued');
       await evaluate(`clock = 12000; choices(['修为 +100', '修为 +200', '钻石 +1']);`);
-      await until(async () => (await status())?.includes('随机等待 2.0 秒'), 'added choice resets delay');
+      await until(async () => (await status())?.includes('随机等待 2.0 秒后选择最高奖励：钻石 +1'), 'added choice resets delay');
       assert.deepEqual(await clickLog(), [], '不能在旧截止时间点击原来的最高修为');
       await evaluate(`clock = 14000; game.append(document.createElement('hr'));`);
       await expectClick(2);
@@ -742,7 +771,8 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       assert.equal(await expStatus(),'已暂停');
       assert.equal(await evaluate(`sessionStorage.getItem('arkengine:auto-expedition:pending:v1')`),original);
       assert.ok(await evaluate(`document.querySelector('#confirm-dispatch')`));
-      await evaluate(`window.dispatchEvent(new StorageEvent('storage',{key:'arkengine:auto-expedition:enabled:v1',newValue:'true'}));`);
+      assert.equal(await evaluate(`window.dispatchEvent(new StorageEvent('storage',{key:'arkengine:auto-expedition:enabled:v1',newValue:'true'}));
+        document.getElementById('ark-auto-expedition').shadowRoot.getElementById('toggle').textContent`),'开始全部自动操作');
       await pulse(10000);
       assert.deepEqual(await evaluate('model.calls'),[],'迟到的旧开启通知不能越过已保存的暂停');
       assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
@@ -853,9 +883,10 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         renderShelter();`);
       await evaluate(source);
     };
-    const reloadShelter = async () => {
+    const reloadShelter = async (elapsed=0) => {
       const state = await evaluate('({sm,clock})');
       await cdp.send('Page.reload', {},tab.sessionId);
+      state.clock+=elapsed;
       await restoreReloadedShelter(state);
     };
     const secondShelter=async(code='')=>{
@@ -1030,6 +1061,25 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         await cdp.send('Page.disable', {}, tab.sessionId);
       }
     });
+    await t.test('大世界农场：面板对照不改手选、不买果汁、不额外请求',async()=>{
+      await setupFarm(`addRuns(6);fm.stamina=22;
+        localStorage.setItem('arkengine:auto-farm:crop:v1','小麦');
+        const original=window.farmData;window.farmData=()=>{
+          const data=original();data.inventory.forEach(item=>item.quality='normal');
+          data.inventory.push({seedKey:'crop-0',quality:'fine',quantity:401},{seedKey:'crop-0',quality:'rare',quantity:66});
+          return data;
+        };`,'/farm');
+      await drive(`${farmCalls('plant')}.length===1&&fm.crops.length===12&&!fm.busy`,'world manual sow settled');
+      const text=await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('farm-world').textContent`);
+      assert.match(text,/库存优 401 \/ 稀 66.*2 天/);assert.match(text,/自然：/);assert.match(text,/可制 22 瓶/);
+      const panel=`document.getElementById('ark-auto-expedition').shadowRoot`;
+      await evaluate(`${panel}.getElementById('shelter-order-meds').value=8;${panel}.getElementById('shelter-order-details').open=true`);
+      await drive(`${panel}.getElementById('shelter-order-plan').textContent.includes('优 401 / 稀 66')`,'farm stock for orders');
+      assert.match(await evaluate(`${panel}.getElementById('shelter-order-plan').textContent`),/先留 24 稀有.*\n.*优 401 \/ 稀 66，缺 0 稀有、0 优质及以上。\n现有原料已够，不必专为此单喝果汁/);
+      assert.equal(await evaluate('fm.reads'),1);assert.equal(await evaluate('fm.stamina'),10);
+      assert.equal(await evaluate(`${farmCalls('plant')}[0].name`),'小麦');
+      assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-farm:crop:v1')`),'小麦');
+    });
     await t.test('农场：先派巡逻，同页种满12块，留种后最优选蓝莓并返回远征', async () => {
       await setupFarm();
       await drive(`fm.crops.length===12 && location.pathname==='/activities/expedition'`, 'farm first round');
@@ -1037,7 +1087,8 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       assert.deepEqual(await evaluate(`${farmCalls('plant')}.map(c=>[c.name,c.count])`),[['蓝莓',12]]);
       assert.equal(await evaluate('fm.stamina'),88);
       assert.equal(await evaluate('fm.reads'),1);
-      assert.match(await evaluate(`${farmState}.selection`),/蓝莓.*508\.4/);
+      assert.match(await evaluate(`${farmState}.selection`),/蓝莓.*541\.8/);
+      assert.match(await evaluate(`${farmState}.selection`),/全场同种每轮可售 156 份.*成熟时间约 288 分钟.*代币\/小时/);
       assert.equal(await evaluate(`${farmState}.nextAt`),await evaluate('fm.crops[0].at+2000'));
       assert.equal(await evaluate(`fm.calls.some(c=>['pin','upgrade'].includes(c.type))`),false);
       const travel=await evaluate(`${farmCalls('navigate')}.length`);
@@ -1058,7 +1109,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       assert.equal(await evaluate('fm.reads'),2);
     });
     await t.test('农场：读取精确售价并考虑体力瓶颈，不能按最快成熟或基准价选', async () => {
-      await setupFarm(`addRuns(6);fm.prices[6]=22.795;fm.prices[7]=16.631;`);
+      await setupFarm(`addRuns(6);fm.prices[6]=24.020;fm.prices[7]=16.631;`);
       await drive(`${farmCalls('plant')}.length===1`,'precision crop choice');
       // 四舍五入到图鉴一位小数时会误选南瓜；精确比较应选蓝莓。
       assert.equal(await evaluate(`${farmCalls('plant')}[0].name`),'蓝莓');
@@ -1087,7 +1138,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       await drive(`fm.crops.length===12&&location.pathname==='/activities/expedition'`,'new crops ranked with existing crops');
       assert.deepEqual(await evaluate(`${farmCalls('plant')}.map(c=>[c.name,c.count])`),[['测试新作物丙',12]]);
       assert.deepEqual(await evaluate(`[...${farmCropSelect}.options].slice(1).map(option=>option.value)`),await evaluate('fc.map(c=>c.name)'));
-      assert.match(await evaluate(`${farmState}.selection`),/测试新作物丙.*5760\.0/);
+      assert.match(await evaluate(`${farmState}.selection`),/测试新作物丙.*6000\.0/);
       assert.equal(await evaluate('fm.reads'),1);
       await evaluate(`clock=${farmState}.nextAt;fm.stamina=100;fm.prices[32]=200;renderExp();`);
       await drive(`${farmCalls('plant')}.length===2&&location.pathname==='/activities/expedition'`,'latest prices change new crop winner');
@@ -1304,7 +1355,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         else await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('${stop==='farm'?'farm-toggle':'toggle'}').click();`);
         await pulse();
         const before=await evaluate(`localStorage.getItem('arkengine:auto-farm:schedule:v1')`);
-        assert.equal(await evaluate('readSignal.aborted'),true);
+        await until(()=>evaluate('readSignal.aborted'),'late farm read aborted on '+stop);
         await evaluate('fm.stamina=46;finishRead();');await pulse(10000);
         assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-farm:schedule:v1')`),before);
         assert.equal(await evaluate(farmCalls('plant')+'.length'),0);
@@ -1347,7 +1398,8 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       assert.ok(await evaluate(`sessionStorage.getItem('expedition:77:manual')`));
       assert.equal(await evaluate(`sessionStorage.getItem('arkengine:auto-farm:stamina-sync:v1')`),null);
       assert.equal(await evaluate(farmCalls('plant')+'.length'),0);
-      assert.match(await expStatus(),/原操作核对/);
+      await until(async()=>/原操作核对/.test(await expStatus()),'pending operation guards stamina refresh');
+      assert.equal(await evaluate(`sessionStorage.getItem('arkengine:auto-farm:stamina-sync:v1')`),null);
     });
     await t.test('农场体力：旧版还等15分钟，显示足够时提前检查且不影响成熟预约', async () => {
       await setupFarm(`addRuns(6);fm.stamina=12;fm.headerStamina=12;${oldStaminaWait}`);
@@ -1473,7 +1525,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         if(leave)await evaluate(`navFarm('/profile')`);
         else await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('toggle').click()`);
         await pulse();
-        assert.equal(await evaluate('readSignal.aborted'),true);
+        assert.equal(await evaluate('readSignal.aborted'),true,leave?'离开农场应中断读取':'总暂停应中断读取');
         const before=await evaluate(`localStorage.getItem('arkengine:auto-farm:schedule:v1')`);
         await evaluate('finishRead()');
         await pulse(10000);
@@ -1481,6 +1533,25 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         assert.equal(await evaluate(`${farmCalls('plant')}.length`),0);
         assert.equal(await evaluate('fm.reads'),1);
       }
+    });
+
+    await t.test('只读恢复：同一轮离开又返回农场，旧行情不能替代新读取', async () => {
+      await setupFarm(`addRuns(6);window.farmReads=[];
+        const originalFetch=window.fetch;
+        window.fetch=(url,options)=>url!=='/api/farm'?originalFetch(url,options):new Promise(resolve=>{
+          const data=farmData();farmReads.push({signal:options.signal,finish:()=>resolve(new Response(JSON.stringify(data)))});
+        });`, '/farm');
+      await drive('farmReads.length===1','first farm quote',20);
+      await evaluate(`navFarm('/profile');fm.prices[6]=40;fm.prices[7]=10;navFarm('/farm');farmReads[0].finish();`);
+      await drive('farmReads.length===2','new quote after immediate return',20);
+      assert.deepEqual(await evaluate(`farmReads.map(read=>read.signal.aborted)`),[true,false]);
+      await pulse(3000);
+      assert.equal(await evaluate(`${farmCalls('plant')}.length`),0);
+      assert.equal(await evaluate(`document.getElementById('all-plots').getAttribute('aria-pressed')`),'false');
+      await evaluate(`farmReads[1].finish()`);
+      await drive(`${farmCalls('plant')}.length===1&&location.pathname==='/activities/expedition'`,'only fresh quote permits planting',50);
+      assert.deepEqual(await evaluate(`${farmCalls('plant')}.map(call=>call.name)`),['南瓜']);
+      assert.equal(await evaluate('farmReads.length'),2);
     });
 
     await t.test('农场体力：顶部和农场都残留12但接口只有8时预约等待，不种植或关闭农场', async () => {
@@ -1544,11 +1615,23 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       for(const code of ['fm.requestError=true;','fc.forEach(c=>fm.inventory[c.key]=0);']) {
         await setupFarm(`addRuns(6);${code}`);
         await drive(code==='fm.requestError=true;'?`${farmState}?.readDeferred===true&&location.pathname==='/activities/expedition'`:
-          `localStorage.getItem('arkengine:auto-farm:enabled:v1')==='false'`,'farm stops current planting on missing data');
+          `${farmState}?.nextAt>clock&&location.pathname==='/activities/expedition'`,'farm stops current planting on missing data');
         assert.deepEqual(await evaluate(farmCalls('plant')),[]);
+        assert.notEqual(await evaluate(`localStorage.getItem('arkengine:auto-farm:enabled:v1')`),'false');
         if(code==='fm.requestError=true;'){
           assert.equal(await evaluate('fm.reads'),3);
-          assert.notEqual(await evaluate(`localStorage.getItem('arkengine:auto-farm:enabled:v1')`),'false');
+        }else{
+          assert.match(await evaluate(`${farmState}.note`),/没有足够免费存货/);
+          const wait=await evaluate(`${farmState}.nextAt-clock`);
+          assert.ok(wait>=29*60000&&wait<=30*60000);
+          const reads=await evaluate('fm.reads');
+          await pulse(wait-1000);
+          assert.equal(await evaluate('fm.reads'),reads);
+          assert.deepEqual(await evaluate(farmCalls('plant')),[]);
+          await evaluate(`fm.inventory['crop-6']=12;`);await pulse(1000);
+          await drive(`${farmCalls('plant')}.length===1`,'free seeds restored at next visit');
+          assert.equal(await evaluate(`${farmCalls('plant')}[0].name`),'蓝莓');
+          assert.equal(await evaluate('fm.seedPurchases||0'),0);
         }
       }
     });
@@ -2208,7 +2291,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       } finally { await cdp.send('Target.closeTarget',{targetId:cultivate.targetId}); }
     });
 
-    await dialogRecoveryTests({t,setupDungeon,setupFarm,setupExp,evaluate,drive,pulse,trustedStaffKey});
+    await dialogRecoveryTests({t,setupDungeon,setupFarm,setupExp,evaluate,drive,pulse,until,trustedStaffKey});
 
 
 
@@ -2225,6 +2308,8 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
 
     await t.test('代币统计：奇遇按到账记录修为钻石代币，识别千位小数万亿且不猜未知金额', async () => {
       await setup(`window.clock=Date.parse('2026-10-10T10:00:00+08:00');Date.now=()=>clock;
+        localStorage.setItem('arkengine:auto-farm:enabled:v1','false');
+        localStorage.setItem('arkengine:auto-farm:schedule:v1',JSON.stringify({nextAt:0,note:'等待归来',expeditionAt:clock+7200000}));
         window.removeAfterChoice=true;
         window.claimReward=text=>{
           choices(['修为 +1 · 代币 +99999','钻石 +2 · 代币 +1']);
@@ -2258,6 +2343,8 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       assert.equal(await evaluate(`${logBucket('expedition')}.counts['expedition-reward']`),3);
       await pulse(60000);
       assert.equal(await evaluate(`${logBucket('expedition')}.totals['代币']`),16250);
+      assert.equal(await evaluate(`${logBucket('expedition')}.totals['远征代币']`),16250);
+      assert.match(await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('log-income-details').textContent`),/远征及里程碑 16250/);
     });
     await t.test('代币统计：农场暂停自动操作后手动成交仍记收入，报价与旧提示不计账', async () => {
       await setupFarm(`localStorage.setItem('arkengine:auto-expedition:enabled:v1','false');fm.tab='market';fm.message='卖出成功，实际获得 9000 代币';`,'/farm');
@@ -2275,8 +2362,13 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         await drive(`${logBucket('expedition')}?.totals['代币']===${count*123.5}`,'actual farm sale tokens');
       }
       assert.equal(await evaluate(`${logBucket('expedition')}.counts['farm-sale-reward']`),2);
+      assert.equal(await evaluate(`${logBucket('expedition')}.totals['农场卖出代币']`),247);
+      assert.match(await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('log-income-details').textContent`),/农场手动卖出 247/);
       await evaluate(`fm.saleMessage='报价已过期，请重新报价';fm.saleError=true;openSale();document.querySelectorAll('[role="dialog"] button')[1].click();`);
       await pulse(5000);
+      await evaluate(`clock+=120001;fm.error=false;fm.message='卖出成功，实际获得 888 代币';renderFarm();`);
+      await pulse(1000);
+      assert.equal(await evaluate('fm.reads'),0);
       assert.equal(await evaluate(`${logBucket('expedition')}.totals['代币']`),247);
       assert.equal(await evaluate(`${farmCalls('plant')}.length`),0);
       assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
@@ -2304,6 +2396,8 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
     });
     await t.test('夜间回归：日志只累计新到账回执，相同奖励两次仍分别入账', async () => {
       await setup(`window.clock=Date.parse('2026-10-10T10:00:00+08:00');Date.now=()=>clock;
+        localStorage.setItem('arkengine:auto-farm:enabled:v1','false');
+        localStorage.setItem('arkengine:auto-farm:schedule:v1',JSON.stringify({nextAt:0,note:'等待归来',expeditionAt:clock+7200000}));
         notice('奇遇奖励已入账：钻石 +2');
         window.prepareReward=()=>{
           window.removeAfterChoice=true;choices(['修为 +1','钻石 +2']);
@@ -2671,7 +2765,9 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       assert.equal(calls.some(c => ['retreat','preview'].includes(c[0])), false);
       const state = await evaluate(dungeonState);
       const completion = await evaluate(`Number(dm.recent.split('完成于 ')[1])`);
-      assert.equal(state.nextAt, completion + 40 * 60000 + 2000, '确认服务端完成后抽取40分钟间隔');
+      const confirmedAt=await evaluate(`${logBucket()}.events.find(event=>event.type==='dungeon-complete').at`);
+      assert.ok(confirmedAt>=completion+1500&&confirmedAt<=completion+5000,'末次点击冷却结束后及时确认通关');
+      assert.equal(state.nextAt, confirmedAt + 40 * 60000, '确认服务端完成后抽取40分钟间隔');
       assert.equal(state.run, null);
       await evaluate(`clock = ${state.nextAt - 1}; dm.encounter=true; renderDun();`);
       await drive(`dm.calls.filter(c=>c[0]==='encounter').length === 2`, 'encounters continue between runs');
@@ -3311,7 +3407,9 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         if(stop==='manual') await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('toggle').click();`);
         else await evaluate(`fm.error=true;fm.message='401 登录失效';renderFarm();`);
         await pulse(1000);
-        assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
+        await until(()=>evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')==='false'`),'farm stop recorded: '+stop);
+        assert.equal(await evaluate(farmCalls('plant')+'.length'),0);
+        if(stop==='account')assert.ok(await evaluate(`localStorage.getItem('arkengine:auto:account-stop:v1')`));
         await evaluate(`fm.error=false;fm.message='';window.renderFarm=renderCurrent;renderFarm();`);
         await pulse(3600000);
         assert.equal(await evaluate(farmCalls('plant')+'.length'),0);
@@ -3524,7 +3622,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
     });
 
     await t.test('远征区域定位：隐藏旧队数不遮挡当前输入框，当前禁用时仍等待', async () => {
-      await setupExp(`model.maxTeams=1;window.disableCount=true;
+      await setupExp(`model.route='深渊远征';model.maxTeams=1;window.disableCount=true;
         const renderCurrent=renderExp;window.renderExp=()=>{
           renderCurrent();const real=document.querySelector('#auto');
           real.querySelector('input[type="number"]').disabled=disableCount;
@@ -3598,7 +3696,9 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       await setupExp(`model.maxTeams=1;window.hideForm=true;
         const renderCurrent=renderExp;window.renderExp=()=>{renderCurrent();document.querySelector('#auto').hidden=hideForm;};
         sessionStorage.setItem('arkengine:auto-expedition:idle:v1',JSON.stringify({at:clock-301000,since:clock-395000,reloaded:true,reason:'派遣队数输入框不可用'}));`);
-      await until(async()=>(await expStatus())?.includes('一次刷新后仍无进展'),'actual hidden form pauses');
+      await drive(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')==='false'`,'actual hidden form pauses',10);
+      assert.match(await expStatus(),/一次刷新后仍无进展/);
+      assert.equal(await evaluate('model.route'),'边境巡逻','派遣表单不可见时不能提前改选路线');
       assert.deepEqual(await evaluate('model.calls'),[]);
       await evaluate('hideForm=false;renderExp();');await pulse(5000);
       assert.deepEqual(await evaluate('model.calls'),[],'恢复布局不能自动解除暂停');
@@ -3642,6 +3742,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       ]) {
         await evaluate(`{const routes=document.querySelector('#routes');${change}}`);
         await pulse(1000);
+        await until(()=>evaluate(`${blocked}.at(-1)?.data.button.blockers.some(blocker=>blocker.kind==='${kind}')`),'layout evidence '+kind);
         const event=await evaluate(`${blocked}.at(-1)`);
         assert.ok(event.data.button.blockers.some(b=>b.kind===kind),kind);
         assert.equal(event.data.blockedSince,initial.data.blockedSince,'变化不重置阻塞起点');
@@ -3652,7 +3753,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       await evaluate(`document.querySelector('#routes').style.display='';
         document.querySelectorAll('#routes button').forEach(b=>b.disabled=true);`);
       await pulse(1000);
-      assert.equal(await evaluate(`${blocked}.at(-1).data.button.disabled`),true);
+      await until(()=>evaluate(`${blocked}.at(-1).data.button.disabled===true`),'disabled button evidence');
       const count=await evaluate(`${blocked}.length`);
       await pulse(1000);
       assert.equal(await evaluate(`${blocked}.length`),count);
@@ -3800,7 +3901,9 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       assert.deepEqual(await clickLog(), ['recover']);
       assert.equal(await evaluate(`JSON.parse(sessionStorage.getItem('cultivation:operation:fixture')).idempotencyKey`), 'test-key');
       assert.equal(await evaluate(`localStorage.getItem('arkengine:auto:account-stop:v1')`), null, '普通故障不升级为账号异常');
-      await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('toggle').click()`);
+      assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-encounter:enabled:v1')`),'false');
+      assert.notEqual(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
+      await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('cultivate-toggle').click()`);
       await drive(`clicks.length===2`, 'manual encounter resume');
     });
 
@@ -4149,6 +4252,13 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       assert.equal(await evaluate('model.calls.length'),0);
       await pulse(2000);
       assert.match(await expStatus(),/随机等待/);
+      await evaluate(`window.dispatchEvent(new Event('offline'));window.dispatchEvent(new Event('online'));`);
+      await pulse(1000);
+      assert.match(await expStatus(),/等待队伍状态稳定/);
+      assert.equal(await evaluate('model.calls.length'),0);
+      await pulse(2000);
+      assert.match(await expStatus(),/随机等待/);
+      assert.equal(await evaluate(`${claimJournal}.retries`),0);
       await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('toggle').click()`);
       await pulse(10000);
       assert.equal(await evaluate('model.calls.length'),0);
@@ -4447,6 +4557,10 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         assert.equal(await evaluate(`document.getElementById('ark-auto-expedition').hidden`), false);
       } finally { await cdp.send('Target.closeTarget', { targetId: cultivate.targetId }); }
     });
+    if (shard !== undefined || pattern) {
+      t.diagnostic(`浏览器场景：分片 ${shard ?? '1/1'}，选中 ${selected}，共注册 ${registered}`);
+      assert.ok(selected > 0, '当前分片或正则未选中任何浏览器场景');
+    }
   } finally {
     try {
       if (runtime) {

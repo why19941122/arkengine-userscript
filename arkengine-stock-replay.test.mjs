@@ -69,6 +69,9 @@ test('股市观察时序：合并快照只从双方资料可见后使用，新�
     at:start+1200,reading,part:0,totalParts:1,settings:{observeOnly:false},snapshot:sample.view}};
   const [restored]=stockSnapshotsFromLog({events:[event]});assert.equal(restored.at,start+1200);
   assert.deepEqual(restored.sourceObservation,{id:'read-3',version:2,reading});assert.equal(restored.sourceVersion,'candidate');
+  const background={...reading,phase:'background'};
+  const [patrol]=stockSnapshotsFromLog({events:[{...event,data:{...event.data,reading:background}}]});
+  assert.deepEqual(patrol.sourceObservation,{id:'read-3',version:2,reading:background});
   for(const change of [{at:start},{reading:{...reading,freshnessAt:start+1000}},
     {reading:{...reading,generation:0}},{reading:{...reading,phase:'invented'}},{observationVersion:3},{observationVersion:null},
     {reading:null},{observationId:null}])

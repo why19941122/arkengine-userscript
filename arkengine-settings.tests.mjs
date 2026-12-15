@@ -69,20 +69,21 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
   });
   await t.test('推荐预设：首次避难所配齐生产人口养成与建设，刷新保留且不越过总暂停',async()=>{
     await setupShelter(`${paused}localStorage.removeItem('arkengine:auto-shelter:enabled:v1');localStorage.removeItem('arkengine:auto-shelter:population:v1');`);
-    assert.equal(await evaluate(`${panel}.getElementById('shelter-population').value`),'30');
+    assert.equal(await evaluate(`${panel}.getElementById('shelter-population').value`),'200');
     await click('shelter-preset');await pulse(10000);
     assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:staff:v1')`),'population');
-    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population:v1')`),'30');
+    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population:v1')`),'200');
     for(const key of ['enabled','gear','optimize','explore-claim'])assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:${key}:v1')`),'true');
     const c=await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-shelter:campaign:v1'))`);
-    for(const key of ['explore','quests','training','medical','radio','combatGear'])assert.equal(c[key],true);
+    for(const key of ['explore','quests','training','medical','combatGear','defense'])assert.equal(c[key],true,key);
+    assert.equal(c.radio,false);assert.equal(c.caravanDaily,false);
     assert.equal(c.sodaEfficiency,true);
-    assert.deepEqual(await evaluate(construction),{build:true,upgrade:true,dig:true,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0});
+    assert.deepEqual(await evaluate(construction),{build:true,upgrade:true,dig:true,worldGrowth:true,worldClaims:true,worldStaff:true,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0});
     assert.deepEqual(await evaluate('sm.calls'),[]);
     await reloadShelter();assert.equal(await evaluate(`${construction}.scrapLimit`),10000);
     assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
   });
-  await t.test('推荐预设：保留更高的自定义人口、探险数字与建设账本，应用后统一开启项目',async()=>{
+  await t.test('推荐预设：固定200人口并保留自定义探险数字与建设账本，重复应用不清账',async()=>{
     const budgets={build:false,upgrade:false,dig:false,scrapLimit:5000,partsLimit:45,scrapReserve:240,partsReserve:10};
     const entries=[{id:'original-construction',at:1,scrap:300,parts:15}];
     await setupShelter(`${paused}localStorage.setItem('arkengine:auto-shelter:population:v1','44');
@@ -90,21 +91,24 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
       localStorage.setItem('arkengine:auto-shelter:campaign:v1',JSON.stringify(${JSON.stringify(campaign)}));
       localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'fixture',constructionLedger:${JSON.stringify(entries)}}));`);
     await click('shelter-preset');await click('shelter-preset');
-    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population:v1')`),'44');
-    assert.deepEqual(await evaluate(construction),{...budgets,budgetMode:'daily',build:true,upgrade:true,dig:true});
+    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population:v1')`),'200');
+    assert.deepEqual(await evaluate(construction),{...budgets,budgetMode:'daily',build:true,upgrade:true,dig:true,worldGrowth:true,worldClaims:true,worldStaff:true});
     assert.deepEqual(await evaluate(`${state}.constructionLedger`),entries);
     const c=await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-shelter:campaign:v1'))`);
     for(const key of ['tier','hours','stimpaks','reserve','chance','attempts','trainTarget'])assert.equal(c[key],campaign[key]);
   });
-  await t.test('人口阶段推荐：保存的14或28不会自行变化，明确应用后改为30并跨刷新保留',async()=>{
+  await t.test('人口阶段推荐：旧值14或28不自动改写，面板固定200，明确应用后保存并跨刷新保留',async()=>{
     for(const previous of [14,28]){
       await setupShelter(`${paused}localStorage.setItem('arkengine:auto-shelter:population:v1','${previous}');`);
-      assert.equal(await evaluate(`${panel}.getElementById('shelter-population').value`),String(previous));
-      assert.match(await evaluate(`${panel}.getElementById('shelter-preset-summary').textContent`),/人口阶段目标 30.*开启持续分阶段增长.*床位、成年口粮和岗位逐批准备/);
+      assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population:v1')`),String(previous));
+      assert.equal(await evaluate(`${panel}.getElementById('shelter-population').value`),'200');
+      assert.equal(await evaluate(`${panel}.getElementById('shelter-population').disabled`),true);
+      assert.match(await evaluate(`${panel}.getElementById('shelter-preset-summary').textContent`),/人口目标固定200人.*按床位和实际供给安排生育.*关闭主动广播/);
       await click('shelter-preset');await pulse(10000);
-      assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population:v1')`),'30');
+      assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population:v1')`),'200');
+      assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population-continuous:v1')`),'false');
       assert.deepEqual(await evaluate('sm.calls'),[],'the preset must still respect the paused main switch');
-      await reloadShelter();assert.equal(await evaluate(`${panel}.getElementById('shelter-population').value`),'30');
+      await reloadShelter();assert.equal(await evaluate(`${panel}.getElementById('shelter-population').value`),'200');
     }
   });
   await t.test('推荐预设：避难所开启后实际执行综合发展，未填写数字也能派出探险',async()=>{
@@ -290,6 +294,12 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
       assert.match(await evaluate(`${panel}.getElementById('log-summary').textContent`),/避难所：汽水 2\n修仙：钻石 9 · 代币 20\n股市：已实现盈亏 -5 代币\n远征\/农场：钻石 0 · 代币 20/);
       assert.equal(await evaluate(`${panel}.querySelector('[data-panel-section="settings"]').open`),false);
       assert.equal(await evaluate(`${panel}.querySelectorAll('#log-summary').length`),1);
+      const summary=`${panel}.getElementById('log-summary')`,breakdown=`${panel}.getElementById('log-income-details')`;
+      assert.equal(await evaluate(`${summary}.open`),false);
+      await evaluate(`${summary}.querySelector('summary').click()`);
+      assert.equal(await evaluate(`${breakdown}.checkVisibility()`),true);
+      assert.match(await evaluate(`${breakdown}.textContent`),/修为 300[\s\S]*已核对实现盈亏 -5[\s\S]*股市返还合计 80/);
+      await evaluate(`${summary}.querySelector('summary').click()`);
       assert.equal(await evaluate(`${panel}.getElementById('cultivate-log-summary')`),null);
       assert.equal(await evaluate(`${panel}.getElementById('stock-trade-limit').checkVisibility()`),false);
       for(const [width,height] of [[375,667],[1280,900],[667,375]]){
@@ -320,6 +330,7 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
       await reloadStock();await until(()=>evaluate(`${panel}.getElementById('log-summary').textContent.includes('修仙：钻石 9 · 代币 20')`),'merged income survives reload');
       await evaluate(`clock=Date.parse('2026-10-11T00:01:00+08:00');window.dispatchEvent(new Event('focus'));`);
       await until(()=>evaluate(`${panel}.getElementById('log-summary').textContent.includes('修仙：钻石 0 · 代币 0')`),'merged income resets on new day');
+      assert.doesNotMatch(await evaluate(`${breakdown}.textContent`),/修为 300|股市返还合计 80/);
     } finally {await viewport({width:1280,height:900,deviceScaleFactor:1,mobile:false});}
   });
 }

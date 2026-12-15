@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-export async function dialogRecoveryTests({t,setupDungeon,setupFarm,setupExp,evaluate,drive,pulse,trustedStaffKey}){
+export async function dialogRecoveryTests({t,setupDungeon,setupFarm,setupExp,evaluate,drive,pulse,until,trustedStaffKey}){
   const noDialog=`!document.querySelector('[role="dialog"],[role="alertdialog"]')`;
   await t.test('跨玩法弹窗恢复：秘境入场及扫荡说明变化后取消，不买票也不保留虚假进度',async()=>{
     for(const sweep of [false,true]){
@@ -75,18 +75,24 @@ export async function dialogRecoveryTests({t,setupDungeon,setupFarm,setupExp,eva
     });
     await t.test(`跨玩法弹窗恢复：${f.name}关闭首击无效只补一次，无法关闭时按归属恢复`,async()=>{
       for(const mode of ['second','never','missing']){
-        await f.setup(`window.closeTimes=[];`+wrap(f,`d.querySelector('h2').textContent='变更后的窗口';
+        const recordExit=f.name==='秘境'&&mode!=='second'?`window.addEventListener('pagehide',()=>sessionStorage.setItem('dungeon-close-exit',JSON.stringify({
+          calls:${f.calls},times:closeTimes,pending:sessionStorage.getItem('${f.journal}'),at:clock,
+          nextAt:JSON.parse(localStorage.getItem('arkengine:auto-dungeon:state:v1')).nextAt
+        })),{once:true});`:'';
+        await f.setup(`window.closeTimes=[];${recordExit}`+wrap(f,`d.querySelector('h2').textContent='变更后的窗口';
           ${f.name==='秘境'?`d.querySelector('div').textContent='变更后的费用';`:''}
           const close=[...d.querySelectorAll('button')].find(b=>/^(取消|关闭)$/.test(b.textContent));const original=close.onclick;
           ${mode==='missing'?`close.remove();`:`close.onclick=()=>{closeTimes.push(clock);${mode==='second'?`if(closeTimes.length===2)original();`:''}};`}`));
         await drive(`!!${dialog}`,`${f.name} open`);
-        if(f.name==='秘境')await evaluate(`window.addEventListener('pagehide',()=>sessionStorage.setItem('dungeon-close-exit',JSON.stringify({calls:${f.calls},times:closeTimes,pending:sessionStorage.getItem('${f.journal}')})));`);
         if(mode==='second'){
           await drive(`${noDialog}&&location.pathname==='${f.back}'`,`${f.name} second cancellation succeeds`);
           const times=await evaluate('closeTimes');assert.equal(times.length,2);assert.ok(times[1]-times[0]>=5000);
         }else if(f.name==='秘境'){
-          await drive(`!!sessionStorage.getItem('dungeon-close-exit')`,'owned unsent dungeon returns safely');
+          await drive(mode==='never'?'closeTimes.length===2':`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('cultivate-status').textContent.includes('等待原生取消')`,'owned dungeon cancellation blocked');
+          await pulse(mode==='never'?5000:15000);
+          await until(()=>evaluate(`location.pathname==='${f.back}'&&!!sessionStorage.getItem('dungeon-close-exit')`),'owned unsent dungeon returns safely');
           const proof=await evaluate(`JSON.parse(sessionStorage.getItem('dungeon-close-exit'))`);
+          assert.ok(proof,mode);assert.equal(proof.nextAt,proof.at+300000);
           assert.equal(proof.times.length,mode==='never'?2:0);assert.equal(proof.calls,0);assert.equal(JSON.parse(proof.pending),null);
           assert.notEqual(await evaluate(`localStorage.getItem('${f.enabled}')`),'false');continue;
         }else{

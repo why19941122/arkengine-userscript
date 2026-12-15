@@ -1,4 +1,4 @@
-import {campaignView,fourExplorerView} from './arkengine-shelter-campaign.fixture.mjs';
+import {campaignView,fourExplorerView,worldGrowthView} from './arkengine-shelter-campaign.fixture.mjs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {readFileSync} from 'node:fs';
@@ -10,7 +10,10 @@ const code=source.slice(source.indexOf('  function shelterWorkerRate('),source.i
 const actions=source.slice(source.indexOf('  function shelterRequestAction('),source.indexOf('  function shelterSubmit('));
 const api=vm.runInNewContext(`${declarations}\n${code}\n${actions}\n({model:shelterModel,plan:shelterCampaignPlan,development:shelterDevelopmentPlan,combat:shelterCombat,
   growth:shelterQuestGrowth,value:shelterQuestValue,better:shelterQuestBetter,guard:shelterGuardPlan,defense:shelterDefensePlan,
-  adopt:shelterAdoptTrip,
+  adopt:shelterAdoptTrip,worldScout:shelterWorldExplorePlan,tripDelay:shelterWorldTripDelay,slots:shelterExploreSlots,
+  order:shelterSodaOffer,trade:shelterSodaTrade,reserves:shelterReserves,policy:shelterConstructionPolicy,
+  expedition:shelterWorldExpedition,permille:shelterSodaPermille,wait:shelterOvernightWait,region:shelterScoutRegion,
+  sample:shelterScoutSample,history:shelterScoutLedger,validHistory:validShelterScoutHistory,
   efficiency:shelterExploreEfficiency,chance:shelterQuestChance,loadout:shelterCombatLoadout,departure:shelterDepartureLoadout,transfer:shelterWeaponTransferAllowed,defaults:campaignDefaults,proof:shelterCampaignProof,confirmed:shelterCampaignConfirmed,valid:validCampaignPending,record:validCampaignRecord,action:shelterRequestAction,matches:shelterActionMatches,
   income:shelterIncomeReward,manualIncome:shelterManualIncomePending,sodaProof:shelterSodaProof,sodaReceipt:shelterSodaReceipt,sodaQuota:shelterSodaQuota,sodaLedger:shelterSodaLedger,sodaValid:validShelterSodaReceipts})`,{
   objectState:x=>x!==null&&typeof x==='object'&&!Array.isArray(x),shelterResources:{power:'电力',food:'食物',water:'净水',scrap:'废料',parts:'零件',stimpak:'治疗针'}});
@@ -238,6 +241,18 @@ test('出发前留守：主力不能带走过半力量武器指标，但可改�
   assert.notEqual(trip.id,5);assert.ok(!p.actions.some(a=>a.role==='defense'));
   assert.match(p.notes.join(' '),/留守/);assert.equal(v.state.residents[4].roomId,null);
 });
+test('探险轮换：留守卡住高收益人选时，选达标的未满级替补而非满级者',()=>{
+  const view=guardedView(),{state}=view;
+  state.items[0].damage=[4,4];
+  Object.assign(state.residents[3],{xp:7203,hp:394});
+  Object.assign(state.residents[4],{xp:6912,hp:388});state.residents[4].stats.int=10;
+  Object.assign(state.residents[5],{xp:6912,hp:388});state.residents[5].stats.int=1;
+  const plan=guardPowerPercent=>run(view,{development:true,optimize:true,explore:true,defense:true,guardPowerPercent});
+  const trip=percent=>plan(percent).actions.find(action=>action.kind==='explore-start');
+  assert.equal(trip(50)?.id,5);
+  assert.equal(trip(75)?.id,6);assert.ok(trip(75).growth);assert.match(plan(75).notes.join(' '),/部分外出候选/);
+  assert.equal(trip(100),undefined);
+});
 test('出发前留守：未满15不套掠夺者门槛，待产计入门槛且人工关闭防守尊重设置',()=>{
   const v=guardedView();v.state.residents.pop();
   assert.equal(run(v,{explore:true,defense:true}).actions.find(a=>a.kind==='explore-start').id,5);
@@ -304,6 +319,196 @@ test('汽水额度账本：刷新重放只计一次，损坏记录拒绝，7日�
   assert.equal(api.sodaValid([...saved,...saved]),false);
   for(const change of [{amount:-1},{amount:1.2},{at:NaN},{vaultNo:0},{operation:''}])assert.equal(api.sodaValid([{...receipt,...change}]),false);
   assert.throws(()=>api.sodaLedger([{...receipt,amount:-1}],receipt,now));
+});
+const supply={slot:8,difficulty:3,delivered:false,scrap:2880,parts:50,supplies:{itemTier:6,boundSoda:1},canChooseSupplies:true};
+test('三星商队：全额叠加工业、投料和未决，重复计算策略不重复叠加',()=>{
+  const model=api.model(worldGrowthView()),stock=model.state.resources;
+  stock.parts=26;model.sodaOrder=api.order([supply]);
+  model.state.rooms=[{type:'smelter',builtAt:0,upgradeAt:null}];
+  const stockBudget={budgetMode:'stock',steelTarget:10};
+  const policy=api.policy(stockBudget,{},null,now,model.now,model);
+  assert.equal(policy.scrapReserve,6656);assert.equal(policy.partsReserve,170);
+  assert.equal(api.reserves(model,policy).scrapReserve,6656);
+  assert.equal(api.reserves(model,{}).scrapReserve,2976);
+  assert.equal(api.reserves(model,stockBudget,{scrap:100,parts:3}).scrapReserve,6768);
+  model.sodaOrder=api.order([{...supply,delivered:true}]);assert.equal(api.reserves(model,{}).scrapReserve,0);
+  for(const offers of [[],[supply,supply],[{...supply,difficulty:2}],[{...supply,supplies:{itemTier:6}}],[{...supply,parts:-1}]])
+    assert.equal(api.order(offers),null);
+});
+test('三星商队：动态成本、手动留底、预算、仓容和原单独立核对',()=>{
+  const model=api.model(campaignView()),stock=model.state.resources;
+  model.sodaOrder=api.order([{...supply,scrap:1230,parts:21}]);
+  const budget={scrapLimit:1300,partsLimit:21,scrapReserve:20,partsReserve:3};
+  stock.scrap=1250;stock.parts=24;
+  assert.equal(api.trade(model,budget,{},now),'');
+  for(const diff of [{partsReserve:4},{scrapReserve:21},{scrapLimit:1229},{partsLimit:20},{steelTarget:1}])
+    assert.ok(api.trade(model,{...budget,...diff},{},now));
+  assert.ok(api.trade(model,budget,{caravan:{pending:{}}},now));
+  assert.ok(api.trade({...model,itemCap:0},budget,{},now));
+  assert.ok(api.trade(model,budget,{constructionLedger:[{at:now,scrap:1,parts:1}]},now));
+});
+const midnight=Date.parse('2026-12-14T00:00:00+08:00');
+const scoutConfig=cfg({explore:true,sodaEfficiency:true,sodaOvernight:true,sodaAdaptive:true});
+const scoutModel=()=>{
+  const view=campaignView(midnight-12.5*3600000);view.state.depth=50;
+  Object.assign(view.drops,{minMinutes:120,droppedToday:2,globalDaily:200,globalDroppedToday:178,
+    rules:{baseChancePermille:50,perTenFloorsPermille:20,minExpeditionMinutes:120,maxChancePermille:250,multiplier:1.2}});
+  return api.model(view);
+};
+test('跨日探险：用网页规则复算时长档，规则不明不猜最终掉率',()=>{
+  const model=scoutModel(),drops=model.view.drops;
+  assert.deepEqual([0,1,2,3,4,5,6,7].map(step=>api.permille(drops,5,120+120*step)),[72,98,124,151,177,204,230,250]);
+  assert.equal(api.permille(drops,5,119),0);assert.equal(api.permille({...drops,rules:undefined},5,120),null);
+  assert.equal(api.permille({...drops,minMinutes:130},5,120),null);
+  drops.rules.maxChancePermille=98;assert.equal(api.expedition(model,scoutConfig,{}).hours,4);
+});
+test('跨日探险：北京时间满额采用八小时档，临近零点不勉强卡档，昨日回执不触发',()=>{
+  const model=scoutModel(),drops=model.view.drops;
+  const plan=(config={},record={})=>api.expedition(model,{...scoutConfig,...config},record);
+  assert.equal(plan().hours,8);assert.equal(plan().claimAt,midnight);assert.equal(plan().probability,.151);
+  assert.equal(plan({sodaOvernight:false}).hours,2);assert.equal(plan({stimpaks:0}).hours,2);
+  model.now=midnight-3*3600000;assert.equal(plan().claimAt,undefined);
+  model.now=midnight-7*3600000;drops.droppedToday=1;assert.equal(plan().hours,2);
+  drops.globalDroppedToday=200;assert.equal(plan().hours,4);
+  delete drops.droppedToday;delete drops.globalDroppedToday;
+  const receipt={amount:2,vaultNo:77,explorerId:33,residentId:5,operation:'ordinary',at:model.now-1000};
+  assert.equal(plan({},{sodaReceipts:[receipt]}).hours,4);
+  assert.equal(plan({},{sodaReceipts:[{...receipt,at:midnight-86400001}]}).hours,2);
+  assert.equal(plan({},{sodaReceipts:[{...receipt,vaultNo:78}]}).hours,2);
+});
+test('跨日探险：仅原行程健康准时归队可等，低血、人工、加速、撤权和换日立即释放',()=>{
+  const model=scoutModel(),startedAt=model.now,recalledAt=startedAt+8*3600000,quota=api.sodaQuota(model);
+  const trip={id:11,resident:5,startedAt,recalledAt,hours:8,claimAt:midnight,vaultNo:77,tier:5,at:startedAt};
+  const entry={id:11,residentId:5,tier:5,startedAt,recalledAt,returnAt:recalledAt+4*3600000,abyss:false};
+  model.state.explorers=[entry];model.now=entry.returnAt;
+  const wait=(changes={},flags={})=>api.wait(model,{...entry,...changes},[trip],{...scoutConfig,...flags},quota);
+  assert.equal(wait(),midnight);assert.equal(api.tripDelay(model,[trip],true,scoutConfig,quota),1800000);
+  for(const diff of [{rushed:true},{commission:'survey'},{abyss:true},{tier:4},{id:12},{recalledAt:recalledAt-1}])assert.equal(wait(diff),null);
+  assert.equal(wait({},{sodaOvernight:false}),null);assert.equal(wait({},{explore:false}),null);
+  model.state.residents[4].hp=60;assert.equal(wait(),null);model.state.residents[4].hp=142;
+  model.now=midnight;assert.equal(wait(),null);
+});
+test('自适应区域：仅跟踪核实的普通出发，未知不作零，提前低血和倒下分开、同程去重',()=>{
+  const model=scoutModel(),person=model.state.residents[4];model.view.drops.droppedToday=0;person.away={kind:'explore'};
+  const startedAt=model.now-3*3600000,entry={id:11,residentId:5,startedAt,recalledAt:startedAt+7200000,tier:5,abyss:false};
+  const record={campaign:{trips:[{id:11,resident:5,vaultNo:77,startedAt,tier:5}]}};
+  const sample=api.sample(model,entry,record,true),receipt={explorerId:11,residentId:5,vaultNo:77,at:model.now,amount:0};
+  assert.equal(api.history([],sample)[0].drop,undefined);assert.equal(api.history([],sample,receipt)[0].drop,0);
+  assert.equal(api.history([],sample,{...receipt,amount:1})[0].drop,1);
+  assert.equal(api.history([],sample,{...receipt,vaultNo:78})[0].drop,undefined);
+  for(const change of [{commission:'survey'},{rushed:true},{abyss:true},{tier:3},{id:22}])assert.equal(api.sample(model,{...entry,...change},record,true),null);
+  model.view.drops.droppedToday=2;assert.equal(api.sample(model,entry,record,true).comparable,false);
+  person.hp=30;const hurt=api.sample(model,entry,record);assert.equal(hurt.outcome,'hurt');
+  person.deadAt=model.now-1;const rows=api.history([hurt],api.sample(model,entry,record));
+  assert.equal(rows.length,1);assert.equal(rows[0].outcome,'down');assert.ok(api.validHistory(rows));
+  assert.equal(api.validHistory([...rows,...rows]),false);
+});
+test('自适应区域：近期伤亡降档、连续安全后恢复，少量零掉落不改区，尊重区域上限',()=>{
+  const model=scoutModel();model.view.drops.droppedToday=0;
+  const row=(index,tier,outcome='safe',drop=0)=>({vaultNo:77,explorerId:index+1,residentId:5,tier,minutes:120,outcome,drop,
+    startedAt:model.now-4*3600000-index,at:model.now-100-index});
+  const region=rows=>api.region(model,rows,5).tier;
+  const danger=row(20,5,'down');assert.equal(region([danger]),4);
+  assert.equal(region([{...danger,vaultNo:78}]),5);
+  assert.equal(region([row(1,5,'hurt')]),5);assert.equal(region([row(1,5,'hurt'),row(2,5,'hurt')]),4);
+  assert.equal(region([danger,...Array.from({length:6},(_,index)=>row(index,4))]),5);
+  const results=Array.from({length:48},(_,index)=>index<24?row(index,5):row(index,4,'safe',index%2));
+  assert.equal(region(results.slice(1)),5);assert.equal(region(results),4);
+  assert.equal(api.expedition(model,{...scoutConfig,tier:3},{scoutHistory:results}).tier,3);
+  assert.equal(api.expedition(model,{...scoutConfig,sodaAdaptive:false},{scoutHistory:results}).tier,5);
+  model.now+=13*3600000;assert.equal(region(results),5);
+});
+test('大世界汽水：按本所领取回执的北京时间切日，零点前记录只计滚动统计',()=>{
+  const start=Date.parse('2026-12-13T00:00:00+08:00'),model=api.model(campaignView(start+500));
+  const receipt={operation:'old',vaultNo:77,explorerId:11,residentId:5,at:start-1,amount:1};
+  const entries=[receipt,{...receipt,operation:'new',at:start},{...receipt,operation:'other',at:start,vaultNo:11}];
+  const quota=api.sodaQuota(model,entries);
+  assert.equal(quota.today,1);assert.equal(quota.observed,2);assert.equal(quota.blocked,false);
+  assert.equal(api.sodaQuota({...model,now:start-1},entries).today,null);
+  assert.equal(api.sodaQuota({...model,now:start+86400000},entries).today,0);
+  assert.equal(api.sodaQuota(model,[receipt,receipt]).today,null);
+});
+test('大世界汽水：200人六个名额逐次重算，优先保值班与留守，深渊裂谷只走普通出发',()=>{
+  const view=worldGrowthView(),state=view.state;
+  state.depth=50;state.resources.stimpak=495;
+  Object.assign(view.drops,{minMinutes:120,tierPermille:[50,70,90,110,130,150]});
+  const flags=cfg({explore:true,sodaEfficiency:true,quests:true,combatGear:true,medical:true});
+  const record={roles:[{id:200,role:'medical',room:99}],exploreSlots:{depth:50,limit:6}};
+  const next=()=>api.worldScout(api.model(view),flags,record,200);
+  assert.equal(api.slots(api.model(view)),6);
+  for(let slot=0;slot<6;slot++){
+    const plan=next(),choice=plan.choice;
+    assert.equal(choice?.kind,'explore-start',plan.notes.join(' '));
+    assert.ok(![1,2,200].includes(choice.id));assert.equal(choice.hours,2);
+    assert.equal(choice.targets[1],5);assert.equal(api.action(choice.kind,choice.targets).abyss,false);
+    const person=state.residents.find(row=>row.id===choice.id);
+    assert.equal(person.away,null);person.away={kind:'explore'};person.roomId=null;
+    state.resources.stimpak-=choice.targets[2];
+    state.explorers.push({id:100+slot,residentId:choice.id,abyss:false,tier:5,startedAt:view.serverTime,recalledAt:null,returnAt:null});
+  }
+  assert.equal(next().choice,null);assert.equal(state.resources.stimpak,483);
+});
+test('长期发展：大世界探险在相近战力内轮换未满级者，不抢家属和已预约者',()=>{
+  const view=worldGrowthView(),{state}=view;
+  state.resources.stimpak=40;view.drops.minMinutes=120;
+  for(const person of state.residents){
+    person.locked=person.id<197;person.xp=person.id===197?7203:3*48**2;
+    Object.assign(person.stats,{str:10,agi:10,end:10,int:10});person.hp=person.id===197?443:436;
+  }
+  const next=(worldLeveling,extra={})=>api.worldScout(api.model(view),cfg({explore:true,sodaEfficiency:true,worldLeveling}),extra,200).choice;
+  assert.equal(next(false)?.id,197);
+  const record={familyReserved:[198],levelingVisits:[{id:199,at:now-60000,count:1}]};
+  assert.equal(next(true,record)?.id,200);
+  assert.equal(next(true,{...record,roles:[{id:200,room:10,role:'training'}]})?.id,199);
+  assert.equal(next(true,{familyReserved:[198,199,200]})?.id,197);
+});
+test('探险轮换：大世界按最新经验收尾换人，关闭长期练级、预约或缺针时不抢派',()=>{
+  const view=worldGrowthView(),{state}=view;
+  state.resources.stimpak=40;view.drops.minMinutes=120;
+  for(const person of state.residents){
+    person.locked=person.id<198;person.xp=person.id===198?7203:person.id===199?7202:6912;
+    Object.assign(person.stats,{str:10,agi:10,end:10,int:10});person.hp=person.id===198?443:436;
+  }
+  const next=(worldLeveling=true,record={})=>api.worldScout(api.model(view),cfg({explore:true,sodaEfficiency:true,worldLeveling}),record,200).choice;
+  assert.equal(next(false)?.id,198);
+  const first=next();assert.equal(first?.id,199);assert.equal(first.growth.xp,1);assert.match(first.reason,/预计可达50级/);
+  assert.equal(next(true,{familyReserved:[199]})?.id,200);
+  Object.assign(state.residents.find(person=>person.id===199),{xp:7203,hp:443});
+  assert.equal(next()?.id,200);
+  state.resources.stimpak=3;assert.equal(next(),null);
+});
+test('大世界汽水：人员、携针和灾变供给不足时不派，既有普通行程仍可按时召回',()=>{
+  const view=campaignView(),state=view.state,flags=cfg({explore:true,sodaEfficiency:true});
+  view.drops.minMinutes=120;
+  const model=api.model(view),next=(changes={},record={})=>api.worldScout({...model,...changes},flags,record,200).choice;
+  assert.equal(next()?.kind,'explore-start');
+  state.resources.stimpak=3;assert.equal(next(),null);state.resources.stimpak=4;
+  assert.equal(next({},{assignmentInProgress:true}),null);
+  view.env.disaster={type:'acid_rain',prepEndsAt:now+3600000,peakEndsAt:now+14400000};
+  const water={...model.production,water:state.residents.length*1.3};
+  assert.equal(next({production:water}),null);
+  view.env.disaster.type='deep_freeze';
+  assert.equal(next({production:{...model.production,power:model.demand.power*1.3}}),null);
+  state.residents[4].away={kind:'explore'};
+  const startedAt=now-7200000;
+  state.explorers=[{id:44,residentId:5,abyss:false,startedAt,recalledAt:null,returnAt:null,tier:0}];
+  const trips=[{id:44,resident:5,hours:2,startedAt,vaultNo:77}];
+  state.resources.stimpak=0;assert.equal(next({},{trips})?.kind,'explore-recall');
+  state.explorers[0].commission='survey';assert.equal(next({},{trips}),null);
+});
+test('大世界汽水：召回和到家提前预约，不提前套用别的存档、旧出发时间或门票行程',()=>{
+  const model=api.model(campaignView()),startedAt=now-7100000;
+  const trip={id:9,resident:4,hours:2,startedAt,vaultNo:77};
+  const entry={id:9,residentId:4,abyss:false,startedAt,recalledAt:null,returnAt:null};
+  model.state.explorers=[entry];
+  assert.equal(api.tripDelay(model,[trip],true),100000);
+  assert.equal(api.tripDelay(model,[trip],false),Infinity);
+  for(const difference of [{vaultNo:72},{startedAt:startedAt-1},{resident:5},{id:10}])
+    assert.equal(api.tripDelay(model,[{...trip,...difference}],true),Infinity);
+  Object.assign(entry,{recalledAt:now-3000000,returnAt:now+20000});
+  assert.equal(api.tripDelay(model,[],false),20000);
+  entry.abyss=true;assert.equal(api.tripDelay(model,[trip],true),Infinity);
+  entry.abyss=false;entry.commission='survey';assert.equal(api.tripDelay(model,[trip],true),Infinity);
 });
 test('策略纠正：近24小时领取只作统计提示，不生成等待时间或阻止派遣',()=>{
   const v=campaignView(),receipts=[{operation:'two',vaultNo:77,explorerId:12,residentId:6,at:now-1000,amount:2},

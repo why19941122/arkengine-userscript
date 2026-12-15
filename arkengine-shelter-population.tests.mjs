@@ -19,9 +19,12 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     sm.view.state.residents[0].stats.str=10;sm.view.state.residents[1].stats.agi=10;sm.view.state.residents[2].stats.per=10;
     sm.view.state.residents[3].stats.end=10;sm.view.state.residents[4].stats.end=7;`;
   const onlyIdle = `sm.view.state.residents[3].familyCooldownUntil=clock+86400000;sm.view.state.residents[4].familyCooldownUntil=clock+86400000;`;
+  const readyPair = `for(const parent of sm.view.state.residents.slice(5,7))for(const stat of Object.keys(parent.stats))parent.stats[stat]=10;`;
+  const eightBeds = `Object.assign(sm.view.state.rooms[4],{width:2,level:1});`;
   // These recovery cases begin with an already selected couple. Ordinary idle
   // employment now precedes selecting a new couple and is tested separately.
-  const placingIdlePair=`localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,vaultNo:77,note:'placing test couple',families:[],
+  const placingIdlePair=`${readyPair}
+    localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,vaultNo:77,planPolicy:1,note:'placing test couple',families:[],
     pair:{a:6,b:7,room:5,fromA:null,fromB:null,step:0,at:clock,waitAt:null,release:false,failed:false,childrenBefore:[]}}));`;
   const handoffKey='arkengine:auto-shelter:handoff:v1';
   const handoffScene=`${scene}${placingIdlePair}sm.confirmFamily=true;sm.quickAssign=false;sm.visitStart=clock;
@@ -33,7 +36,8 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     await drive(`${intoQuarters}.length===1&&!${pending}`,'first parent confirmed before arrival');
     await pulse(await evaluate('sm.visitStart+155000-clock'));
     await drive(done,'original pair completes within ordinary arrival grace',100);
-    assert.deepEqual(await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`),[[6,5],[7,5]]);
+    assert.deepEqual(await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`),[[6,5],[7,5]],
+      await evaluate(`JSON.stringify({pair:${state}.pair,note:${state}.note,events:(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>['shelter-check','shelter-handoff','shelter-confirmed'].includes(e.type)).map(e=>[e.at-sm.visitStart,e.type,e.data.visit])})`));
     assert.equal(await evaluate(pending),null);
     assert.ok(await evaluate('clock<=sm.visitStart+240000'),'return inside the agreed two-minute grace');
     const events=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`);
@@ -46,13 +50,17 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     await setupShelter(handoffScene);
     await drive(`${intoQuarters}.length===1&&!${pending}`,'first parent confirmed');
     await evaluate('sm.deferRead=true;');await pulse(await evaluate('sm.visitStart+106000-clock'));
-    await drive(`JSON.parse(sessionStorage.getItem('${handoffKey}'))?.key!==null`,'handoff deadline persisted',15);
+    await drive(`!!JSON.parse(sessionStorage.getItem('${handoffKey}'))?.key`,'handoff deadline persisted',15);
     const original=await evaluate(`JSON.parse(sessionStorage.getItem('${handoffKey}'))`);
-    assert.ok(original?.key);await evaluate('sm.deferRead=false;clock=sm.visitStart+226000;');
+    assert.ok(original?.key);await evaluate('sm.deferRead=false;');
     await reloadShelter();await drive(done,'expired handoff yields after refresh',60);
+    assert.ok(await evaluate('clock>=sm.visitStart+226000'));
     assert.deepEqual(await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`),[[6,5]]);
     assert.equal(await evaluate(`${state}.pair.a`),6);assert.equal(await evaluate(pending),null);
-    assert.equal(await evaluate(`JSON.parse(sessionStorage.getItem('${handoffKey}')).entryAt`),original.entryAt);
+    const last=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(event=>event.type==='shelter-check').at(-1)`);
+    assert.equal(last.data.visit.handoffDeadline,original.expeditionAt+120000);
+    assert.equal(last.data.visit.expeditionAt,original.expeditionAt);
+    assert.equal(await evaluate(`sessionStorage.getItem('${handoffKey}')`),null);
   });
   await t.test('远征交接浏览器：第二人结果未知仍只核对原请求，刷新不因宽限重新提交',async()=>{
     await setupShelter(handoffScene);
@@ -149,8 +157,9 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     assert.equal(await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1')).scrapLimit`),10000);
   });
 
-  const sharedQuarters = `${scene}${adequate}${childJobs}sm.confirmFamily=true;
-    sm.view.state.rooms.push({...original,id:6,type:'quarters',width:2,stored:0});
+  const sharedQuarters = `${scene}${readyPair}${adequate}${childJobs}sm.confirmFamily=true;
+    sm.view.state.rooms[4].width=1;
+    sm.view.state.rooms.push({...original,id:6,type:'quarters',width:2,level:1,stored:0});
     for(const id of [4,5]){const p=sm.view.state.residents[id-1];p.roomId=6;p.romance={partnerId:id===4?5:4,progress:.2};}
     for(let id=8;id<=12;id++)sm.view.state.residents.push({...structuredClone(adult),id,name:'居民'+id,roomId:6,
       adultAt:id<=9?0:clock+10800000,familyCooldownUntil:id<=9?clock+3600000:0});
@@ -232,19 +241,19 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
         assert.deepEqual(await evaluate(`${state}.pair`),original,'secondary control must merge latest progress');
         assert.deepEqual(await second.evaluate('sm.calls'),[]);
       }finally{await second.close();}
-      // A changed population target must be re-evaluated. The preserved first
-      // move resumes on the next visit; a display-only check must not cancel it.
       await drive(`${state}.families.some(f=>f.a===6&&f.b===7)`,'original pair resumes under current policy',200);
       await drive(done,'remaining pairing completes',200);
       assert.deepEqual(await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`),[[6,5],[7,5]],
         JSON.stringify(await evaluate(`({control:${JSON.stringify(control)},pair:${state}.pair,calls:sm.calls})`)));
       assert.ok(await evaluate(`${state}.families.some(f=>f.a===6&&f.b===7)`));
       const invalidations=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>e.type==='shelter-execution-invalidated').map(e=>e.data.fields)`);
-      assert.deepEqual(invalidations,control===check?[]:[['7']],'only the actual population target change may cancel the old selection');
+      assert.deepEqual(invalidations,[],'a legacy population setting cannot change the fixed cap or cancel the second move');
+      assert.equal(await evaluate(`${panel}.getElementById('shelter-population').value`),'200');
     }
   });
   await t.test('人口恢复预留：13名存活加1名倒下不新增生育，跨刷新保留，记录移除后才释放名额',async()=>{
-    await setupShelter(`${scene}${children}${adequate}${childJobs}${onlyIdle}sm.confirmFamily=true;
+    await setupShelter(`${scene}${children}${adequate}${childJobs}${onlyIdle}${readyPair}${eightBeds}sm.confirmFamily=true;
+      sm.view.state.rooms.push({...original,id:6,type:'quarters',width:1,level:2,stored:0});
       sm.view.state.residents.push({...structuredClone(adult),id:14,name:'等待救回',roomId:null,deadAt:clock-25*3600000,hp:0});`);
     const fixtureSearch=await evaluate('location.search');
     await drive(done,'reserve recovery at target fourteen',200);
@@ -264,11 +273,13 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     assert.doesNotMatch(await evaluate(`${panel}.getElementById('shelter-population-status').textContent`),/倒下居民预留/);
     await evaluate(`sm.view.state.residents=sm.view.state.residents.filter(p=>p.id!==14);${check}`);
     await drive(`location.pathname==='/shelter'`,'resident no longer in state');await drive(done,'vacant population slot may be used',200);
-    assert.deepEqual(await evaluate(`${intoQuarters}.map(c=>c.residentId)`),[6,7]);
+    assert.deepEqual(await evaluate(`${intoQuarters}.map(c=>c.residentId)`),[6,7],JSON.stringify(await evaluate(`({
+      pairs:${state}.parentPreparation?.pairs.map(pair=>[pair.a,pair.b]),ready:${state}.parentPreparation?.ready?.map(pair=>[pair.a,pair.b]),
+      moves:${moves}.map(call=>[call.residentId,call.roomId]),reason:${state}.populationEvaluation?.note?.slice(0,180)})`)));
   });
   await t.test('人口恢复预留：原家庭两种模式均为倒下居民保留宿舍容量，记录移除后才返宿舍',async()=>{
     for(const mode of ['family','population']){
-      await setupShelter(`${scene}${adequate}${childJobs}sm.confirmFamily=true;sm.view.state.rooms[4].level=1;
+      await setupShelter(`${scene}${readyPair}${adequate}${childJobs}sm.confirmFamily=true;sm.view.state.rooms[4].level=1;
         for(const p of sm.view.state.residents)if(![6,7].includes(p.id))p.familyCooldownUntil=clock+86400000;
         localStorage.setItem('arkengine:auto-shelter:staff:v1','${mode}');
         for(let id=8;id<=11;id++)sm.view.state.residents.push({...structuredClone(adult),id,name:'孩子'+id,roomId:5,parents:[4,5],adultAt:clock+10800000});
@@ -283,19 +294,20 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
   });
   await t.test('人口恢复预留：两种生育模式均先补恢复与新生儿口粮，不提前计算倒下人员产出',async()=>{
     for(const mode of ['family','population']){
-      await setupShelter(`${scene}${onlyIdle}sm.confirmFamily=true;sm.view.state.residents[1].stats.agi=7;
+      await setupShelter(`${scene}${onlyIdle}${readyPair}sm.confirmFamily=true;sm.view.state.residents[1].stats.agi=7;
         localStorage.setItem('arkengine:auto-shelter:staff:v1','${mode}');
         if('${mode}'==='family')localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'原家庭等待',families:[{a:6,b:7,room:5}]}));
         sm.view.state.residents.push({...structuredClone(adult),id:8,name:'等待救回',roomId:3,deadAt:clock-60000,hp:0});`);
       await drive(done,'prepare supply for recovery and a new child',200);
       const calls=await evaluate(`${moves}`),supply=calls.findIndex(c=>c.roomId===3),pair=calls.findIndex(c=>c.roomId===5);
-      assert.ok(supply>=0&&pair>supply,JSON.stringify(calls));
+      assert.ok(supply>=0&&pair>supply&&![6,7].includes(calls[supply].residentId),JSON.stringify({mode,moves:calls.map(call=>[call.residentId,call.roomId]),
+        note:await evaluate(`${state}.populationEvaluation?.note?.slice(0,160)`)}));
       assert.deepEqual(calls.filter(c=>c.roomId===5).map(c=>c.residentId),[6,7]);
       assert.equal(calls.some(c=>c.residentId===8),false);
     }
   });
   await t.test('人口恢复预留：新配对进行中出现恢复名额时撤销剩余入住，不挤占原居民名额',async()=>{
-    await setupShelter(`${scene}${onlyIdle}${placingIdlePair}localStorage.setItem('arkengine:auto-shelter:population:v1','8');`);
+    await setupShelter(`${scene}${onlyIdle}${placingIdlePair}${eightBeds}`);
     await drive(`${intoQuarters}.length===1&&${pending}===null`,'first partner arrived before recovery state');
     await evaluate(`sm.view.state.residents.push({...structuredClone(sm.view.state.residents[0]),id:8,name:'等待救回',roomId:null,deadAt:clock-60000,hp:0});`);
     await drive(done,'release unfinished pair to reserve recovery',200);
@@ -306,7 +318,7 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
   });
 
   await t.test('生育心情：新配对低于50先生产，恢复至50后可按原目标配对',async()=>{
-    await setupShelter(`${scene}${onlyIdle}sm.confirmFamily=true;sm.view.state.residents[5].happiness=49;`);
+    await setupShelter(`${scene}${onlyIdle}${readyPair}sm.confirmFamily=true;sm.view.state.residents[5].happiness=49;`);
     await drive(done,'low happiness leaves production available',200);
     assert.equal(await evaluate(`${intoQuarters}.length`),0);
     assert.match(await evaluate(`${panel}.getElementById('shelter-population-status').textContent`),/心情/);
@@ -315,20 +327,24 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     assert.deepEqual(await evaluate(`${intoQuarters}.map(c=>c.residentId)`),[6,7]);
     assert.equal(await evaluate(`${state}.pair`),null);
   });
-  await t.test('生育诊断：未配对原因写入检查日志，离页刷新后仍显示且目标变更后不沿用',async()=>{
-    await setupShelter(`${scene}${onlyIdle}sm.confirmFamily=true;sm.view.state.residents[5].happiness=49;`);
+  const diagnostics=`localStorage.setItem('arkengine:auto-shelter:diagnostics:v1','true');`;
+  await t.test('生育诊断：固定200人下保留心情诊断，刷新时不显示旧目标的记录',async()=>{
+    await setupShelter(`${scene}${diagnostics}${onlyIdle}${readyPair}sm.confirmFamily=true;sm.view.state.residents[5].happiness=49;`);
     const fixtureSearch=await evaluate('location.search');
     await drive(done,'persist actual population blocking reason',200);
     const events=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`);
     assert.match(events.filter(e=>e.type==='shelter-check').at(-1).data.populationNote,/心情/);
-    const saved=await evaluate(`${state}.populationEvaluation`);assert.equal(saved.target,14);assert.match(saved.note,/心情/);
-    await evaluate(`history.replaceState({},'','/activities/expedition'+${JSON.stringify(fixtureSearch)});`);await reloadShelter();
+    const saved=await evaluate(`${state}.populationEvaluation`);assert.equal(saved.target,200);assert.match(saved.note,/心情/);
+    await evaluate(`localStorage.setItem('arkengine:auto-expedition:enabled:v1','false');
+      history.replaceState({},'','/activities/expedition'+${JSON.stringify(fixtureSearch)});`);await reloadShelter();
     assert.match(await evaluate(`${panel}.getElementById('shelter-population-status').textContent`),/上次检查.*心情/s);
-    await evaluate(`${target(30)}`);
+    await evaluate(`const stored=${state};stored.populationEvaluation.target=14;stored.nextAt=clock+3600000;
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify(stored));`);
+    await reloadShelter();
     assert.doesNotMatch(await evaluate(`${panel}.getElementById('shelter-population-status').textContent`),/上次检查/);
   });
   await t.test('避难所详细诊断浏览器：关联人员房间与工程阻塞，低心情不伪报配对或开工',async()=>{
-    await setupShelter(`${scene}${onlyIdle}sm.confirmFamily=true;sm.view.state.residents[5].happiness=49;`);
+    await setupShelter(`${scene}${diagnostics}${onlyIdle}sm.confirmFamily=true;sm.view.state.residents[5].happiness=49;`);
     await drive(done,'detailed shelter evidence',200);
     const events=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`);
     assert.equal(events.filter(e=>e.type==='shelter-diagnostic-error').length,0);
@@ -339,7 +355,7 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     assert.equal(residents.length,await evaluate('sm.view.state.residents.length'));
     assert.equal(rooms.length,await evaluate('sm.view.state.rooms.length'));
     assert.ok(residents.find(p=>p.id===6).screeningReasons.includes('心情不足50'));
-    assert.ok(summary.data.planAvailable);assert.equal(summary.data.population.target,14);
+    assert.ok(summary.data.planAvailable);assert.equal(summary.data.population.target,200);
     const projects=rows.filter(r=>r.kind==='construction');assert.ok(projects.length);
     assert.equal(projects.length,summary.data.candidatesRecorded);assert.ok(summary.data.candidateTotal>=projects.length);
     assert.ok(projects.every(p=>p.funds.scrap.stock>=0&&typeof p.allowanceReason==='string'));
@@ -347,7 +363,7 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     assert.equal(await evaluate(`${intoQuarters}.length`),0);
   });
   await t.test('避难所训练与生产证据：完整分片保留训练进度和产率来源，未知项不补零',async()=>{
-    await setupShelter(`${scene}localStorage.setItem('arkengine:auto-shelter:staff:v1','off');
+    await setupShelter(`${scene}${diagnostics}localStorage.setItem('arkengine:auto-shelter:staff:v1','off');
       const s=sm.view.state;
       s.rooms.push({...original,id:90,type:'training',floor:3,col:2,width:1,trainStat:'agi'},
         {...original,id:91,type:'training',floor:3,col:3,width:1});
@@ -380,7 +396,7 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     assert.equal(await evaluate(`${moves}.length`),0);
   });
   await t.test('避难所详细诊断浏览器：多人快照分片完整，关闭调岗时只记录而不调动居民',async()=>{
-    await setupShelter(`${scene}localStorage.setItem('arkengine:auto-shelter:staff:v1','off');
+    await setupShelter(`${scene}${diagnostics}localStorage.setItem('arkengine:auto-shelter:staff:v1','off');
       sm.view.state.residents=Array.from({length:80},(_,i)=>({...structuredClone(adult),id:i+1,name:'居民'.repeat(80)+i,
         roomId:5,adultAt:clock+86400000,parents:[]}));`);
     await drive(done,'large shelter diagnostic',200);
@@ -393,7 +409,7 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     assert.equal(new Set(parts.flatMap(e=>e.data.rows).filter(r=>r.kind==='resident').map(r=>r.id)).size,80);
   });
   await t.test('避难所家庭诊断容量：多家庭原因超过单条上限时保留检查结论及完整可关联分片',async()=>{
-    await setupShelter(`${scene}
+    await setupShelter(`${scene}${diagnostics}
       sm.view.state.residents=Array.from({length:100},(_,i)=>({...structuredClone(adult),id:i+1,name:'长名字居民'.repeat(20)+i,
         roomId:null,hp:10,happiness:40,parents:[],familyCooldownUntil:clock+3600000}));
       const families=Array.from({length:50},(_,i)=>({a:i*2+1,b:i*2+2,room:1000+i}));
@@ -422,9 +438,14 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
       if(phase==='queued')await drive(`!!document.querySelector('[data-staff-dialog]')`,'first family dialog queued');
       else await drive(`${moves}.length===1&&${pending}===null`,'first resident arrived');
       await evaluate('sm.view.state.residents[6].happiness=49;');
-      if(phase==='late-reload')await evaluate('clock+=31*60000;');
-      if(phase==='reload'||phase==='late-reload')await reloadShelter();
+      if(phase==='reload'||phase==='late-reload')await reloadShelter(phase==='late-reload'?31*60000:0);
       await drive(done,'mood loss cancels incomplete pair',200);
+      if(phase==='late-reload'&&await evaluate(`${state}.pair!==null`)){
+        assert.equal(await evaluate(`${state}.pair.waitAt`),null);assert.equal(await evaluate(`${moves}.length`),1);
+        assert.ok(await evaluate(`${state}.nextAt-clock<=60000`));
+        await pulse(await evaluate(`${state}.nextAt-clock+1000`));
+        await drive(`${done}&&${state}.pair===null`,'next visit cancels pair after mood loss',200);
+      }
       assert.equal(await evaluate(`${intoQuarters}.length`),phase==='queued'?0:1);
       assert.equal(await evaluate(`${state}.pair`),null);
       assert.equal(await evaluate(`${moves}.some(c=>c.residentId===7&&c.roomId===5)`),false);
@@ -444,7 +465,17 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
   await t.test('生育恢复：只安排一人后长时间挂起，恢复时接续第二步，不误算为感情等待超时',async()=>{
     await setupShelter(`${scene}${placingIdlePair}sm.confirmFamily=true;`);
     await drive(`${moves}.length===1&&${pending}===null`,'first resident before long suspension');
-    await evaluate('clock+=3600000;');await reloadShelter();await drive(done,'finish original pair after long suspension',200);
+    const first=await evaluate(`${state}.pair`);
+    assert.equal(first.waitAt,null);assert.deepEqual([first.a,first.b,first.room],[6,7,5]);
+    await reloadShelter(3600000);await drive(done,'expired visit returns before continuing the original pair',200);
+    assert.ok(await evaluate(`clock>=${first.at}+3600000`));
+    if(await evaluate(`${moves}.length===1`)){
+      const saved=await evaluate(state);
+      assert.equal(saved.pair.at,first.at);assert.equal(saved.pair.waitAt,null);assert.deepEqual(saved.pairBlocks||[],[]);
+      assert.ok(await evaluate(`${state}.nextAt-clock<=60000`));
+      await pulse(await evaluate(`${state}.nextAt-clock+1000`));
+      await drive(`${done}&&${moves}.length===2`,'next visit finishes the same pair',200);
+    }
     assert.deepEqual(await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`),[[6,5],[7,5]]);
     assert.equal(await evaluate(`${state}.pair`),null);assert.deepEqual(await evaluate(`${state}.pairBlocks||[]`),[]);
   });
@@ -505,9 +536,11 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     }
   });
 
-  await t.test('人口发展：默认目标14且旧生产模式不会安排新配对',async()=>{
-    await setupShelter(`${scene}localStorage.setItem('arkengine:auto-shelter:staff:v1','production');`);await drive(done,'old mode preserved');
-    assert.equal(await evaluate(`${panel}.getElementById('shelter-population').value`),'14');
+  await t.test('人口发展：旧目标14不覆盖固定200，生产模式即使有全10配偶也不新增生育',async()=>{
+    await setupShelter(`${scene}${readyPair}localStorage.setItem('arkengine:auto-shelter:population:v1','14');
+      localStorage.setItem('arkengine:auto-shelter:staff:v1','production');`);await drive(done,'old mode preserved');
+    assert.equal(await evaluate(`${panel}.getElementById('shelter-population').value`),'200');
+    assert.equal(await evaluate(`${panel}.getElementById('shelter-population').disabled`),true);
     assert.equal(await evaluate(`${intoQuarters}.length`),0);
   });
   await t.test('人口配对产量：额外驻留者不能直接新增生育，已选配对执行保留实际在岗者',async()=>{
@@ -531,7 +564,9 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     assert.deepEqual(await evaluate('sm.view.state.residents.filter(p=>[4,5,8,9].includes(p.id)).map(p=>[p.id,p.roomId])'),[[4,1],[5,1],[8,6],[9,6]]);
   });
   await t.test('人口发展：供给允许时比较生产者与闲置成人，网站确认后接入家庭并补回空岗',async()=>{
-    await setupShelter(`${scene}sm.confirmFamily=true;`);await drive(done,'new family confirmed',200);
+    await setupShelter(`${scene}sm.confirmFamily=true;
+      for(const parent of sm.view.state.residents.slice(3,5))for(const stat of Object.keys(parent.stats))parent.stats[stat]=10;`);
+    await drive(done,'new family confirmed',200);
     assert.deepEqual(await evaluate(`${intoQuarters}.map(c=>[c.residentId,c.roomId])`),[[4,5],[5,5]]);
     assert.equal(await evaluate(`${state}.pair`),null);assert.deepEqual(await evaluate(`${state}.families`),[{a:4,b:5,room:5}]);
     const calls=await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`);
@@ -556,12 +591,12 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
       `sm.view.state.residents[5].name='居民7';sm.ui20261109=false;sm.quickAssign=false;`
     ];
     for(const patch of variants){
-      await setupShelter(`${scene}${onlyIdle}${patch}`);await drive(done,'kinship excluded',180);
+      await setupShelter(`${scene}${onlyIdle}${readyPair}${patch}`);await drive(done,'kinship excluded',180);
       assert.equal(await evaluate(`${intoQuarters}.length`),0,patch);
     }
   });
   await t.test('人口发展父母身份：同名但原生编号明确时只安排正确的两人',async()=>{
-    await setupShelter(`${scene}${onlyIdle}sm.view.state.residents[5].name='居民7';sm.ui20261109=true;sm.confirmFamily=true;`);
+    await setupShelter(`${scene}${onlyIdle}${readyPair}sm.view.state.residents[5].name='居民7';sm.ui20261109=true;sm.confirmFamily=true;`);
     await drive(done,'native IDs disambiguate the intended parents',180);
     assert.deepEqual(await evaluate(`${intoQuarters}.map(c=>c.residentId)`),[6,7]);
     assert.deepEqual(await evaluate(`${state}.families`),[{a:6,b:7,room:5}]);
@@ -572,10 +607,10 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     const noSpareSupply = `${children}sm.view.state.residents[1].stats.agi=3;sm.view.state.residents[2].stats.per=3;
       sm.view.state.residents[5].roomId=3;sm.view.state.residents[6].roomId=4;`;
     for(const patch of [noSpareSupply,`sm.view.state.resources.food=15;`]){
-      await setupShelter(`${scene}${patch}`);await drive(done,'future supply protected',180);
+      await setupShelter(`${scene}${readyPair}${patch}`);await drive(done,'future supply protected',180);
       assert.equal(await evaluate(`${intoQuarters}.length`),0);
     }
-    await setupShelter(`${scene}sm.view.state.resources.food=16;sm.confirmFamily=true;`);await drive(done,'exact inventory boundary',200);
+    await setupShelter(`${scene}${readyPair}sm.view.state.resources.food=16;sm.confirmFamily=true;`);await drive(done,'exact inventory boundary',200);
     assert.equal(await evaluate(`${intoQuarters}.length`),2);
   });
   await t.test('人口发展：待产、培养感情和原家庭半途回宿舍都预留人口名额',async()=>{
@@ -600,7 +635,7 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
   });
   await t.test('人口发展：一次只安排一对，等待期间不会把他们重新派回生产',async()=>{
     // Start after idle employment; these assertions count family-placement moves only.
-    await setupShelter(`${scene}${onlyIdle}for(const p of sm.view.state.residents.slice(5))p.roomId=1;`);
+    await setupShelter(`${scene}${onlyIdle}${readyPair}for(const p of sm.view.state.residents.slice(5))p.roomId=1;`);
     await drive(done,'await native relationship',200);
     assert.deepEqual(await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`),[[6,5],[7,5]]);
     assert.equal(await evaluate(`${state}.pair.step`),2);
@@ -609,8 +644,9 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
   });
   await t.test('人口发展：单方明确指向对方的感情回执可确认，关系冲突则停止原计划',async()=>{
     for(const partner of [7,4]){
-      await setupShelter(`${scene}${onlyIdle}for(const p of sm.view.state.residents.slice(5))p.roomId=1;`);
+      await setupShelter(`${scene}${onlyIdle}${placingIdlePair}`);
       await drive(done,'waiting pair for relationship',200);
+      assert.equal(await evaluate(`${state}.pair.step`),2);
       await evaluate(`sm.view.state.residents[5].romance={partnerId:${partner},progress:.1};${check};`);
       await drive(`location.pathname==='/shelter'`,'relationship evidence');await drive(done,'relationship checked',200);
       assert.equal(await evaluate(`${state}.pair`),null);assert.equal(await evaluate(`${moves}.length`),2);
@@ -681,7 +717,7 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     assert.deepEqual(await evaluate(`${state}.pairBlocks`),blocks);
   });
   await t.test('家庭生命周期浏览器：感情、待产、父母复岗、出生、成年就业跨刷新完整接续',async()=>{
-    await setupShelter(`${scene}${onlyIdle}localStorage.setItem('arkengine:auto-shelter:population:v1','8');
+    await setupShelter(`${scene}${onlyIdle}${readyPair}${eightBeds}
       sm.confirmFamily=true;sm.fixtureSearch=location.search;`);
     await drive(`sm.view.state.residents[5].romance?.partnerId===7`,'lifecycle romance',250);await drive(done,'romance visit done',250);await pulse(1000);
     await evaluate(`sm.confirmFamily=false;sm.view.state.births=[{id:1,roomId:5,parents:[6,7],dueAt:clock+3600000}];
@@ -708,7 +744,7 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
   await t.test('人口发展：出生达到目标后，即使生产房间满员也让冷却父母离开宿舍',async()=>{
     // Start from an actual existing relationship, not a new couple whose
     // admission would correctly wait for the missing adult jobs.
-    await setupShelter(`${scene}${onlyIdle}localStorage.setItem('arkengine:auto-shelter:population:v1','8');sm.confirmFamily=true;sm.view.state.rooms[0].width=1;
+    await setupShelter(`${scene}${onlyIdle}${readyPair}${eightBeds}sm.confirmFamily=true;sm.view.state.rooms[0].width=1;
       for(const p of sm.view.state.residents.slice(5,7)){p.roomId=5;p.romance={partnerId:p.id===6?7:6,progress:.1};}`);
     await drive(done,'original family',200);
     await evaluate(`sm.confirmFamily=false;for(const p of sm.view.state.residents.filter(p=>[6,7].includes(p.id))){p.romance=null;p.familyCooldownUntil=clock+3600000;}
@@ -958,7 +994,7 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
   await t.test('人口发展：退出未确认配对时遇到手动占用或宿舍移除，取消计划而不持续等待',async()=>{
     for(const mutation of ['sm.view.state.residents[3].roomId=5;',
       `sm.view.state.rooms=sm.view.state.rooms.filter(r=>r.id!==5);`]){
-      await setupShelter(`${scene}${onlyIdle}`);await drive(done,'unconfirmed pair before release',200);
+      await setupShelter(`${scene}${onlyIdle}${readyPair}`);await drive(done,'unconfirmed pair before release',200);
       const calls=await evaluate(`${moves}.length`);
       await evaluate(`const saved=${state};saved.pair.release=true;
         localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify(saved));${mutation}

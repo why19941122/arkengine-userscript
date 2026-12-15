@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {campaignView,levelGateView} from './arkengine-shelter-campaign.fixture.mjs';
-import {holdShelterClaimReads as holdClaimReads} from './arkengine-shelter.fixture.mjs';
+import {holdShelterClaimReads as holdClaimReads,recordedAllocation} from './arkengine-shelter.fixture.mjs';
 import {stockHistoricalRequest} from './arkengine-stock-history.fixture.mjs';
 
 export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate,pulse,drive,until,withDelayedStockNavigation}) {
@@ -8,6 +8,7 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
   const farmPending=`sessionStorage.getItem('arkengine:auto-farm:pending:v1')`;
   const shelfEnabled=`localStorage.getItem('arkengine:auto-shelter:enabled:v1')`;
   const stock=`JSON.parse(localStorage.getItem('arkengine:auto-stock:ledger:v1'))`;
+  const shelterSchedule=`JSON.parse(localStorage.getItem('arkengine:auto-shelter:schedule:v1'))`;
   const done=`location.pathname==='/activities/expedition'&&${stock}?.pending===null&&${stock}?.entries.length===1`;
   const oldFarm=`sessionStorage.setItem('arkengine:auto-farm:pending:v1',JSON.stringify({action:'harvest',plots:[1],at:clock-60000,reloaded:true}));
     fm.crops=[{plot:1,key:fc[0].key,at:clock-1000}];`;
@@ -20,6 +21,87 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
     localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:clock+900000,note:'普通复查尚未到期'}));
     sm.view.state.rooms.push({id:90,type:'door',floor:1,col:0,width:1,level:1,builtAt:0,upgradeAt:null,stored:0,
       unpowered:false,incident:{kind:'raiders',hp:80,maxHp:80}});`;
+  const worldPatrol=raidWatch+`sm.view.env={...sm.view.env,unlockedTechs:['tech_drone_network']};
+    sm.view.state.rooms.at(-1).incident=null;
+    localStorage.setItem('arkengine:auto-farm:schedule:v1',JSON.stringify({nextAt:clock+3600000,expeditionAt:clock+2400000}));`;
+  const stalled=`km.view.stocks[0].priceCents=1000;km.view.stocks[0].stale=true;`;
+  await t.test('大世界救灾：巡检尚未返回时不卖出，确认火灾后先救援',async()=>{
+    await setupFeatures(worldPatrol+`sm.view.state.rooms.at(-1).incident={kind:'fire',hp:80,maxHp:80};
+      const request=window.fetch;window.fetch=(url,options)=>{
+        if(url==='/api/shelter'&&!sm.resumePatrol)return new Promise(resolve=>{sm.resumePatrol=()=>resolve(request(url,options));});
+        return request(url,options);
+      };`,'/stock');
+    await until(()=>evaluate(`typeof sm.resumePatrol==='function'&&km.reads>0`),'stock read overlaps patrol');
+    for(let tick=0;tick<9;tick++)await pulse();
+    assert.deepEqual(await evaluate('km.calls'),[]);
+    await evaluate('sm.resumePatrol()');
+    await drive(`sm.calls.some(call=>call.type==='rescue_incident')`,'delayed patrol preempts sale',30);
+    assert.deepEqual(await evaluate('km.calls'),[]);
+  });
+  await t.test('后台股市：停滞旧仓后台核对，不打开交易页、不改持仓',async()=>{
+    await setupFeatures(worldPatrol+stalled);
+    await drive(`${stock}.nextAt>clock`,'background stock quote');
+    assert.equal(await evaluate(`${stock}.valuation.positions[0].status`),'holding');
+    assert.equal(await evaluate(`${stock}.owned['1'].shares`),10);
+    assert.equal(await evaluate('km.reads'),1);
+    assert.deepEqual(await evaluate(`fm.calls.filter(call=>call.path==='/stock')`),[]);
+    assert.deepEqual(await evaluate('km.calls'),[]);
+  });
+  await t.test('后台股市：查到卖出条件后进页重新核价，报价改变不沿用旧信号',async()=>{
+    await setupFeatures(worldPatrol+`const navigate=navFarm;window.navFarm=path=>{if(path==='/stock'){${stalled}}navigate(path);};`);
+    await drive(`${stock}.nextAt>clock&&location.pathname!=='/stock'`,'stock recheck cancels stale signal');
+    assert.ok(await evaluate('km.reads>=2'));
+    assert.equal(await evaluate(`fm.calls.filter(call=>call.path==='/stock').length`),1);
+    assert.deepEqual(await evaluate('km.calls'),[]);
+  });
+  await t.test('大世界救灾：股市查完回避难所驻留，未到预约也发现火灾并核对归岗',async()=>{
+    await setupFeatures(worldPatrol+stalled+`sm.endRescue=true;`,'/stock');
+    await drive(`location.pathname==='/shelter'&&${stock}.nextAt>clock`,'stock leaves for shelter standby',20);
+    await evaluate(`sm.view.state.rooms.at(-1).incident={kind:'fire',hp:80,maxHp:80};`);
+    await pulse(31000);
+    await drive(`sm.calls.some(call=>call.type==='rescue_incident')&&JSON.parse(${shelterPending})===null`,'standby patrol confirms rescue',30);
+    assert.deepEqual(await evaluate(`sm.calls.filter(call=>call.type==='rescue_incident').map(call=>call.roomId)`),[90]);
+    assert.equal(await evaluate('sm.view.state.residents.some(person=>person.roomId===90)'),false);
+    assert.deepEqual(await evaluate('km.calls'),[]);
+  });
+  await t.test('大世界救灾：来袭抢在股市卖出前，救援没有进展时不连点',async()=>{
+    await setupFeatures(worldPatrol+`sm.rescueNoProgress=true;sm.view.state.rooms.at(-1).incident={kind:'raiders',hp:80,maxHp:80};`,'/stock');
+    await drive(`sm.calls.length===1&&JSON.parse(${shelterPending})===null`,'world raid preempts sale',35);
+    await pulse(35000);await pulse(5000);
+    assert.deepEqual(await evaluate('sm.calls.map(call=>call.type)'),['rescue_incident']);
+    assert.deepEqual(await evaluate('km.calls'),[]);
+  });
+  await t.test('大世界救灾：同房新火灾不继承前次停发，解除后恢复后台查价',async()=>{
+    await setupFeatures(worldPatrol+stalled+`sm.rescueNoProgress=true;
+      sm.view.state.rooms.at(-1).incident={kind:'fire',hp:80,maxHp:80,startedAt:clock-5000};`,'/stock');
+    const clear=`JSON.parse(${shelterPending})===null&&!${shelterSchedule}.defenseWaitKey&&!${shelterSchedule}.rescueStops?.length`;
+    await drive(`${shelterSchedule}.rescueStops?.length===1&&!!${shelterSchedule}.defenseWaitKey`,'no progress recorded',35);
+    await pulse(31000);await pulse();
+    assert.equal(await evaluate('sm.calls.length'),1);
+    await evaluate(`sm.rescueNoProgress=false;sm.endRescue=true;sm.view.state.rooms.at(-1).incident.startedAt=clock;`);
+    const reads=await evaluate('km.reads');
+    await pulse(31000);
+    await drive(`sm.calls.length===2&&${clear}&&km.reads>${reads}&&${stock}.nextAt>clock`,'new fire handled and quotes resumed',35);
+    assert.deepEqual(await evaluate(`sm.calls.map(call=>[call.type,call.roomId])`),[['rescue_incident',90],['rescue_incident',90]]);
+    assert.equal(await evaluate('sm.view.state.residents.some(person=>person.roomId===90)'),false);
+    assert.deepEqual(await evaluate('km.calls'),[]);
+    assert.deepEqual(await evaluate(`fm.calls.filter(call=>call.path==='/stock')`),[]);
+  });
+  await t.test('大世界救灾：事件未解除时检查股市只排队，解除后再核价卖出',async()=>{
+    await setupFeatures(worldPatrol+`sm.rescueNoProgress=true;sm.view.state.rooms.at(-1).incident={kind:'fire',hp:80,maxHp:80};
+      const stockLink=document.createElement('a');stockLink.href='/stock';stockLink.textContent='模型股市';
+      stockLink.onclick=event=>{event.preventDefault();navFarm('/stock');};document.body.append(stockLink);`,'/stock');
+    await drive(`!!${shelterSchedule}.defenseWaitKey&&JSON.parse(${shelterPending})===null`,'fire awaiting verification',35);
+    await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('stock-check').click()`);
+    for(let tick=0;tick<12;tick++)await pulse();
+    assert.deepEqual(await evaluate('km.calls'),[]);
+    assert.deepEqual(await evaluate(`fm.calls.filter(call=>call.path==='/stock')`),[]);
+    assert.equal(await evaluate('sm.calls.length'),1);
+    await evaluate(`sm.view.state.rooms.at(-1).incident=null;`);await pulse(31000);
+    await drive(`!${shelterSchedule}.defenseWaitKey&&${stock}.entries[0]?.result==='success'&&location.pathname!=='/stock'`,'queued review after fire',45);
+    assert.deepEqual(await evaluate('km.calls.map(call=>call.action)'),['sell']);
+    assert.equal(await evaluate(`fm.calls.filter(call=>call.path==='/stock').length`),1);
+  });
   await t.test('普通预约公平性：避难所再次到期不能插到久等股市前，股市完成后继续避难所',async()=>{
     await setupFeatures(`localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:clock-1000,note:'刚到期的短间隔接续'}));`);
     await drive(`fm.calls.some(c=>c.type==='navigate')`,'first due feature navigation');
@@ -144,8 +226,46 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
     await drive(`sm.calls.some(c=>c.type==='rescue_incident'&&c.roomId===90)`,'finished response permits defense',30);
     assert.equal(await evaluate(`${stock}.pending.id`),original);assert.equal(await evaluate('km.calls.length'),1);
   });
+  await t.test('股市救灾交接：同步发送异常保留未知原单，不永久锁住救援',async()=>{
+    await setupFeatures(worldPatrol+`const request=window.fetch;km.attempts=0;
+      window.fetch=(url,options)=>{
+        if(url==='/api/stock'&&options?.method==='POST'){km.attempts++;throw new TypeError('synchronous transport error');}
+        return request(url,options);
+      };`,'/stock');
+    await drive('km.attempts===1&&!km.busy','synchronous stock failure',20);
+    const original=await evaluate(`${stock}.pending.id`);
+    await evaluate(`sm.view.state.rooms.at(-1).incident={kind:'leak',hp:80,maxHp:80};`);
+    await pulse(31000);
+    await drive(`sm.calls.some(call=>call.type==='rescue_incident')`,'sync failure yields to rescue',20);
+    assert.equal(await evaluate(`${stock}.pending.id`),original);
+    assert.ok(await evaluate(`${stock}.pending.responseAt>=${stock}.pending.at`));
+    assert.equal(await evaluate(`${stock}.pending.result`),null);
+    assert.equal(await evaluate(`${stock}.entries[0].result`),'reserved');
+    assert.equal(await evaluate('km.attempts'),1);
+  });
+  for(const transport of ['JSON','Request'])await t.test(`股市救灾交接：人工${transport}确认原单时不沿用上次回执，长等待只提示一次`,async()=>{
+    await setupFeatures(worldPatrol+`km.mode='deferred';`,'/stock');
+    await drive(`!!${stock}.pending?.responseAt&&!km.busy`,'first response recorded',20);
+    const original=await evaluate(`${stock}.pending.id`);
+    await evaluate(`km.deferPost=true;
+      ${transport==='Request'?`window.stockTransport=(url,options)=>fetch(new Request(new URL(url,location.href),options));`:''}
+      void stockAct('sell',{});sm.view.state.rooms.at(-1).incident={kind:'fire',hp:80,maxHp:80};`);
+    await until(()=>evaluate(`typeof km.resolvePost==='function'`),'manual confirmation in flight');
+    await pulse(92000);await pulse(3000);await pulse(3000);
+    assert.equal(await evaluate('location.pathname'),'/stock');
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+    assert.equal(await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(event=>event.type==='stock-response-wait').length`),1);
+    await evaluate(`km.deferPost=false;km.resolvePost();`);
+    await drive(`sm.calls.some(call=>call.type==='rescue_incident')`,'manual response yields to rescue',25);
+    assert.equal(await evaluate(`${stock}.pending.id`),original);
+    assert.equal(await evaluate('km.calls.length'),2);
+    assert.equal(await evaluate('new Set(km.calls.map(call=>call.idempotencyKey)).size'),1);
+  });
 
-  await t.test('跨页防守原单：升级快照迟到仍可独立增援，旧读取不能确认原工程或紧急动作',async()=>{
+  const legacyReturn=`sm.mode='success';sm.view.state.residents.find(person=>person.id===5).roomId=90;
+    localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({...${shelterSchedule},nextAt:0,
+      campaign:{roles:[],trips:[],attempts:[],heals:[],trainingRest:[],defense:[{id:5,room:90,from:4,at:clock-600000}]}}));`;
+  await t.test('跨页防守原单：升级快照迟到仍可独立复岗，旧读取不能确认原工程或紧急动作',async()=>{
     await setupFeatures(raidWatch+`const door=sm.view.state.rooms.at(-1);door.incident=null;
       sm.view=${JSON.stringify(levelGateView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
       sm.view.state.rooms.push(door);sm.beforeConstructionView=structuredClone(sm.view);sm.staleConstruction=true;
@@ -162,8 +282,8 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
     const original=await evaluate(`JSON.parse(${shelterPending})`);
     assert.equal(original.kind,'upgrade');
     await drive(`location.pathname==='/activities/expedition'&&JSON.parse(localStorage.getItem('arkengine:auto-shelter:schedule:v1')).pendingReadOnly`,'construction read-only wait',80);
-    await evaluate(`for(const view of [sm.view,sm.beforeConstructionView])view.state.rooms.find(r=>r.id===90).incident={kind:'raiders',hp:80,maxHp:80};`);
-    await drive(`sm.calls.some(c=>c.type==='assign'&&c.roomId===90)`,'independent reinforcement while construction snapshot is stale',50);
+    await evaluate(`${legacyReturn}sm.beforeConstructionView.state.residents.find(person=>person.id===5).roomId=90;`);
+    await drive(`sm.calls.some(c=>c.type==='assign'&&c.residentId===5&&c.roomId===4)`,'independent return while construction snapshot is stale',50);
     await until(()=>evaluate(`Boolean(JSON.parse(${shelterPending})?.emergency?.result?.campaignProof)`),'defense receipt belongs to emergency record');
     assert.equal(await evaluate(`JSON.parse(${shelterPending}).id`),original.id);
     await pulse(5000);await pulse(1000);
@@ -200,22 +320,21 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
     }
   });
 
-  await t.test('隔离防守：原领取已返回但结果未知，增援追击及刷新复岗均保留原单且不重领',async()=>{
+  await t.test('隔离防守：原领取已返回但结果未知，不盲派整批，刷新复岗仍保留原单且不重领',async()=>{
     await setupFeatures(raidWatch+`sm.view.state.rooms.at(-1).incident=null;sm.view.state.rooms.find(r=>r.type==='scrap').stored=63;
       sm.mode='error';localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'原领取待核对'}));
       localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({...JSON.parse(localStorage.getItem('arkengine:auto-stock:config:v1')),trade:false}));`,'/shelter');
     await drive(`location.pathname==='/activities/expedition'&&JSON.parse(${shelterPending})?.result?.status===503`,'returned original collection retained',90);
     const original=await evaluate(`JSON.parse(${shelterPending})`);
-    const posts=await evaluate('sm.view.state.residents.map(p=>({id:p.id,room:p.roomId}))');
-    await evaluate(`sm.mode='success';sm.view.state.rooms.at(-1).incident={kind:'raiders',hp:80,maxHp:80};`);
-    await drive(`sm.calls.some(c=>c.type==='assign'&&c.roomId===90)`,'independent defense does not wait for original receipt',50);
-    await drive(`sm.view.state.residents.every(p=>p.roomId===90)&&!JSON.parse(${shelterPending}).emergency`,'all defenders confirmed in separate records',120);
+    const posts=await evaluate('sm.view.state.residents.map(p=>({id:p.id,room:p.id===5?4:p.roomId}))');
+    await evaluate(`${legacyReturn}sm.view.state.rooms.at(-1).incident={kind:'raiders',hp:80,maxHp:80};`);
+    await pulse(31000);await pulse(1000);
+    assert.deepEqual(await evaluate('sm.calls.map(call=>call.type)'),['collect_all']);
     assert.deepEqual(await evaluate(`JSON.parse(${shelterPending})`),original);
     await reloadFeatures();
-    await evaluate(`sm.view.state.rooms.at(-1).incident=null;sm.view.state.rooms.find(r=>r.id===1).incident={kind:'raiders',hp:30,maxHp:80};`);
-    await drive(`sm.view.state.residents.every(p=>p.roomId===1)&&!JSON.parse(${shelterPending}).emergency`,'pursue after refresh without replaying original request',150);
-    await evaluate(`sm.view.state.rooms.find(r=>r.id===1).incident=null;`);
+    await evaluate(`sm.view.state.rooms.at(-1).incident=null;`);
     await drive(`JSON.parse(localStorage.getItem('arkengine:auto-shelter:schedule:v1'))?.campaign?.defense?.length===0&&!JSON.parse(${shelterPending}).emergency`,'restore jobs while original remains unknown',160);
+    assert.deepEqual(await evaluate('sm.calls.map(call=>call.type)'),['collect_all','assign']);
     for(const post of posts)assert.equal(await evaluate(`sm.view.state.residents.find(p=>p.id===${post.id}).roomId`),post.room);
     assert.deepEqual(await evaluate(`JSON.parse(${shelterPending})`),original);
     assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='collect_all'||c.type==='collect').length`),1);
@@ -226,7 +345,7 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
     sm.mode='error';localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'原领取待核对'}));
     localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({...JSON.parse(localStorage.getItem('arkengine:auto-stock:config:v1')),trade:false}));`;
   const originalReturned=`JSON.parse(${shelterPending})?.result?.responseFinishedAt>0`;
-  await t.test('隔离防守：响应头已到但正文仍在传输时不写入，正文结束后才用新快照增援',async()=>{
+  await t.test('隔离防守：响应头已到但正文仍在传输时不写入，正文结束后才用新快照复岗',async()=>{
     await setupFeatures(isolatedStart+`const fixtureFetch=window.fetch;window.fetch=async(url,options)=>{
       const response=await fixtureFetch(url,options);
       if(url==='/api/shelter/action'&&JSON.parse(options.body).action.type==='collect_all')
@@ -234,17 +353,17 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
       return response;
     };`,'/shelter');
     await drive(`typeof sm.finishOriginalBody==='function'&&JSON.parse(${shelterPending})?.result?.status===503`,'response headers observed');
-    await evaluate(`sm.mode='success';sm.view.state.rooms.at(-1).incident={kind:'raiders',hp:80,maxHp:80};`);
+    await evaluate(legacyReturn);
     await pulse(31000);await pulse(1000);
     assert.equal(await evaluate('sm.calls.length'),1);
     assert.equal(await evaluate(`JSON.parse(${shelterPending}).result.responseFinishedAt??null`),null);
     await evaluate('sm.finishOriginalBody();');
-    await drive(`sm.calls.some(c=>c.type==='assign'&&c.roomId===90)`,'complete response permits independent defense',50);
+    await drive(`sm.calls.some(c=>c.type==='assign'&&c.residentId===5&&c.roomId===4)`,'complete response permits independent return',50);
     assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='collect_all').length`),1);
   });
   await t.test('隔离防守：紧急调岗也未知时只保留两份记录，刷新后不重复或继续叠加',async()=>{
     await setupFeatures(isolatedStart,'/shelter');await drive(originalReturned,'original returned');
-    await evaluate(`sm.mode='success';sm.assignUnknown=true;sm.view.state.rooms.at(-1).incident={kind:'raiders',hp:80,maxHp:80};`);
+    await evaluate(`${legacyReturn}sm.assignUnknown=true;`);
     await drive(`Boolean(JSON.parse(${shelterPending})?.emergency)`,'emergency reserved separately',60);
     const original=await evaluate(shelterPending);
     await pulse(31000);await reloadFeatures();await pulse(31000);await pulse(1000);
@@ -258,16 +377,19 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
     const original=await evaluate(shelterPending);
     await evaluate(`const originalSet=Storage.prototype.setItem;Storage.prototype.setItem=function(key,value){
       if(key==='arkengine:auto-shelter:pending:v1'&&JSON.parse(value)?.emergency)throw Error('fixture emergency storage failure');return originalSet.call(this,key,value);};
-      sm.mode='success';sm.view.state.rooms.at(-1).incident={kind:'raiders',hp:80,maxHp:80};`);
+      ${legacyReturn}`);
     await drive(`${shelfEnabled}==='false'`,'failed emergency persistence stops before request',60);
     assert.equal(await evaluate(shelterPending),original);assert.equal(await evaluate('sm.calls.length'),1);
   });
-  await t.test('隔离防守：未知调岗涉及的居民保留，其他在家居民仍能增援',async()=>{
+  await t.test('隔离防守：未知调岗涉及的居民保留，不能用无法排除本人的一键救援',async()=>{
     await setupFeatures(raidWatch+`localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({...JSON.parse(localStorage.getItem('arkengine:auto-stock:config:v1')),trade:false}));
       localStorage.setItem('arkengine:auto-shelter:pending:v1',JSON.stringify({id:'unknown-assignment',at:clock-60000,kind:'assign',targets:[5,4],vaultNo:77,
         before:{serverTime:clock-60000,collected:0,day:sm.view.state.daily.day,month:sm.view.state.season.month,room:null},
         result:{status:503,outcome:'http-error',responseFinishedAt:clock-1000}}));`);
-    await drive(`sm.view.state.residents.filter(p=>p.id!==5).every(p=>p.roomId===90)&&!JSON.parse(${shelterPending}).emergency`,'only independent residents reinforce',160);
+    await drive(`sm.reads>0`,'read the incident with unknown assignment',45);
+    await pulse(31000);await pulse(31000);
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+    assert.equal(await evaluate(`JSON.parse(${shelterPending}).emergency??null`),null);
     assert.equal(await evaluate('sm.view.state.residents.find(p=>p.id===5).roomId'),null);
     assert.ok(await evaluate('sm.calls.every(c=>c.residentId!==5)'));
     assert.equal(await evaluate(`JSON.parse(${shelterPending}).id`),'unknown-assignment');
@@ -289,7 +411,7 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
   });
   await t.test('隔离防守：双记录关联损坏时保留原文并暂停，不能当作新操作重放',async()=>{
     await setupFeatures(isolatedStart,'/shelter');await drive(originalReturned,'original returned before corrupt journal');
-    await evaluate(`sm.mode='success';sm.assignUnknown=true;sm.view.state.rooms.at(-1).incident={kind:'raiders',hp:80,maxHp:80};`);
+    await evaluate(`${legacyReturn}sm.assignUnknown=true;`);
     await drive(`Boolean(JSON.parse(${shelterPending})?.emergency)`,'emergency exists before corrupting linkage',60);
     await evaluate(`const record=JSON.parse(${shelterPending});record.emergency.blockedBy='different-original';localStorage.setItem('arkengine:auto-shelter:pending:v1',JSON.stringify(record));`);
     const raw=await evaluate(shelterPending),calls=await evaluate('sm.calls.length');
@@ -300,7 +422,7 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
   await t.test('隔离防守：紧急窗口打开后总暂停仍取消发送，保留原单和库存',async()=>{
     await setupFeatures(isolatedStart,'/shelter');await drive(originalReturned,'original returned before owner pause');
     const original=await evaluate(shelterPending),resources=await evaluate('sm.view.state.resources');
-    await evaluate(`sm.mode='success';sm.view.state.rooms.at(-1).incident={kind:'raiders',hp:80,maxHp:80};`);
+    await evaluate(`${legacyReturn}sm.quickAssign=false;`);
     await drive(`!!document.querySelector('[data-staff-dialog]')`,'independent defense window before pause',60);
     await evaluate("localStorage.setItem('arkengine:auto-expedition:enabled:v1','false');");await pulse(31000);
     assert.equal(await evaluate(shelterPending),original);assert.equal(await evaluate('sm.calls.length'),1);
@@ -341,6 +463,7 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
   await t.test('玩法隔离人员轮换：避难所到时限先完成已开始的换位，再让股市运行且不重放',async()=>{
     const schedule=`JSON.parse(localStorage.getItem('arkengine:auto-shelter:schedule:v1'))`;
     const moves=`sm.calls.filter(c=>c.type==='assign')`;
+    const rotation=[[1,null],[3,2],[2,4],[1,3]];
     await setupFeatures(`localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
       localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
       const original=sm.view.state.rooms[0],adult=sm.view.state.residents[0];
@@ -349,13 +472,15 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
         stats:{str:10,per:10,end:17,cha:3,int:3,agi:10,lck:3},hp:i<3?100:1}));
       Object.assign(sm.view.state.residents[0].stats,{str:5,agi:17,per:0,end:0});
       Object.assign(sm.view.state.residents[1].stats,{str:0,agi:10,per:17,end:0});
-      Object.assign(sm.view.state.residents[2].stats,{str:10,agi:0,per:10,end:0});`,'/shelter');
+      Object.assign(sm.view.state.residents[2].stats,{str:10,agi:0,per:10,end:0});`+recordedAllocation(rotation),'/shelter');
     await drive(`${moves}.length===1&&JSON.parse(${shelterPending})===null`,'allocation first step confirmed').catch(async error=>{
       error.message+=JSON.stringify(await evaluate(`({calls:sm.calls,schedule:${schedule},pending:${shelterPending},staff:document.getElementById('ark-auto-expedition').shadowRoot.getElementById('shelter-staff-status').textContent})`));throw error;
     });
     const first=await evaluate(`${moves}[0]`);
+    assert.equal(await evaluate('km.calls.length'),0);
     await pulse(301000);await drive(done,'original swap finishes within the handoff before stock runs');
-    assert.equal(await evaluate(`${moves}.length`),4);assert.equal(await evaluate(`${schedule}.swap`),null);
+    assert.deepEqual(await evaluate(`${moves}.map(call=>[call.residentId,call.roomId])`),rotation);
+    assert.equal(await evaluate(`${schedule}.swap`),null);
     assert.deepEqual(await evaluate('km.calls.map(c=>c.action)'),['sell']);
     await pulse(61000);await drive(`${schedule}.swap===null&&location.pathname==='/activities/expedition'`,'later visit does not replay the completed swap',240);
     assert.equal(await evaluate(`${moves}.length`),4);assert.deepEqual(await evaluate(`${moves}[0]`),first);
@@ -399,11 +524,14 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
     assert.equal(await evaluate(farmPending),original);assert.equal(await evaluate('km.calls.length'),1);assert.equal(await evaluate('sm.calls.length'),1);
   });
   await t.test('玩法隔离：其他玩法仍在核对时避难所让出页面，不将自己永久关闭',async()=>{
-    await setupFeatures(`${oldFarm}localStorage.setItem('arkengine:auto-farm:enabled:v1','true');`,'/shelter');
+    await setupFeatures(`${oldFarm}fm.crops[0].at=clock-120000;localStorage.setItem('arkengine:auto-farm:enabled:v1','true');`,'/shelter');
+    const original=await evaluate(farmPending);
     await drive(`location.pathname==='/farm'`,'yield to active farm reconciliation');
     assert.equal(await evaluate(shelfEnabled),'true');assert.equal(await evaluate('sm.calls.length'),0);assert.equal(await evaluate('km.calls.length'),0);
     assert.ok(await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-shelter:schedule:v1')).nextAt<=clock+60000`));
     await drive(`localStorage.getItem('arkengine:auto-farm:enabled:v1')==='false'`,'farm original remains unknown');
+    assert.equal(await evaluate(farmPending),original);
+    assert.equal(await evaluate(`fm.calls.filter(c=>['plant','harvest'].includes(c.type)).length`),0);
     await pulse(61000);await drive(`sm.calls.length===1&&${done}`,'remaining features resume without manual restart');
     assert.equal(await evaluate(shelfEnabled),'true');assert.equal(await evaluate('sm.calls.length'),1);assert.equal(await evaluate('km.calls.length'),1);
   });

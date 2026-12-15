@@ -46,11 +46,13 @@ export async function shelterConfirmationTests({t,setupShelter,reloadShelter,eva
     await drive(`sm.tab==='居民'`,'resident tab has opened');
     const at=await evaluate('clock');
     const status=()=>evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('status').textContent`);
-    assert.match(await status(),/等待.*(?:查找指定居民|居民详情)/,'read-only preparation does not wait for another heartbeat');
+    await until(async()=>/等待.*(?:查找指定居民|居民详情)/.test(await status()),'queue preparation without advancing the clock',2000);
+    assert.equal(await evaluate('clock'),at);
     const actions=()=>evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>e.type==='action')`);
     const first=await actions();assert.equal(first.length,1);
     await pulse(499);assert.equal((await actions()).length,1,'no click before the half-second cooldown');
     await pulse(1);
+    await until(async()=>(await actions()).length===2,'second preparation at the same simulated deadline',2000);
     const next=await actions();assert.equal(next.length,2);
     assert.equal(next[1].at-at,500,'read-only preparation uses the short delay');
     assert.equal(await evaluate('sm.calls.length'),0,'navigation does not submit an assignment');
@@ -134,7 +136,11 @@ export async function shelterConfirmationTests({t,setupShelter,reloadShelter,eva
     const timings=await evaluate('sm.slowReadTimings.filter(t=>t.end!==null)');
     assert.ok(timings.length>0);assert.ok(timings.every(t=>t.end-t.start>=4000),'all completed reads retain their injected latency');
     assert.equal(events.filter(e=>e.type==='shelter-work-cancelled').length,0);
-    assert.ok(events.some(e=>e.type==='shelter-confirmed'&&e.data.kind==='assign'));
+    const archived=await evaluate(`${state}.assignmentRecovery`);
+    assert.equal(archived.outcome,'target-observed');assert.equal(archived.original.result.outcome,'ok');
+    assert.deepEqual(archived.original.targets,[5,5]);
+    assert.ok(events.some(event=>event.type==='shelter-assignment-reconciled'&&event.data.operation===archived.original.id));
+    assert.equal(await evaluate('sm.view.state.residents.find(person=>person.id===5).roomId'),5);
   });
   for(const latency of [0,4000,7000])await t.test('确认并行准备：五秒等待与'+latency+'毫秒读取重叠，发送仍用新状态',async()=>{
     await setupShelter(scene()+`Math.random=()=>.9999;window.schedulerProbe={checks:0};sm.confirmChecks=[];sm.confirmWrites=[];

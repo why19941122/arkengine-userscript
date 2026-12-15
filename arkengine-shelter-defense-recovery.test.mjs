@@ -30,6 +30,25 @@ function scene(from=4){
 const run=(v,r,c=cfg)=>api.plan(api.model(v),c,r);
 const normalized=x=>JSON.parse(JSON.stringify(x));
 
+test('defense recovery: manual control blocks only native batches that could pull the adult away',()=>{
+  const {v,r,p}=scene();r.defense=[];r.defenseManual=[5];
+  const door=v.state.rooms.find(room=>room.id===90);
+  door.incident={kind:'raiders',hp:80,maxHp:80};
+  assert.deepEqual(normalized(run(v,r).actions.map(action=>action.room)),[90]);
+  p.roomId=5;
+  const plan=run(v,r);assert.equal(plan.busy,true);assert.equal(plan.actions.length,0);
+  assert.match(plan.notes.join(''),/人工/);
+  p.away={kind:'explore'};assert.equal(run(v,r).actions[0].room,90);p.away=null;
+  p.roomId=90;v.state.rooms[0].incident={kind:'fire'};
+  assert.deepEqual(normalized(run(v,r).actions.map(action=>action.room)),[90]);
+  door.incident=null;assert.equal(run(v,r).actions.length,0);
+  v.state.rooms[0].incident=null;
+  const cleared=api.reconcile(api.model(v),{campaign:r});
+  assert.deepEqual(normalized(cleared.campaign.defenseManual),[]);
+  door.incident={kind:'raiders',hp:80,maxHp:80};p.roomId=5;
+  assert.equal(run(v,cleared.campaign).actions[0].room,90);
+});
+
 test('defense recovery: unavailable origin no longer strands a worker when a safe productive vacancy exists',()=>{
   const {v,r}=scene(999),before=JSON.stringify([v,r]);
   assert.equal(run(v,r,{...cfg,development:false}).actions.length,0);

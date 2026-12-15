@@ -9,7 +9,7 @@ import {continuousLevelSeed,continuousLevelMaterialsSeed} from './arkengine-shel
 import {levelEfficiencySeed} from './arkengine-shelter-level-efficiency.fixture.mjs';
 import {parent72Scene} from './arkengine-shelter-parent72.fixture.mjs';
 import {createShelterResourceSimulation} from './arkengine-shelter-resource-simulation.mjs';
-import {campaignView,levelGateView,upperStageView,materialCycleView,storageChoiceView,handyMaterialView,capacityRouteView,powerPrerequisiteView,digPowerPrerequisiteView,fullPowerPrerequisiteView,workshopUpgradeView,multiWorkshopView,workshopBuildView,workshopPowerCycleView,materialProducerCycleView,populationGrowthView,familyGrowthView,workshopChurnView,dormWorkshopCycleView,familyWorkshopCycleView,workshopFamilyReturnView} from './arkengine-shelter-campaign.fixture.mjs';
+import {campaignView,levelGateView,upperStageView,materialCycleView,storageChoiceView,handyMaterialView,capacityRouteView,powerPrerequisiteView,digPowerPrerequisiteView,fullPowerPrerequisiteView,workshopUpgradeView,multiWorkshopView,workshopBuildView,workshopPowerCycleView,materialProducerCycleView,populationGrowthView,familyGrowthView,workshopChurnView,dormWorkshopCycleView,familyWorkshopSupplyView,workshopFamilyReturnView,workshopFamilyRelief} from './arkengine-shelter-campaign.fixture.mjs';
 
 export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluate,drive,pulse,until,trustedStaffKey,withShelterBackground,injectAutomation}){
   const key='arkengine:auto-shelter:campaign:v1',state=`JSON.parse(localStorage.getItem('arkengine:auto-shelter:schedule:v1'))`,
@@ -71,6 +71,93 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     const s=await evaluate('sm.view.state');
     assert.ok(s.residents.some(p=>p.roomId===2),'餐厅保留供给者');assert.ok(s.residents.some(p=>p.roomId===3));
     assert.ok(s.residents.some(p=>p.roomId===room.id));
+  });
+  await t.test('探险轮换：先送差一点满级的居民，归队快照确认满级后换人，刷新不重派',async()=>{
+    await setupShelter(levelingSetup+`sm.fixtureSearch=location.search;sm.view.state.dismissalXp=0;
+      sm.view.drops.minMinutes=120;const people=sm.view.state.residents;
+      Object.assign(people[3],{xp:7203,hp:394});Object.assign(people[4],{xp:7202,hp:388});
+      Object.assign(people[5],{xp:6912,hp:388,roomId:4});people[5].stats.int=10;
+      localStorage.setItem('${key}',JSON.stringify({...${JSON.stringify(defaults)},explore:true,sodaEfficiency:true}));`);
+    const starts=`sm.calls.filter(call=>call.type==='explore_start').map(call=>call.residentId)`;
+    await drive(`${starts}.length===1&&${pending}===null`,'first finishing trip');
+    assert.deepEqual(await evaluate(starts),[5]);
+    assert.equal(await evaluate(`${state}.campaign.trips[0].hours`),2);
+    await evaluate(`const entry=sm.view.state.explorers[0];entry.recalledAt=entry.startedAt+7200000;
+      entry.returnAt=entry.recalledAt+3600000;clock=entry.returnAt;sm.view.state.lastSettledAt=clock;
+      Object.assign(sm.view.state.residents.find(person=>person.id===5),{xp:7203,hp:394});
+      history.replaceState({},'','/shelter'+sm.fixtureSearch);renderShelter();`);
+    await reloadShelter();await drive(`sm.calls.some(call=>call.type==='explore_claim')&&${pending}===null`,'confirmed trainee return');
+    await drive(`${starts}.length===2&&${pending}===null`,'next trainee');
+    assert.deepEqual(await evaluate(starts),[5,6]);
+    assert.equal(await evaluate(`sm.calls.filter(call=>call.type==='explore_claim').length`),1);
+    await evaluate(`history.replaceState({},'','/shelter'+sm.fixtureSearch);renderShelter();`);
+    await reloadShelter();await drive(done,'level rotation reload');
+    assert.deepEqual(await evaluate(starts),[5,6]);
+    assert.equal(await evaluate(`sm.calls.some(call=>['retire','use_dismissal_xp'].includes(call.type))`),false);
+  });
+  await t.test('探险轮换：同样已过一轮时优先高智力，按出发回执而非计划更新轮换记录',async()=>{
+    await setupShelter(levelingSetup+`sm.view.state.dismissalXp=0;sm.view.drops.minMinutes=120;
+      const people=sm.view.state.residents;
+      Object.assign(people[3],{xp:7203,hp:394});Object.assign(people[4],{xp:6912,hp:388,roomId:4});
+      Object.assign(people[5],{xp:6912,hp:388});people[5].stats.int=10;
+      localStorage.setItem('${key}',JSON.stringify({...${JSON.stringify(defaults)},explore:true,sodaEfficiency:true}));
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({vaultNo:77,nextAt:0,note:'rotation',
+        campaign:{roles:[],attempts:[],heals:[],trainingRest:[],trips:[],levelingVisits:[
+          {id:5,at:clock-14400000,count:1},{id:6,at:clock-12600000,count:1}]}}));`);
+    await drive(`sm.calls.some(call=>call.type==='explore_start')&&${pending}===null`,'higher effective XP after one cycle');
+    assert.deepEqual(await evaluate(`sm.calls.filter(call=>call.type==='explore_start').map(call=>call.residentId)`),[6]);
+    assert.deepEqual(await evaluate(`${state}.campaign.levelingVisits.map(visit=>[visit.id,visit.count])`),[[5,1],[6,2]]);
+    const reason=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.find(event=>event.type==='shelter-campaign-confirmed'&&event.detail.includes('练级轮换'))?.detail`);
+    assert.match(reason,/智力10.*3\.00经验\/小时.*1个完整往返周期/);
+  });
+  const batchSetup=levelingSetup+`sm.fixtureSearch=location.search;const roster=sm.view.state;roster.dismissalXp=0;
+    roster.rooms.push({...roster.rooms[3],id:90,floor:3,col:2});roster.residents[4].roomId=90;
+    roster.residents[5].adultAt=clock+86400000;`;
+  await t.test('今日练级实测：刷新保留首检，只比较实际快照，简报不带名单，次日重置',async()=>{
+    const report=`${panel}.getElementById('shelter-lifecycle-report').textContent`;
+    await setupShelter(batchSetup+`localStorage.setItem('arkengine:auto-shelter:staff:v1','off');
+      localStorage.setItem('arkengine:auto-shelter:optimize:v1','false');roster.residents[3].xp=7201;roster.residents[4].xp=7195;`);
+    await drive(done,'record first completed adult roster');
+    const initial=await evaluate(`${state}.levelBaseline`);
+    assert.equal(initial.roster.length,5);assert.match(await evaluate(report),/今日练级实测.*以 5 名成人为起点/);
+    assert.match(await evaluate(report),/全所满级成人 0\/5/);
+    assert.match(await evaluate(report),/最快 #5，废料房 #90，预计北京时间/);
+    const revisit=async change=>{
+      await pulse(1000);
+      await evaluate(`clock=Math.max(clock,${state}.nextAt);${change}sm.view.state.lastSettledAt=clock;
+        history.replaceState({},'','/shelter'+sm.fixtureSearch);renderShelter();`);
+      await reloadShelter();await drive(done,'refresh observed roster');
+    };
+    await revisit(`clock+=3600000;sm.view.state.residents[0].xp=12;sm.view.state.residents[3].xp=7220;`);
+    assert.match(await evaluate(report),/同批 5 人.*2 人升级.*3 级.*新增 1 人满级.*有效经验 \+14/);
+    const summary=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(entry=>entry.type==='shelter-check').at(-1).data`;
+    const last=await evaluate(summary);
+    assert.equal(last.residentProgress.xp,14);assert.equal(last.residentProgress.finishers,1);
+    assert.match(await evaluate(report),/全所满级成人 1\/5.*2\/5 人经验增长/);
+    assert.equal(last.residentProgress.pace.perHour,Number((14*3600000/(last.residentProgress.at-initial.at)).toFixed(2)));
+    assert.doesNotMatch(JSON.stringify(last.residentProgress),/roster|residents|居民/);
+    assert.equal(typeof last.batchLearning.xp,'number');
+    await revisit('');assert.equal(await evaluate(`${summary}.residentProgress.xp`),14);
+    assert.deepEqual(await evaluate(`${state}.levelBaseline.roster`),initial.roster);
+    await revisit('clock+=86400000;');assert.match(await evaluate(report),/今日练级实测.*以 6 名成人为起点/);
+    assert.equal(await evaluate(`${summary}.residentProgress??null`),null);
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+  });
+  await t.test('批量练级：普通生产只集中一次，刷新保留岗位和六小时收取经验估算',async()=>{
+    await setupShelter(batchSetup);await drive(done,'complete collection leveling');
+    const moves=`sm.calls.map(action=>[action.type,action.residentId,action.roomId])`;
+    const calls=await evaluate(moves);assert.equal(calls.length,1);assert.equal(calls[0][0],'assign');
+    assert.ok([[4,90],[5,4]].some(([id,room])=>calls[0][1]===id&&calls[0][2]===room));
+    const report=`${panel}.getElementById('shelter-lifecycle-report').textContent`;
+    assert.match(await evaluate(report),/基础生产练级：未满级在岗 5 人.*6 小时/);
+    assert.equal(await evaluate(`sm.view.state.residents[3].roomId===sm.view.state.residents[4].roomId`),true);
+    await evaluate(`history.replaceState({},'','/shelter'+sm.fixtureSearch);renderShelter();`);
+    await reloadShelter();await drive(done,'collection leveling stable');assert.deepEqual(await evaluate(moves),calls);
+  });
+  await t.test('批量练级：优化关闭仍可查看估算，不调人、不花费',async()=>{
+    await setupShelter(batchSetup+`localStorage.setItem('arkengine:auto-shelter:optimize:v1','false');`);
+    await drive(done,'batch estimate read only');assert.deepEqual(await evaluate('sm.calls'),[]);
+    assert.match(await evaluate(`${panel}.getElementById('shelter-lifecycle-report').textContent`),/基础生产练级[\s\S]*集中练级仅估算，未开启：优化生产岗位分配/);
   });
   await t.test('成长优化：探险出发回执保存轮换记录，刷新后仍保留原出发时间',async()=>{
     await setupShelter(levelingSetup+`sm.view=${JSON.stringify(fourExplorerView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
@@ -299,7 +386,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
         origins:sm.assignmentOrigins,receipts:sm.receipts,construction:JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1')),
         campaign:JSON.parse(localStorage.getItem('${key}')),events:(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.slice(-40)})`),null,2));
   };
-  const settle=async label=>{try{await drive(done,label);await chainReport(label);}catch(e){await chainReport(label);throw Error(e.message+' '+JSON.stringify(await diagnose()));}};
+  const settle=async(label,rounds)=>{try{await drive(done,label,rounds);await chainReport(label);}catch(e){await chainReport(label);throw Error(e.message+' '+JSON.stringify(await diagnose()));}};
   const familyWorkerProbe=`sm.familyActive=0;sm.familyBeats=0;sm.familyReplies=[];
     setInterval(()=>sm.familyBeats++,5);const FamilyWorker=window.Worker;
     window.Worker=class extends FamilyWorker{
@@ -356,7 +443,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       s.residents.slice(4).forEach(p=>p.roomId=4);
       for(const id of [7,8])s.residents.push({...structuredClone(s.residents[3]),id,name:'优质居民'+id,roomId:4});
       for(const p of s.residents){if(p.id<=3){p.familyCooldownUntil=clock+86400000;continue;}
-        p.stats=Object.fromEntries(Object.keys(p.stats).map(k=>[k,p.id>=7?5:3]));p.stats.cha=1;}
+        p.stats=Object.fromEntries(Object.keys(p.stats).map(k=>[k,p.id>=7?10:3]));}
       localStorage.setItem('arkengine:auto-shelter:staff:v1','population');`));
     await drive(`sm.view.state.residents.filter(p=>[7,8].includes(p.id)).every(p=>p.roomId===5&&p.romance)&&!${pending}`,
       'higher base attributes selected and placed',160);
@@ -364,7 +451,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await reloadShelter();await drive(done,'confirmed family survives reload',150);
     assert.deepEqual(await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.roomId===5).map(c=>c.residentId).sort()'),[7,8]);
     const event=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.find(e=>e.type==='shelter-population'&&e.data.phase==='placing')`);
-    assert.equal(event.data.ranking,'base-attributes-fallback');assert.equal(event.data.assessment.baseTotal,31);
+    assert.equal(event.data.ranking,'base-attributes-fallback');assert.equal(event.data.assessment.baseTotal,70);
   });
   const parent72BrowserScene=()=>{const f=parent72Scene();return scene(f.campaign,`sm.view=${JSON.stringify(f.view)};
     clock=sm.view.serverTime;sm.ui20261109=true;sm.confirmFamily=true;
@@ -419,7 +506,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await setupFundedRecycler();
     await drive('!!document.querySelector("[data-construction-dialog]")','original recycler upgrade window');
     assert.match(await evaluate('document.querySelector("[data-construction-dialog]").textContent'),/废料回收站/);
-    await evaluate('sm.view.state.resources.scrap=2206;');
+    await evaluate('sm.view.state.resources.scrap=2306;');
     await drive(done,'finish visit after cancelled upgrade',220);
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="upgrade").length'),0);
     assert.equal(await evaluate(pending),null);
@@ -427,10 +514,12 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await drive(`sm.view.state.digging?.floor===8&&${pending}===null`,'confirmed eighth floor dig',200);
     assert.deepEqual((await evaluate('sm.calls')).filter(c=>['build','upgrade','dig'].includes(c.type)).map(c=>c.type),['dig']);
     assert.deepEqual((await evaluate(`${state}.constructionLedger`)).map(r=>[r.scrap,r.parts]),[[2206,0]]);
+    assert.equal(await evaluate('sm.view.state.resources.scrap'),100);
     assert.equal(await evaluate('sm.view.state.rooms.find(r=>r.id===4).upgradeAt'),null);
   });
   for(const role of ['training','medical','radio'])await t.test(`建设与养成仲裁浏览器：${role}新增调岗不能抢先于已就绪升级`,async()=>{
     const f=readyCampaignConstructionScene(role);
+    f.construction.dig=false;
     await setupShelter(scene(f.campaign,`sm.view=${JSON.stringify(f.view)};clock=sm.view.serverTime;sm.ui20261109=true;
       localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
       localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
@@ -449,7 +538,13 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await evaluate(`const r=sm.view.state.rooms.find(r=>r.id===4);clock=r.upgradeAt+1;r.level=2;r.upgradeAt=null;
       sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
       ${panel}.getElementById('shelter-check').click();`);
-    await drive(`sm.calls.some(c=>c.type==='assign'&&c.roomId===90)&&!${pending}`,'duty resumes with completed room and spent budget',120);
+    if(role==='radio'){
+      await drive(`location.pathname==='/shelter'`,'review old radio preference after upgrade');
+      await drive(done,'old radio setting stays disabled');
+      assert.equal(await evaluate(`${panel}.getElementById('shelter-campaign-radio').disabled`),true);
+      assert.equal(await evaluate(`sm.calls.some(c=>c.type==='assign'&&c.roomId===90)`),false);
+      assert.equal(await evaluate(pending),null);
+    }else await drive(`sm.calls.some(c=>c.type==='assign'&&c.roomId===90)&&!${pending}`,'duty resumes with completed room and spent budget',120);
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="upgrade").length'),1);
   });
   await t.test('新版UI：周任务跨页清除旧选择并按编号选队，只提交规划队伍',async()=>{
@@ -556,6 +651,30 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await evaluate('sm.rejectFive=false;');await pulse(await evaluate(`${state}.nextAt-clock+1000`));
     await drive(`sm.calls.some(c=>c.type==='assign'&&c.residentId===5)&&!${pending}`,'same page next visit rechecks the deferred resident',100);
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.residentId===5).length'),1);
+  });
+  await t.test('回收接班浏览器：训练室升级期间不抽走回收工，刷新后练成只回真实空位',async()=>{
+    await setupShelter(scene({training:true,trainTarget:10},`sm.ui20261109=true;
+      s.rooms.push(...[79,80].map((id,index)=>({...s.rooms[0],id,type:'training',trainStat:'end',floor:3,col:2+index,
+        level:1,upgradeAt:index===0?clock+3600000:null})));
+      Object.assign(s.residents[4],{roomId:79,xp:0,hp:100,training:.91,stats:{...s.residents[4].stats,end:2}});
+      Object.assign(s.residents[5],{roomId:4,xp:0,hp:100,stats:{...s.residents[5].stats,end:5}});
+      localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({vaultNo:77,nextAt:0,note:'训练室升级前已有接班',campaign:{
+        roles:[{id:5,room:79,role:'training',at:clock-600000,stat:'end',base:2,purpose:'current',finishCurrent:true,
+          until:clock+1800000,coveredScrap:4}],trips:[],attempts:[],heals:[],trainingRest:[]}}));`));
+    const moves=()=>evaluate(`sm.calls.filter(call=>call.type==='assign').map(call=>[call.residentId,call.roomId])`);
+    await settle('training upgrade keeps the recycler staffed');
+    assert.deepEqual(await moves(),[]);
+    const role=await evaluate(`${state}.campaign.roles.find(role=>role.id===5)`);
+    assert.equal(role.coveredScrap,4);assert.ok(role.until>role.upgradeUntil);assert.equal(role.destination,undefined);
+    await evaluate(`clock=${state}.nextAt;sm.view.state.lastSettledAt=clock;`);
+    await reloadCampaign();await settle('no substitute training upon reentry');
+    assert.deepEqual(await moves(),[]);assert.deepEqual(await evaluate(`${state}.campaign.roles.find(role=>role.id===5)`),role);
+    await evaluate(`const room=sm.view.state.rooms.find(room=>room.id===79);clock=room.upgradeAt+600000;
+      room.upgradeAt=null;room.level=2;sm.view.state.lastSettledAt=clock;
+      sm.view.state.residents[4].stats.end++;sm.view.state.residents[4].training=0;sm.view.state.residents[5].roomId=2;`);
+    await reloadCampaign();await drive(`sm.view.state.residents[4].roomId===4&&!${pending}`,'completed recycler returns to real vacancy');
+    assert.deepEqual(await moves(),[[5,4]]);
   });
   await t.test('训练室升级浏览器：40%及90%跨刷新不调岗、不弹确认，完成一格才返岗',async()=>{
     await setupShelter(scene({training:true},`sm.ui20261109=true;
@@ -688,13 +807,17 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='assign'&&c.residentId===5).length`),0);
     }
   });
-  await t.test('避难所弹窗恢复：取消按钮消失时明确暂停，未观察到取消不得清空原意图',async()=>{
+  await t.test('避难所弹窗恢复：确认身份变化且取消按钮消失，保留原单和窗口等待人工处理',async()=>{
     await setupShelter(trainingConfirmScene(`const confirm=fixtureConfirm;window.fixtureConfirm=(...args)=>{
       const result=confirm(...args),d=document.querySelector('[role="alertdialog"]');d.querySelector('h2').textContent='新版确认';
       d.querySelector('button').remove();return result;};`));
     await drive(`!!document.querySelector('[role="alertdialog"]')`,'missing cancel dialog');const original=await evaluate(pending);
-    await drive(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')==='false'`,'missing cancel stops');
-    assert.equal(await evaluate(`${pending}.id`),original.id);assert.equal(await evaluate(`!!document.querySelector('[role="alertdialog"]')`),true);
+    await drive(`${panel}.getElementById('status').textContent.includes('保留人工或原请求状态')`,'missing cancel waits');
+    await pulse(61000);await pulse();
+    assert.ok(original?.id);assert.deepEqual(await evaluate(pending),original);
+    assert.equal(await evaluate(`location.pathname`),'/shelter');
+    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')`),'true');
+    assert.equal(await evaluate(`document.querySelector('[role="alertdialog"] h2')?.textContent`),'新版确认');
     assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='assign'&&c.residentId===5).length`),0);
   });
   await t.test('训练确认退出：未知说明、错误说明引用或超时取消未发送动作，关闭自有窗口继续远征',async()=>{
@@ -909,7 +1032,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   const renewalScene=()=>scene({},`sm.confirmFamily=true;s.rooms.find(r=>r.id===4).width=3;
     for(const p of s.residents.slice(3))Object.assign(p,{roomId:4,xp:0,hp:100,stats:{str:3,per:3,end:3,cha:3,int:3,agi:3,lck:3}});
     for(const id of [7,8])s.residents.push({...structuredClone(s.residents[3]),id,name:'优质居民'+id,
-      stats:{str:8,per:8,end:8,cha:8,int:8,agi:8,lck:8}});
+      stats:{str:10,per:10,end:10,cha:10,int:10,agi:10,lck:10}});
     s.rooms.push({...s.rooms.find(r=>r.id===5),id:91,floor:3});
     for(const id of [9,10])s.residents.push({...structuredClone(s.residents[3]),id,name:'已有感情'+id,roomId:91,
       romance:{partnerId:id===9?10:9,progress:.3}});
@@ -966,11 +1089,11 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate('sm.calls.filter(c=>["build","upgrade","dig"].includes(c.type)).length'),0);
     assert.equal(await evaluate(`${state}.constructionLedger?.length||0`),0);
   });
-  await t.test('父母优化浏览器：基础属性与生育速度参与实际新配对，不单凭闲置优先',async()=>{
+  await t.test('父母优化浏览器：优先选择七项全10的在岗配偶，不以闲置替代属性门槛',async()=>{
     await setupShelter(scene({},`sm.confirmFamily=true;s.rooms.find(r=>r.id===4).width=3;
       for(const p of s.residents.slice(3))Object.assign(p,{xp:0,hp:100,stats:{str:3,per:3,end:3,cha:3,int:3,agi:3,lck:3}});
       for(const id of [7,8])s.residents.push({...structuredClone(s.residents[3]),id,name:'优质居民'+id,roomId:4,
-        stats:{str:8,per:8,end:8,cha:8,int:8,agi:8,lck:8}});
+        stats:{str:10,per:10,end:10,cha:10,int:10,agi:10,lck:10}});
       localStorage.setItem('arkengine:auto-shelter:staff:v1','population');
       localStorage.setItem('arkengine:auto-shelter:population:v1','14');`));
     await settle('quality parents actually placed');
@@ -1177,7 +1300,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate('sm.view.state.resources.scrap'),1750);assert.equal(await evaluate(pending),null);
   });
   const growthInvestmentBrowserScene=(limit=200)=>{
-    const f=growthInvestmentScene();f.construction.scrapLimit=limit;
+    const f=growthInvestmentScene();f.construction.scrapLimit=limit;f.construction.dig=false;
     return scene(f.campaign,`const growthSeed=${JSON.stringify(f)};sm.view=growthSeed.view;clock=sm.view.serverTime;
       localStorage.setItem('arkengine:auto-shelter:staff:v1','population');
       localStorage.setItem('arkengine:auto-shelter:population:v1','17');localStorage.setItem('arkengine:auto-shelter:level-target:v1','5');
@@ -1255,17 +1378,16 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     if('${reason}'==='disabled')policy.upgrade=false;
     localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(policy));`;
   await t.test('规划保留量浏览器：只够工程报价时等待，库存达到含保留量门槛后开工且刷新不重复',async()=>{
-    await setupShelter(growthInvestmentBrowserScene()+`
-      sm.view.state.resources.scrap=200;
-      localStorage.setItem('arkengine:auto-shelter:population:v1','7');`);
+    await setupShelter(growthInvestmentBrowserScene()+`sm.view.state.resources.scrap=200;`);
     await settle('construction waits for its scrap reserve');
     assert.equal(await evaluate(`sm.calls.filter(c=>['build','upgrade','dig'].includes(c.type)).length`),0);
     assert.equal(await evaluate('sm.view.state.resources.scrap'),200);
-    assert.match(await evaluate(`${state}.developmentTrace.active.latest.reason`),/尚缺 100 废料.*保留量/);
-    await evaluate('sm.view.state.resources.scrap=299;');
+    assert.match(await evaluate(`${state}.developmentTrace.active.latest.reason`),/达级备选「[^」]*仓库[^」]*」尚缺 100 废料.*保留量/);
+    await evaluate(`clock=Math.max(clock,${state}.nextAt);sm.view.state.lastSettledAt=clock;sm.view.state.resources.scrap=299;`);
     await reloadCampaign();await settle('one scrap below payment threshold');
     assert.equal(await evaluate(`sm.calls.filter(c=>['build','upgrade','dig'].includes(c.type)).length`),0);
-    await evaluate('sm.view.state.resources.scrap=300;');
+    assert.match(await evaluate(`${state}.developmentTrace.active.latest.reason`),/达级备选「[^」]*仓库[^」]*」尚缺 1 废料.*保留量/);
+    await evaluate(`clock=Math.max(clock,${state}.nextAt);sm.view.state.lastSettledAt=clock;sm.view.state.resources.scrap=300;`);
     await reloadCampaign();await settle('payment threshold reached');
     assert.deepEqual(await evaluate(`sm.calls.filter(c=>['build','upgrade','dig'].includes(c.type)).map(c=>[c.type,c.roomId])`),[['upgrade',100]],JSON.stringify(await diagnose()));
     assert.equal(await evaluate('sm.view.state.resources.scrap'),100);
@@ -1274,19 +1396,17 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate(`${state}.constructionLedger.length`),1);assert.equal(await evaluate(pending),null);
   });
   await t.test('规划保留量浏览器：确认窗口后提高保留量，取消提交并显示真实缺口',async()=>{
-    await setupShelter(growthInvestmentBrowserScene()+`
-      sm.view.state.resources.scrap=300;
-      localStorage.setItem('arkengine:auto-shelter:population:v1','7');`);
+    await setupShelter(growthInvestmentBrowserScene()+`sm.view.state.resources.scrap=300;`);
     await drive(`!!document.querySelector('[data-construction-dialog]')`,'reserve-sensitive upgrade confirmation');
     await evaluate(`const c=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));c.scrapReserve=101;
       localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(c));`);
     await settle('reserve changed during confirmation');
     assert.equal(await evaluate(`sm.calls.filter(c=>['build','upgrade','dig'].includes(c.type)).length`),0,JSON.stringify(await diagnose()));
     assert.equal(await evaluate('sm.view.state.resources.scrap'),300);assert.equal(await evaluate(pending),null);
-    // The changed setting starts a new Worker comparison. Re-enter the normal
-    // inspection cycle before asserting its completed funding explanation.
+    assert.match(await evaluate(`${state}.developmentTrace.active.latest.reason`),/达级备选「[^」]*仓库[^」]*」尚缺 1 废料.*保留量/);
+    await evaluate(`clock=Math.max(clock,${state}.nextAt);sm.view.state.lastSettledAt=clock;`);
     await reloadCampaign();
-    await drive(`${state}?.developmentTrace?.active?.latest?.reason?.includes('尚缺 1 废料')`,'new reserve plan ready');
+    await settle('new reserve plan ready');
     assert.match(await evaluate(`${state}.developmentTrace.active.latest.reason`),/尚缺 1 废料.*保留量/);
     assert.equal(await evaluate(`sm.calls.filter(c=>['build','upgrade','dig'].includes(c.type)).length`),0);
   });
@@ -1586,9 +1706,12 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await settle('resume swap without releasing manufacturing');
     assert.deepEqual(await evaluate('sm.calls.filter(c=>c.type==="assign").slice(0,2).map(c=>[c.residentId,c.roomId])'),[[118,9],[113,1032]],JSON.stringify(await diagnose()));
     assert.equal(await evaluate(`${state}.swap`),null);assert.equal(await evaluate(`${state}.campaign.materials.id`),1022);
-    assert.equal(await evaluate('sm.calls.filter(c=>["upgrade","dig","build"].includes(c.type)).length'),0);
+    assert.deepEqual(await evaluate('sm.calls.filter(c=>["upgrade","dig","build"].includes(c.type)).map(c=>c.type)'),['dig']);
+    assert.equal(await evaluate('sm.view.state.digging.floor'),seed.view.state.depth+1);
+    assert.equal(await evaluate('sm.view.state.resources.parts'),seed.view.state.resources.parts);
     const count=await evaluate('sm.calls.filter(c=>c.type==="assign").length');
     await reloadCampaign();await settle('completed swap survives reload');
+    assert.deepEqual(await evaluate('sm.calls.filter(c=>["upgrade","dig","build"].includes(c.type)).map(c=>c.type)'),['dig']);
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign").length'),count);
     assert.deepEqual(await evaluate(`sm.view.state.residents.filter(p=>${JSON.stringify(workers.map(r=>r[0]))}.includes(p.id)).map(p=>[p.id,p.roomId]).sort((a,b)=>a[0]-b[0])`),workers.sort((a,b)=>a[0]-b[0]));
     assert.equal(await evaluate(pending),null);
@@ -1762,6 +1885,11 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   const restingJobsScene=()=>employmentSpaceScene()+`for(const p of sm.view.state.residents)if([48,49].includes(p.id))p.roomId=null;`;
   const swapSupportScene=(extra='')=>{
     const f=JSON.parse(readFileSync(new URL('./arkengine-shelter-swap-support.fixture.json',import.meta.url),'utf8'));
+    f.construction.dig=false;
+    for(const parent of f.view.state.residents.filter(person=>[12,118].includes(person.id))){
+      for(const stat of Object.keys(parent.stats))parent.stats[stat]=10;
+      parent.hp=100+7*Math.floor(Math.sqrt(parent.xp/3));
+    }
     return scene(f.campaign,`sm.view=${JSON.stringify(f.view)};clock=sm.view.serverTime;sm.ui20261109=true;
       sm.simulateResources=true;sm.confirmFamily=true;
       localStorage.setItem('arkengine:auto-shelter:staff:v1','population');
@@ -1888,7 +2016,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   await t.test('工坊两阶段浏览器：仅自动建设启用时保持原备料人选，补员和刷新不反复释放',async()=>{
     await setupShelter(scene({},`sm.view=${JSON.stringify(dormWorkshopCycleView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
       for(const p of sm.view.state.residents)if(p.familyCooldownUntil)p.familyCooldownUntil=clock-600000;
-      ${construction}localStorage.setItem('arkengine:auto-shelter:staff:v1','population');localStorage.setItem('arkengine:auto-shelter:population:v1','30');
+      ${constructionSettings(false)}localStorage.setItem('arkengine:auto-shelter:staff:v1','population');
       localStorage.setItem('arkengine:auto-shelter:level-target:v1','10');localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
       localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({vaultNo:77,nextAt:0,note:'原工程备料',
         families:[[1,3,6],[2,10,1000],[12,21,1004],[13,14,5]].map(([a,b,room])=>({a,b,room})),
@@ -1910,31 +2038,58 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       sm.view.state.rooms.some(r=>r.id===p.roomId&&['scrap','power','water','diner'].includes(r.type)))`),'另一名成年子女落实实际生产岗位');
   });
   await t.test('家庭备料浏览器：回收空岗不撤销口粮升级，跨刷新保留工坊并为成年子女补岗',async()=>{
-    await setupShelter(scene({},`sm.view=${JSON.stringify(familyWorkshopCycleView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
+    await setupShelter(scene({},`sm.view=${JSON.stringify(familyWorkshopSupplyView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
+      sm.view.state.residents.find(person=>person.id===4).stats.int=10;
       for(const p of sm.view.state.residents)if(p.familyCooldownUntil)p.familyCooldownUntil=clock-600000;
-      ${construction}localStorage.setItem('arkengine:auto-shelter:staff:v1','population');localStorage.setItem('arkengine:auto-shelter:population:v1','30');
+      ${constructionSettings(false)}localStorage.setItem('arkengine:auto-shelter:staff:v1','population');
       localStorage.setItem('arkengine:auto-shelter:level-target:v1','10');localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
       localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({vaultNo:77,nextAt:0,note:'家庭接替备料',
+        parentPreparation:{version:1,pairs:[[37,43],[39,40]].map(([a,b])=>({a,b,at:clock,target:10}))},
         families:[[1,3,6],[2,10,1000],[4,11,1004],[13,14,5]].map(([a,b,room])=>({a,b,room})),
         campaign:{roles:[],trips:[],attempts:[],heals:[],trainingRest:[]}}));`));
     for(let round=0;round<3;round++){
       if(round)await reloadCampaign();await settle('family material staffing '+round);
       assert.equal(await evaluate('sm.view.state.residents.find(p=>p.id===4).roomId'),50,JSON.stringify(await diagnose()));
       assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='assign'&&c.residentId===4).length`),1);
+      assert.equal(await evaluate(`${state}.campaign.materials.id`),2);
       assert.equal(await evaluate(`sm.calls.filter(c=>['build','upgrade','dig'].includes(c.type)).length`),0,'wait for actual parts before construction');
       assert.equal(await evaluate(pending),null);
     }
     assert.ok(await evaluate(`sm.calls.some(c=>c.type==='assign'&&c.residentId>=37&&c.roomId===1003)`),
       'new adult works in the vacated scrap slot while the workshop continues');
   });
-  const workshopReturnScene=()=>scene({},`sm.view=${JSON.stringify(workshopFamilyReturnView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;sm.confirmFamily=true;
+  const workshopReturnScene=({view=workshopFamilyReturnView(),parentPreparation}={})=>scene({},`sm.view=${JSON.stringify(view)};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;sm.confirmFamily=true;
       for(const p of sm.view.state.residents)if(p.familyCooldownUntil)p.familyCooldownUntil=clock-600000;
-      ${construction}localStorage.setItem('arkengine:auto-shelter:staff:v1','population');localStorage.setItem('arkengine:auto-shelter:population:v1','30');
+      ${construction}localStorage.setItem('arkengine:auto-shelter:staff:v1','population');
       localStorage.setItem('arkengine:auto-shelter:level-target:v1','10');localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
       localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({vaultNo:77,nextAt:0,note:'原家庭返宿舍',
+        parentPreparation:${JSON.stringify(parentPreparation)},
         families:[[1,3,6],[2,10,1000],[4,11,1004],[13,14,5]].map(([a,b,room])=>({a,b,room})),
         campaign:{roles:[{id:4,room:50,role:'workshop',at:clock}],trips:[],attempts:[],heals:[],trainingRest:[],
           materials:{vaultNo:77,id:1002,type:'scrap',level:3,targetLevel:8,finalTarget:10}}}));`);
+  await t.test('工坊补员浏览器：高智力餐厅工维持离岗余量，两位父母返宿舍后工坊仍满员备料',async()=>{
+    await setupShelter(workshopReturnScene(workshopFamilyRelief()));
+    await settle('workshop leaves the essential diner relief');
+    await reloadCampaign();await settle('family and workshop relief persist');
+    assert.deepEqual(await evaluate('sm.assignmentOrigins.filter(c=>[4,11].includes(c.residentId)).map(c=>[c.residentId,c.from,c.roomId])'),
+      [[4,50,1004],[11,2,1004]]);
+    assert.equal(await evaluate('sm.view.state.residents.find(p=>p.id===4).romance?.partnerId'),11);
+    assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.residentId===8).length'),0);
+    assert.deepEqual(await evaluate('sm.assignmentOrigins.filter(c=>c.residentId===6).map(c=>[c.from,c.roomId])'),[[null,50]]);
+    assert.equal(await evaluate('sm.view.state.residents.filter(p=>p.roomId===50).length'),2);
+    assert.equal(await evaluate(`${state}.campaign.materials.id`),1002);
+    assert.equal(await evaluate(pending),null);
+  });
+  await t.test('工坊人口浏览器：休息区的伴侣直接回原宿舍，不经快速就业绕道回收站',async()=>{
+    const view=workshopFamilyReturnView();view.state.residents.find(person=>person.id===11).roomId=null;
+    await setupShelter(workshopReturnScene({view}));
+    await settle('idle workshop partner bypasses temporary job');
+    await reloadCampaign();await settle('idle partner stays after refresh');
+    assert.deepEqual(await evaluate('sm.assignmentOrigins.filter(c=>[4,11].includes(c.residentId)).map(c=>[c.residentId,c.from,c.roomId])'),
+      [[4,50,1004],[11,null,1004]]);
+    assert.equal(await evaluate('sm.view.state.residents.find(p=>p.id===4).romance?.partnerId'),11);
+    assert.equal(await evaluate(pending),null);
+  });
   await t.test('工坊人口浏览器：条件已够的原家庭先返宿舍，工坊不反复抓回释放者',async()=>{
     await setupShelter(workshopReturnScene());
     for(let round=0;round<3;round++){
@@ -2120,7 +2275,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
   await t.test('产物收取调度：5级两人闲置时先收已满批产物，再处理普通工坊岗位',async()=>{
     await setupShelter(scene({explore:true,sodaEfficiency:true},`sm.view=${JSON.stringify(workshopChurnView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
-      ${construction}localStorage.setItem('arkengine:auto-shelter:staff:v1','population');
+      ${constructionSettings(false).replace('upgrade:true','upgrade:false')}localStorage.setItem('arkengine:auto-shelter:staff:v1','population');
       localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({vaultNo:77,nextAt:0,note:'fixture',campaign:{roles:[{id:21,room:50,role:'workshop',at:clock}],trips:[],attempts:[],heals:[],trainingRest:[]}}));`));
     await drive('sm.calls.length>0','first production or staffing action');
     assert.ok(['collect','collect_all'].includes(await evaluate('sm.calls[0].type')),JSON.stringify(await diagnose()));
@@ -2132,7 +2287,9 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(calls.filter(c=>c.type==='assign'&&c.residentId===21&&c.roomId===null).length,1,'only release the old unnecessary shift once');
     assert.equal(calls.filter(c=>c.type==='assign'&&c.roomId===50).length,0,'no speculative restaffing for a different upgrade');
     // 此时现有回收站已满员，新建回收站为两人预留岗位；核对实际完工快照后才安排。
-    assert.ok(await evaluate('sm.view.state.rooms.some(r=>r.type==="scrap"&&r.builtAt>clock)'));
+    assert.ok(await evaluate('sm.view.state.rooms.some(r=>r.type==="scrap"&&r.builtAt>clock)'),
+      JSON.stringify(await evaluate(`({actions:sm.calls.map(({type,room,roomId,residentId})=>[type,room,roomId,residentId]),
+        note:${state}.note,construction:${state}.constructionNote,workers:sm.view.state.residents.slice(-3).map(person=>person.roomId)})`)));
     await evaluate('clock=Math.max(clock,...sm.view.state.rooms.filter(r=>r.type==="scrap").map(r=>r.builtAt))+1;sm.view.state.lastSettledAt=clock;');
     await reloadCampaign();await settle('new scrap room completed, reserved workers take their posts');
     assert.ok(await evaluate('sm.view.state.residents.filter(p=>[35,36].includes(p.id)).every(p=>p.roomId!==null||p.away!==null)'),JSON.stringify(await diagnose()));
@@ -2342,21 +2499,31 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   await t.test('辅助返岗浏览器：医务室与电台结束值班直接生产，刷新不重复或先去休息',async()=>{
     await setupShelter(supportReturnScene());await settle('support staff directly returns');
     let calls=await evaluate('sm.calls.filter(c=>c.type==="assign")');assert.equal(calls.length,2);
-    assert.deepEqual(calls.map(c=>[c.residentId,c.roomId]),[[5,4],[6,4]]);
+    assert.deepEqual(calls.map(c=>[c.residentId,c.roomId]),[[6,4],[5,4]]);
     assert.ok(await evaluate(`${state}.campaign.roles.every(r=>![5,6].includes(r.id))`));
+    await evaluate(`clock=${state}.nextAt-120000;`);
     await reloadCampaign();await settle('support return remains settled');
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign").length'),2);
   });
-  for(const kind of ['医疗需求恢复','招募条件恢复','目标房失效'])await t.test(`辅助返岗浏览器：居民窗口中${kind}时撤销原直接调岗`,async()=>{
-    await setupShelter(supportReturnScene()+`sm.quickAssign=false;${kind==='招募条件恢复'?`s.residents[4].roomId=4;`:''}`);
-    await drive(`!!document.querySelector('[role="dialog"] select')`,'support return resident window');
+  await t.test('辅助返岗浏览器：旧人口目标变化不能恢复主动招募，电台人员直接返岗一次',async()=>{
+    await setupShelter(supportReturnScene()+`sm.quickAssign=false;s.residents[4].roomId=4;`);
+    await drive(`!!document.querySelector('[data-staff-dialog="6"] select')`,'radio worker returning');
+    await evaluate(`const input=${panel}.getElementById('shelter-population');input.value='14';input.dispatchEvent(new Event('change'));`);
+    await settle('legacy target cannot re-enable radio');
+    assert.deepEqual(await evaluate(`['shelter-population','shelter-campaign-radio'].map(id=>${panel}.getElementById(id).disabled)`),[true,true]);
+    assert.equal(await evaluate(`${panel}.getElementById('shelter-population').value`),'200');
+    assert.equal(await evaluate(`${panel}.getElementById('shelter-campaign-radio').checked`),false);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.residentId,c.roomId])'),[['assign',6,4]]);
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const kind of ['医疗需求恢复','目标房失效'])await t.test(`辅助返岗浏览器：居民窗口中${kind}时撤销原直接调岗`,async()=>{
+    await setupShelter(supportReturnScene()+`sm.quickAssign=false;s.residents[5].roomId=4;`);
+    await drive(`!!document.querySelector('[data-staff-dialog="5"] select')`,'support return resident window');
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign").length'),0);
     if(kind==='医疗需求恢复')await evaluate('sm.view.state.resources.stimpak=0;');
-    else if(kind==='招募条件恢复')await evaluate(`const input=${panel}.getElementById('shelter-population');input.value='14';input.dispatchEvent(new Event('change'));`);
     else await evaluate('sm.view.state.rooms.find(r=>r.id===4).unpowered=true;');
     await settle('support release revalidated');
-    const id=kind==='招募条件恢复'?6:5;
-    assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='assign'&&c.residentId===${id}&&c.roomId===4).length`),0,
+    assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='assign'&&c.residentId===5&&c.roomId===4).length`),0,
       JSON.stringify(await diagnose()));
     assert.equal(await evaluate(pending),null);
   });
@@ -2430,6 +2597,21 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='assign'&&[10,35].includes(c.residentId)&&c.roomId===1010).length`),0,
       JSON.stringify(await diagnose()));
     assert.equal(await evaluate(`sm.view.state.residents.find(p=>p.id===999).roomId`),9000);
+  });
+  await t.test('工坊锁定浏览器：打开调岗窗口后锁定工人，保留原岗并让另一人返岗',async()=>{
+    await setupShelter(growthReturnScene()+'sm.quickAssign=false;');
+    await drive(`!!document.querySelector('[data-staff-dialog] select')`,'workshop return before manual lock');
+    const locked=await evaluate(`Number(document.querySelector('[data-staff-dialog] select').closest('[data-staff-dialog]').dataset.staffDialog)`);
+    assert.ok([10,35].includes(locked));
+    const other=locked===10?35:10;
+    assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign").length'),0);
+    await evaluate(`sm.view.state.residents.find(p=>p.id===${locked}).locked=true;`);
+    await settle('manual lock cancels pending return');
+    await reloadCampaign();await settle('locked workshop role survives reload');
+    assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='assign'&&c.residentId===${locked}).length`),0);
+    assert.equal(await evaluate(`sm.view.state.residents.find(p=>p.id===${locked}).roomId`),50);
+    assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='assign'&&c.residentId===${other}&&c.roomId!==null).length`),1);
+    assert.equal(await evaluate(pending),null);
   });
   await t.test('工坊直接接岗浏览器：打开居民窗口后目标房失效，撤销原直接调岗',async()=>{
     await setupShelter(workshopUpgradeScene(workshopBuildView())+`sm.quickAssign=false;sm.view.state.resources.parts=100;
@@ -2686,7 +2868,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
 
   await t.test('施工期间工坊复岗浏览器：餐厅停产储备覆盖首批时十人直接回收，刷新无重复',async()=>{
-    await setupShelter(workshopPowerChainScene('arkengine-shelter-outage-return.fixture.json')+`
+    await setupShelter(workshopPowerChainScene('arkengine-shelter-outage-return.fixture.json',false)+`
       const budget=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));budget.budgetMode='daily';
       localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(budget));`);
     const workers=await evaluate(`${state}.campaign.roles.filter(r=>r.role==='workshop').map(r=>r.id)`);
@@ -2695,7 +2877,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     const returns=`(sm.assignmentOrigins||[]).filter(c=>${JSON.stringify(original)}.some(r=>r.id===c.residentId&&r.room===c.from))`;
     assert.equal(workers.length,10);
     for(let round=0;round<4;round++){
-      await settle('direct material return during funded food outage');
+      await settleFamily('direct material return during funded food outage');
       if(await evaluate(`${state}.campaign.roles.every(r=>!${JSON.stringify(workers)}.includes(r.id))`))break;
       await evaluate(`${panel}.getElementById('shelter-check').click();`);
     }
@@ -2713,12 +2895,12 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
 
   await t.test('施工期间工坊复岗浏览器：打开居民窗口后停产库存不足，取消直接回收',async()=>{
-    await setupShelter(workshopPowerChainScene('arkengine-shelter-outage-return.fixture.json')+'sm.quickAssign=false;');
+    await setupShelter(workshopPowerChainScene('arkengine-shelter-outage-return.fixture.json',false)+'sm.quickAssign=false;');
     const original=await evaluate(`${state}.campaign.roles.filter(r=>r.role==='workshop').map(r=>({id:r.id,room:r.room}))`);
     await drive('!!document.querySelector("[role=dialog] select")','outage direct return resident window');
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign").length'),0,'change stock before any workshop return is sent');
     await evaluate('sm.view.state.resources.food=100;');
-    await settle('outage stock change cancels direct production return');
+    await settleFamily('outage stock change cancels direct production return');
     const moves=await evaluate(`(sm.assignmentOrigins||[]).filter(c=>${JSON.stringify(original)}.some(r=>r.id===c.residentId))`);
     assert.ok(moves.every(c=>!original.some(r=>r.id===c.residentId&&r.room===c.from)||c.roomId===null),
       'insufficient stock cancels every direct workshop-to-production handoff '+JSON.stringify(moves));
@@ -2732,12 +2914,12 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
 
   await t.test('施工期间库存预算浏览器：结束备料后按现有库存升级净水，不重复扣除历史支出',async()=>{
-    await setupShelter(workshopPowerChainScene('arkengine-shelter-outage-return.fixture.json')+`
+    await setupShelter(workshopPowerChainScene('arkengine-shelter-outage-return.fixture.json',false)+`
       const budget=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));budget.budgetMode='stock';
       localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(budget));`);
     const before=await evaluate(`({resources:sm.view.state.resources,ledger:${state}.constructionLedger.map(r=>r.id)})`);
     for(let round=0;round<4;round++){
-      await settle('current stock funds the water upgrade during food recovery');
+      await settleFamily('current stock funds the water upgrade during food recovery');
       if(await evaluate('sm.calls.some(c=>c.type==="upgrade"&&c.roomId===3)'))break;
       await evaluate(`${panel}.getElementById('shelter-check').click();`);
     }
@@ -2753,13 +2935,15 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate('sm.view.state.resources.scrap'),before.resources.scrap-1200);
   });
 
+  const powerReturnScene=workshopPowerChainScene('arkengine-shelter-power-return.fixture.json',false)+
+    `localStorage.setItem('arkengine:auto-shelter:staff:v1','production');`;
   await t.test('工坊供电复岗浏览器：一人直接补电，其他工坊不经休息撤补，重评后实际升级',async()=>{
-    await setupShelter(workshopPowerChainScene('arkengine-shelter-power-return.fixture.json'));
+    await setupShelter(powerReturnScene);
     const workers=await evaluate(`${state}.campaign.roles.filter(r=>r.role==='workshop').map(r=>r.id)`);
     const before=await evaluate(`${state}.constructionLedger.map(r=>r.id)`);
     assert.equal(workers.length,10);
     for(let round=0;round<4;round++){
-      await settle('direct workshop power return followed by actual upgrade');
+      await settle('direct workshop power return followed by actual upgrade',250);
       if(await evaluate('sm.calls.some(c=>c.type==="upgrade"&&c.roomId===2)'))break;
       await evaluate(`${panel}.getElementById('shelter-check').click();`);
     }
@@ -2768,6 +2952,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     const moves=calls.slice(0,index).filter(c=>c.type==='assign'&&workers.includes(c.residentId));
     assert.equal(moves.length,1,JSON.stringify(moves));assert.equal(moves[0].roomId,1);
     assert.equal(moves[0].residentId,4);
+    assert.ok(!calls.some(call=>call.type==='assign'&&workers.includes(call.residentId)&&call.roomId===null));
     const added=(await evaluate(`${state}.constructionLedger`)).filter(r=>!before.includes(r.id));
     assert.equal(added.length,1);assert.equal(added[0].scrap,1200);assert.equal(added[0].parts,30);
     assert.equal(await evaluate(pending),null);
@@ -2777,16 +2962,16 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
 
   await t.test('工坊供电复岗浏览器：打开居民窗口后发电空岗被占用，取消原直接补电',async()=>{
-    await setupShelter(workshopPowerChainScene('arkengine-shelter-power-return.fixture.json')+'sm.quickAssign=false;');
+    await setupShelter(powerReturnScene+'sm.quickAssign=false;');
     await drive('!!document.querySelector("[role=dialog] select")','direct power return resident window');
     await evaluate('sm.view.state.residents.find(p=>p.id===37).roomId=1;');
-    await settle('occupied power vacancy cancels original direct assignment');
+    await settle('occupied power vacancy cancels original direct assignment',250);
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.residentId===4&&c.roomId===1).length'),0,
       JSON.stringify(await diagnose()));
   });
 
   await t.test('工坊供电复岗浏览器：调岗回执未知，刷新保留原单，不继续撤人或开工',async()=>{
-    await setupShelter(workshopPowerChainScene('arkengine-shelter-power-return.fixture.json')+'sm.quickAssign=false;');
+    await setupShelter(powerReturnScene+'sm.quickAssign=false;');
     await drive('!!document.querySelector("[role=dialog] select")','direct power return before unknown response');
     await evaluate("sm.mode='unknown';");
     await drive('sm.calls.some(c=>c.type==="assign"&&c.residentId===4&&c.roomId===1)','submit original power return');
@@ -3607,7 +3792,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='safety_inspection').length`),0);
     const visits=await evaluate(`sm.tabs.filter(t=>t==='目标').length`);
     assert.ok(visits>0&&visits<=2,'inspection must not repeatedly preempt production: '+visits);
-    await evaluate('sm.ui20261109=true;');await reloadCampaign();await settle('inspection recovers on next visit');
+    await evaluate(`sm.ui20261109=true;clock=Math.max(clock,${state}.nextAt-120000);`);await reloadCampaign();await settle('inspection recovers on next visit');
     assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='safety_inspection').length`),1);
     assert.equal(await evaluate(pending),null);
   });
@@ -3704,7 +3889,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='claim_objective').length`),0);
     const visits=await evaluate(`sm.tabs.filter(t=>t==='目标').length`);
     assert.ok(visits>0&&visits<=2,'at most priority check plus the normal reward sweep: '+visits);
-    await evaluate('sm.dailyGoalRows=true;sm.dailyIncomplete=false;');
+    await evaluate(`sm.dailyGoalRows=true;sm.dailyIncomplete=false;clock=Math.max(clock,${state}.nextAt-120000);`);
     await reloadCampaign();await settle('available daily reward is checked on the next visit');
     assert.deepEqual(await evaluate(`sm.calls.filter(c=>c.type==='claim_objective').map(c=>c.index)`),[0]);
     assert.equal(await evaluate(pending),null);
@@ -4279,7 +4464,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.match(await evaluate(`${panel}.getElementById('shelter-development-trace').textContent`),/无法核对/);
   });
   await t.test('等级阶段浏览器：诊断损坏不妨碍合法开工，原请求未知后降至零预算仍保留原单且不重发',async()=>{
-    const f=readyConstructionScene();f.construction.scrapLimit=400;
+    const f=readyConstructionScene();f.construction.scrapLimit=400;f.construction.dig=false;
     await setupShelter(scene(f.campaign,`sm.view=${JSON.stringify(f.view)};clock=sm.view.serverTime;sm.mode='unknown';
       localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
       localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
@@ -4424,9 +4609,19 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate('sm.calls.length'),1);
     assert.match(await evaluate(`${state}.campaignNote`),/网站已确认今日互助奖励次数用尽/);
     assert.doesNotMatch(await evaluate(`${state}.campaignNote`),/0\/5/);
-    await evaluate(`sm.view.state.daily.day='2026-10-11';sm.neighbors[0].reason=null;sm.neighbors[0].helpedToday=false;`);
+    await evaluate(`clock=Date.parse('2026-10-11T00:00:00+08:00');sm.view.state.lastSettledAt=clock;
+      sm.view.state.daily.day='2026-10-11';sm.neighbors[0].reason=null;sm.neighbors[0].helpedToday=false;`);
     await reloadCampaign();await drive(`(${state}?.social?.entries.filter(e=>e.day==='2026-10-11'&&e.rewarded).length||0)===5`,'next day social resets',180);
+    await settle('new quota stops after five rewards');
+    assert.equal(await evaluate('sm.calls.filter(call=>call.type==="help").length'),6);
+    assert.equal(await evaluate(`${state}.social.entries.filter(entry=>entry.reason==='self_limit'&&!entry.rewarded&&entry.scrap===0).length`),1);
   });
+  const reloadSocialDue=async()=>{
+    const wait=await evaluate(`${state}.nextAt-clock`);
+    assert.ok(wait>0&&wait<=15*60000+2000,`互助下次核对等待 ${wait} ms`);
+    await evaluate(`clock=Math.max(clock,${state}.nextAt-120000);`);
+    await reloadCampaign();
+  };
   await t.test('每日互助浏览器：未知结果跨刷新保留且不补发，错误目标发送前拦截',async()=>{
     for(const extra of ['sm.helpUnknown=true;','sm.helpWrongTarget=999;']){
       await setupShelter(scene({help:true},`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors.slice(0,1))};${extra}`));
@@ -4434,7 +4629,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       const before=await evaluate(`${state}.social.pending`);await settle('unknown social yields');
       const count=await evaluate('sm.calls.length');
       assert.equal(count,extra.includes('Unknown')?1:0);
-      await reloadCampaign();await settle('unknown help not replayed');assert.equal(await evaluate('sm.calls.length'),count);
+      await reloadSocialDue();await settle('unknown help not replayed');assert.equal(await evaluate('sm.calls.length'),count);
       if(extra.includes('Unknown')){
         assert.equal(before.lifecycle.phase,'request-bound');
         assert.equal(await evaluate(`${state}.social.pending.id`),before.id);
@@ -4456,7 +4651,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await setupShelter(scene({help:true},`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors)};sm.helpUnknown=true;`));
     await drive(`Boolean(${state}?.social?.pending?.key)`,'unknown original help');await settle('original social waits');
     await evaluate('sm.neighbors[0].helpedToday=true;sm.helpUnknown=false;');
-    await reloadCampaign();await drive(`(${state}?.social?.entries.filter(e=>e.rewarded).length||0)===5`,'confirmed later neighbors',180);
+    await reloadSocialDue();await drive(`(${state}?.social?.entries.filter(e=>e.rewarded).length||0)===5`,'confirmed later neighbors',180);
     assert.equal(await evaluate('sm.calls.filter(a=>a.target===1).length'),1);
     assert.equal(await evaluate(`${state}.social.entries.find(e=>e.target===1).scrap`),0);
     assert.match(await evaluate(`${state}.social.entries.find(e=>e.target===1).reason`),/原奖励未知/);
@@ -4499,7 +4694,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       if(!legacy){
         assert.equal(await evaluate('sm.calls.length'),0);
         assert.equal(await evaluate(`${state}.social?.entries.length||0`),0);
-        await evaluate('sm.failVisit=false;');await reloadCampaign();await settle('transient eligibility recovers');
+        await evaluate('sm.failVisit=false;');await reloadSocialDue();await settle('transient eligibility recovers');
       }
       assert.equal(await evaluate('sm.calls.filter(c=>c.type==="help").length'),1);
       assert.equal(await evaluate(`${state}.social.entries.filter(e=>e.rewarded).length`),1);
@@ -4515,7 +4710,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate(`${state}.social.pending`),null);
     await evaluate('sm.releaseHelpSend();sm.delayHelpSend=false;');await pulse(1000);
     assert.equal(await evaluate('sm.calls.length'),0);
-    await reloadCampaign();await settle('new visit after callback ends');
+    await reloadSocialDue();await settle('new visit after callback ends');
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="help").length'),1);
     assert.equal(await evaluate(`${state}.social.pending`),null);
     assert.ok(original);
@@ -4638,9 +4833,11 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate('sm.calls.filter(a=>a.type==="explore_recall").length'),0);
   });
   await t.test('接管时长浏览器：召回结果未知跨刷新保留原单，不重复发送',async()=>{
-    await setupShelter(adoptionScene(oldAdoption+`sm.mode='unknown';`));
+    await setupShelter(adoptionScene(oldAdoption+`sm.recallUnknown=true;`));
     await drive('sm.calls.some(a=>a.type==="explore_recall")','unknown adoption recall',65);
     const original=await evaluate(pending);assert.ok(original?.id);
+    assert.equal(original.lifecycle.phase,'request-bound');
+    assert.equal(original.targets[0],194);
     await reloadCampaign();for(let i=0;i<12;i++)await pulse();
     assert.equal(await evaluate(`${pending}.id`),original.id);
     assert.equal(await evaluate('sm.calls.filter(a=>a.type==="explore_recall").length'),1);
@@ -4802,97 +4999,131 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
   const fireScene=scene({defense:true},`s.rooms.find(r=>r.id===3).incident={kind:'fire',hp:9.4,maxHp:19};
     s.residents[4].roomId=4;s.residents[5].roomId=3;`);
-  await t.test('停产事件：净水火灾原生增援一次，刷新保留原岗，结束后回收复产',async()=>{
-    await setupShelter(fireScene);await settle('fire rescue dispatched');
-    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.residentId,c.roomId])'),[['assign',4,3]]);
+  const legacyFire=fireScene+`s.residents[3].roomId=3;sm.hideRescue=true;
+    localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({vaultNo:77,nextAt:0,note:'旧版火灾增援',planPolicy:1,
+      campaign:{roles:[],trips:[],attempts:[],heals:[],trainingRest:[],defenseManual:[],defense:[{id:4,room:3,from:4,at:clock-600000}]}}));`;
+  await t.test('停产事件：净水火灾按原生批次增援，刷新不重复，原生复岗后核对生产',async()=>{
+    await setupShelter(fireScene+`localStorage.setItem('arkengine:auto-shelter:diagnostics:v1','true');`);
+    await settle('fire rescue dispatched');
+    const rescueCalls='sm.calls.map(c=>[c.type,c.roomId])';
+    assert.deepEqual(await evaluate(rescueCalls),[['rescue_incident',3],['rescue_incident',3]]);
     assert.equal(await evaluate(pending),null);
-    assert.equal(await evaluate(`${state}.campaign.defense[0].from`),4);
+    assert.deepEqual(await evaluate('sm.rescueOrigins'),{1:1,2:2,4:4,5:4});
+    assert.deepEqual(await evaluate(`${state}.campaign?.defense||[]`),[]);
+    assert.ok(await evaluate('sm.view.state.residents.every(p=>p.roomId===3)'));
+    await evaluate(`clock=${state}.nextAt;`);
     await reloadCampaign();await settle('fire rescuers not duplicated after reload');
-    assert.equal(await evaluate('sm.calls.length'),1);
+    assert.equal(await evaluate('sm.calls.length'),2);
     assert.ok(await evaluate('sm.view.state.rooms.find(r=>r.id===3).incident!==null'),'dispatch is not a fabricated event completion');
-    await evaluate(`sm.view.state.rooms.find(r=>r.id===3).incident=null;${panel}.getElementById('shelter-check').click();`);
+    await evaluate(`sm.view.state.rooms.find(r=>r.id===3).incident=null;
+      for(const person of sm.view.state.residents)if(Object.hasOwn(sm.rescueOrigins,person.id))person.roomId=sm.rescueOrigins[person.id];
+      sm.rescueOrigins={};${panel}.getElementById('shelter-check').click();`);
     await settle('observed fire end restores original production post');
-    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.residentId,c.roomId])'),[['assign',4,3],['assign',4,4]]);
-    assert.equal(await evaluate(`${state}.campaign.defense.length`),0);assert.equal(await evaluate(pending),null);
+    assert.deepEqual(await evaluate(rescueCalls),[['rescue_incident',3],['rescue_incident',3]]);
+    assert.deepEqual(await evaluate('sm.view.state.residents.map(p=>p.roomId)'),[1,2,3,4,4,3]);
+    assert.deepEqual(await evaluate(`${state}.campaign?.defense||[]`),[]);assert.equal(await evaluate(pending),null);
     assert.ok(await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.some(e=>
       e.type==='shelter-check'&&e.data.production.water>0&&e.data.production.scrap>0)`));
   });
-  await t.test('停产事件：三人在场期间仍领取物资，不重复增援或占住远征',async()=>{
+  await t.test('停产事件：三人在场仍可原生增援一批，随后领取物资，不重复增援或占住远征',async()=>{
     await setupShelter(fireScene+`s.residents[3].roomId=3;s.rooms.find(r=>r.id===4).stored=63;`);
     await settle('staffed incident allows independent collection');
-    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['collect_all']);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['rescue_incident','collect_all']);
+    assert.equal(await evaluate('sm.calls[0].roomId'),3);
     await pulse(31000);await pulse(1000);
     assert.equal(await evaluate('location.pathname'),'/activities/expedition');
-    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['collect_all']);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['rescue_incident','collect_all']);
   });
   await t.test('停产事件：未知增援跨刷新只读保留，不重复调岗',async()=>{
     await setupShelter(fireScene+`sm.mode='unknown';`);await drive('sm.calls.length===1','unknown fire assignment');
-    const first=await evaluate(pending);await reloadCampaign();await settle('unknown fire assignment remains pending');
+    const first=await evaluate(pending);assert.equal(first.kind,'rescue');assert.deepEqual(first.targets,[3]);
+    await reloadCampaign();await settle('unknown fire assignment remains pending');
     assert.equal(await evaluate('sm.calls.length'),1);assert.equal(await evaluate(`${pending}.id`),first.id);
     assert.equal(await evaluate(`${state}.pendingReadOnly`),first.id);
   });
-  await t.test('停产事件：人工调走增援者后保留人工岗位，不自动拉回',async()=>{
-    await setupShelter(fireScene);
-    await drive(`(${state}?.campaign?.defense?.length||0)>0&&!${pending}`,'fire responder confirmed before takeover');
+  await t.test('停产事件：人工调走旧版增援者后保留人工岗位，不自动拉回',async()=>{
+    await setupShelter(legacyFire);
+    await settle('legacy fire responder confirmed before takeover');
+    assert.equal(await evaluate(`${state}.campaign.defense[0].id`),4);
     await evaluate(`(async()=>{await shelterAct({type:'assign',residentId:4,roomId:4});})()`);
     assert.ok(!(await evaluate(`${state}.campaign.defense`)).some(r=>r.id===4));
-    await settle('manual assignment before reload');
+    await evaluate(`sm.view.state.rooms.find(r=>r.id===3).incident=null;clock=${state}.nextAt;`);
     await reloadCampaign();await settle('manual responder remains at chosen post');
-    assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.residentId===4&&c.roomId===3).length'),1);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.residentId,c.roomId])'),[['assign',4,4]]);
     assert.equal(await evaluate('sm.view.state.residents.find(p=>p.id===4).roomId'),4);
   });
   await t.test('停产事件：远征页巡检发现可增援火灾时自动返回避难所',async()=>{
     await setupShelter(fireScene+`localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({vaultNo:77,nextAt:clock+900000,note:'normal future visit'}));`, '/activities/expedition');
     await drive('sm.calls.some(c=>c.type==="rescue_incident"&&c.roomId===3)','patrol wakes for local incident',35);
   });
-  await t.test('停产事件：远征页巡检发现事件结束后提前返岗',async()=>{
-    await setupShelter(fireScene);await settle('rescuer waiting for actual incident end');
+  await t.test('停产事件：远征页巡检发现事件结束后旧版增援者提前返岗',async()=>{
+    await setupShelter(legacyFire);await settle('rescuer waiting for actual incident end');
+    assert.equal(await evaluate('sm.calls.length'),0);
+    assert.equal(await evaluate(`${state}.campaign.defense[0].from`),4);
     await evaluate(`sm.view.state.rooms.find(r=>r.id===3).incident=null;
       const saved=${state};saved.nextAt=clock+900000;localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify(saved));`);
     await drive('sm.calls.some(c=>c.type==="assign"&&c.residentId===4&&c.roomId===4)','patrol restores original post',40);
     await settle('restored production after patrol');
     assert.equal(await evaluate(`${state}.campaign.defense.length`),0);
-    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.residentId,c.roomId])'),[['assign',4,3],['assign',4,4]]);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.residentId,c.roomId])'),[['assign',4,4]]);
   });
-  await t.test('停产事件：提交前事件消失或关闭增援时撤销未发送调岗',async()=>{
+  await t.test('停产事件：提交前事件消失或关闭救援时撤销未发送的原生救援',async()=>{
     for(const mode of ['ended','disabled']){
-      await setupShelter(fireScene+'sm.quickAssign=false;');
-      await drive(`!!document.querySelector('[data-staff-dialog]')`,'incident assignment before '+mode);
+      await setupShelter(fireScene+`const original=openConstruction;window.openConstruction=(...args)=>{original(...args);
+        const rescue=[...document.querySelectorAll('[role="dialog"] button')].find(button=>button.textContent.includes('一键救援'));
+        if(rescue){rescue.disabled=true;sm.enableRescue=()=>{rescue.disabled=false;};}};`);
+      await drive(`typeof sm.enableRescue==='function'`,'native rescue button before '+mode);
+      assert.deepEqual(await evaluate('sm.calls'),[]);
       await evaluate(mode==='ended'?`sm.view.state.rooms.find(r=>r.id===3).incident=null;`:
         `const cfg=JSON.parse(localStorage.getItem('${key}'));cfg.defense=false;localStorage.setItem('${key}',JSON.stringify(cfg));`);
+      await evaluate(`clock+=2000;sm.enableRescue();window.dispatchEvent(new Event('focus'));`);
       await settle('cancel unsent incident assignment '+mode);
       assert.deepEqual(await evaluate('sm.calls'),[],mode);
+      assert.equal(await evaluate(pending),null);
+      assert.equal(await evaluate(`document.querySelector('[data-construction-dialog]')`),null);
       assert.equal(await evaluate('sm.view.state.residents.find(p=>p.id===4).roomId'),4);
     }
   });
   const medicalRaid=raidScene+`const cfg=JSON.parse(localStorage.getItem('${key}'));cfg.medical=true;localStorage.setItem('${key}',JSON.stringify(cfg));`;
-  await t.test('防守医疗浏览器：先救受袭房内重伤者，实际用针后增援，刷新受伤不突破半小时限制',async()=>{
+  await t.test('防守医疗浏览器：先救受袭房内重伤者，实际用针后增援，刷新后非危重伤不重复治疗',async()=>{
     await setupShelter(medicalRaid+`Object.assign(s.residents[0],{roomId:90,hp:30});s.residents[1].hp=10;`);
     const start=await evaluate('clock');
     await drive('sm.calls.length>0','critical defender treated promptly',12);
     assert.equal(await evaluate('sm.calls[0].type'),'stimpak');assert.equal(await evaluate('sm.calls[0].residentId'),1);
     assert.ok(await evaluate(`clock-${start}<=5000`),'紧急治疗不累加普通随机等待');
-    await drive(`sm.calls.some(c=>c.type==='assign'&&c.roomId===90)&&${state}.campaign.heals.some(h=>h.id===1)`,'reinforcements follow verified healing',50);
+    await drive(`sm.calls.some(c=>c.type==='rescue_incident'&&c.roomId===90)&&${state}.campaign.heals.some(h=>h.id===1)`,'reinforcements follow verified healing',50);
+    await settle('initial rescue and healing confirmed');
     const heal=await evaluate(`${state}.campaign.heals.find(h=>h.id===1)`);
-    await evaluate('sm.view.state.residents[0].hp=30;');await reloadCampaign();
+    await evaluate(`sm.view.state.residents[0].hp=60;clock=${state}.nextAt;`);await reloadCampaign();
     await settle('new wound remains within per-resident treatment limit');
     assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='stimpak'&&c.residentId===1).length`),1);
     assert.deepEqual(await evaluate(`${state}.campaign.heals.find(h=>h.id===1)`),heal);
     assert.ok(await evaluate('sm.view.state.resources.stimpak>=2'));
-    assert.ok(await evaluate(`sm.calls.every(c=>c.type==='assign'||c.type==='stimpak')`));
+    assert.deepEqual(await evaluate(`sm.calls.map(c=>[c.type,c.residentId??c.roomId])`),
+      [['stimpak',1],['rescue_incident',90],['stimpak',2],['rescue_incident',90]]);
+    await evaluate(`sm.view.state.residents[0].hp=30;clock=${state}.nextAt;`);await reloadCampaign();
+    await settle('new critical wound in affected room');
+    assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='stimpak'&&c.residentId===1).length`),2);
+    assert.equal(await evaluate('sm.view.state.residents[0].hp'),70);
+    assert.equal(await evaluate('sm.view.state.resources.stimpak'),6);
+    assert.equal(await evaluate(pending),null);
   });
-  await t.test('防守医疗浏览器：没有七成血量的增援时先治一人，按实际回血后再派往受袭房',async()=>{
+  await t.test('防守医疗浏览器：房外伤员不阻塞原生增援，抵达后再按实际血量救治',async()=>{
     await setupShelter(medicalRaid+`for(const p of s.residents)p.hp=60;`);
-    await drive('sm.calls.length>=2','healed adult becomes eligible to reinforce',30);
-    const calls=await evaluate('sm.calls');assert.equal(calls[0].type,'stimpak');
-    assert.equal(calls[1].type,'assign');assert.equal(calls[1].roomId,90);assert.equal(calls[1].residentId,calls[0].residentId);
-    assert.ok(await evaluate(`sm.view.state.residents.find(p=>p.id===${calls[0].residentId}).hp>60`));
+    await drive(`sm.calls.some(c=>c.type==='stimpak')&&!${pending}`,'native reinforcements receive healing',50);
+    assert.deepEqual(await evaluate(`sm.calls.slice(0,3).map(c=>[c.type,c.roomId??c.residentId])`),
+      [['rescue_incident',90],['rescue_incident',90],['stimpak',4]]);
+    assert.ok(await evaluate('sm.view.state.residents.every(p=>p.roomId===90)'));
+    assert.ok(await evaluate('sm.view.state.residents.find(p=>p.id===4).hp>60'));
+    assert.ok(await evaluate('sm.view.state.resources.stimpak>=2'));
   });
   await t.test('防守医疗浏览器：治疗窗口打开后关闭医疗，不发送用针而继续现有健康增援',async()=>{
     await setupShelter(medicalRaid+`Object.assign(s.residents[0],{roomId:90,hp:30});`);
     await drive(`!!document.querySelector('[data-staff-dialog]')`,'emergency healing dialog before setting changes',12);
     await evaluate(`{const changed=JSON.parse(localStorage.getItem('${key}'));changed.medical=false;localStorage.setItem('${key}',JSON.stringify(changed));}`);
-    await drive(`sm.calls.some(c=>c.type==='assign'&&c.roomId===90)`,'healthy reinforcements after medical disabled',50);
+    await drive(`sm.calls.some(c=>c.type==='rescue_incident'&&c.roomId===90)`,'healthy reinforcements after medical disabled',50);
+    await settle('native rescue after medical disabled');
+    assert.ok(await evaluate('sm.view.state.residents.every(p=>p.roomId===90)'));
     assert.ok(await evaluate(`sm.calls.every(c=>c.type!=='stimpak')`));
     assert.equal(await evaluate('sm.view.state.resources.stimpak'),9);
   });
@@ -4905,7 +5136,9 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await drive('sm.calls.length>0','first emergency response',12);
     assert.equal(await evaluate('sm.calls[0].type'),'rescue_incident');
     assert.equal(await evaluate('sm.calls[0].roomId'),90);
-    assert.ok(await evaluate(`clock-${start}<=5000`),'首次增援应在新鲜快照后的五秒内提交');
+    const elapsed=await evaluate(`clock-${start}`);
+    assert.ok(elapsed<=5000,'首次增援应在新鲜快照后的五秒内提交：'+JSON.stringify({elapsed,
+      steps:await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(event=>event.at>=${start}).map(event=>[event.at-${start},event.type,event.detail.slice(0,54)])`)}));
   });
   await t.test('避难所读取恢复：短暂断网和服务端错误有限重读，保留原功能开关',async()=>{
     for(const error of ['sm.readError=true;','sm.httpStatus=503;']){
@@ -4921,39 +5154,55 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await setupShelter(raidScene+`s.residents=s.residents.filter(p=>p.id>=4);s.resources.power=0;s.resources.food=0;s.resources.water=0;`);
     await settle('zero stock defenders gathered');
     assert.equal(await evaluate(`sm.view.state.residents.filter(p=>p.roomId===90).length`),3);
-    const remaining=await evaluate(`${state}.nextAt-clock`);assert.ok(remaining>0&&remaining<=7000);
+    const remaining=await evaluate(`${state}.nextAt-clock`);assert.ok(remaining>0&&remaining<=30000);
+    assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='rescue_incident'&&c.roomId===90).length`),1);
     await evaluate(`sm.view.state.rooms.find(r=>r.id===90).incident=null;sm.view.state.rooms[0].incident={kind:'raiders',hp:60,maxHp:80};`);
     await pulse(remaining+1000);await drive(`sm.view.state.residents.every(p=>p.roomId===1)`,'automatic incident pursuit');
-    assert.ok(await evaluate(`sm.calls.filter(a=>a.type==='assign'&&a.roomId===1).length===3`));
+    assert.equal(await evaluate(`sm.calls.filter(a=>a.type==='rescue_incident'&&a.roomId===1).length`),1);
+    await settle('first change confirmed');
     await evaluate(`sm.view.state.rooms[0].incident=null;sm.view.state.rooms.find(r=>r.id===6).incident={kind:'raiders',hp:20,maxHp:80};`);
-    await drive(`sm.view.state.residents.every(p=>p.roomId===6)`,'pursuit into storage despite ordinary zero jobs');
+    await drive(`sm.view.state.residents.every(p=>p.roomId===6)&&!${pending}`,'pursuit into storage despite ordinary zero jobs');
+    assert.deepEqual(await evaluate(`sm.calls.map(c=>[c.type,c.roomId])`),[['rescue_incident',90],['rescue_incident',1],['rescue_incident',6]]);
   });
   await t.test('防守浏览器：关闭防守取消尚未发送的增援，保持原岗位',async()=>{
-    await setupShelter(raidScene+'sm.quickAssign=false;');await drive(`!!document.querySelector('[data-staff-dialog]')`,'defender dialog before pause');
-    await evaluate(`const cfg=JSON.parse(localStorage.getItem('${key}'));cfg.defense=false;localStorage.setItem('${key}',JSON.stringify(cfg));`);
+    await setupShelter(raidScene+`const original=openConstruction;window.openConstruction=(...args)=>{original(...args);sm.deferRead=true;};`);
+    await drive(`!!document.querySelector('[data-construction-dialog]')&&typeof sm.resolveRead==='function'`,'rescue confirmation read before pause');
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+    await evaluate(`const cfg=JSON.parse(localStorage.getItem('${key}'));cfg.defense=false;localStorage.setItem('${key}',JSON.stringify(cfg));
+      sm.deferRead=false;sm.resolveRead();`);
     await settle('defense disabled');assert.deepEqual(await evaluate('sm.calls'),[]);
+    assert.equal(await evaluate(pending),null);assert.equal(await evaluate(`document.querySelector('[data-construction-dialog]')`),null);
+    assert.deepEqual(await evaluate('sm.view.state.residents.map(person=>person.roomId)'),[1,2,3,4,null,null]);
   });
-  await t.test('防守浏览器：增援、入室追击、刷新后战后复岗保留最初岗位',async()=>{
-    await setupShelter(raidScene);await settle('defenders dispatched');
-    const original=await evaluate(`${state}.campaign.defense`);assert.ok(original.length>0);
-    await evaluate(`sm.view.state.rooms.find(r=>r.id===90).incident=null;sm.view.state.rooms[0].incident={kind:'raiders',hp:60,maxHp:80};
-      ${panel}.getElementById('shelter-check').click();`);await settle('chase moved raiders');
-    const chase=await evaluate(`${state}.campaign.defense`);assert.ok(chase.some(r=>r.room===1),JSON.stringify(await diagnose()));
-    for(const r of original)assert.equal(chase.find(x=>x.id===r.id)?.from,r.from);
-    await reloadCampaign();await evaluate(`sm.view.state.rooms[0].incident=null;${panel}.getElementById('shelter-check').click();`);
-    await settle('return to original jobs');
-    for(const r of original)assert.equal(await evaluate(`sm.view.state.residents.find(p=>p.id===${r.id}).roomId`),r.from);
-    assert.equal(await evaluate(`${state}.campaign.defense.length`),0);
+  await t.test('防守浏览器：旧版增援入室追击后刷新，战后复岗保留最初岗位',async()=>{
+    await setupShelter(raidScene+`s.rooms.find(r=>r.id===90).incident=null;s.rooms[0].incident={kind:'raiders',hp:60,maxHp:80};
+      sm.hideRescue=true;s.residents[1].roomId=1;s.residents[2].roomId=1;
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({vaultNo:77,nextAt:0,note:'旧版追击',planPolicy:1,
+        campaign:{roles:[],trips:[],attempts:[],heals:[],trainingRest:[],defenseManual:[],
+          defense:[2,3].map(id=>({id,room:1,from:id,at:clock-600000}))}}));`);
+    await settle('legacy chase still active');assert.deepEqual(await evaluate('sm.calls'),[]);
+    assert.deepEqual(await evaluate(`${state}.campaign.defense.map(entry=>[entry.id,entry.from])`),[[2,2],[3,3]]);
+    await evaluate(`sm.view.state.rooms[0].incident=null;clock=${state}.nextAt;`);
+    await reloadCampaign();await settle('return to original jobs');
+    assert.deepEqual(await evaluate('sm.calls.map(call=>[call.type,call.residentId,call.roomId])'),[['assign',2,2],['assign',3,3]]);
+    assert.deepEqual(await evaluate('sm.view.state.residents.map(person=>person.roomId)'),[1,2,3,4,null,null]);
+    assert.deepEqual(await evaluate(`${state}.campaign.defense`),[]);assert.equal(await evaluate(pending),null);
   });
   await t.test('防守浏览器：人工调走临时防守者后不再追击或自动复岗',async()=>{
-    await setupShelter(raidScene);
-    await drive(`(${state}?.campaign?.defense?.length||0)>0&&!${pending}`,'first defender confirmed before owner takeover');
-    const entry=await evaluate(`${state}.campaign.defense[0]`);
-    await evaluate(`(async()=>{await shelterAct({type:'assign',residentId:${entry.id},roomId:5});})()`);
-    assert.ok(!(await evaluate(`${state}.campaign.defense`)).some(r=>r.id===entry.id));
-    await settle('remaining defenders dispatched');
-    await evaluate(`sm.view.state.rooms.find(r=>r.id===90).incident=null;${panel}.getElementById('shelter-check').click();`);await settle('other defenders restored');
-    assert.equal(await evaluate(`sm.view.state.residents.find(p=>p.id===${entry.id}).roomId`),5);
+    await setupShelter(raidScene);await settle('native defenders dispatched');
+    assert.deepEqual(await evaluate('sm.calls.map(call=>[call.type,call.roomId])'),[['rescue_incident',90],['rescue_incident',90]]);
+    assert.ok(await evaluate('sm.view.state.residents.every(person=>person.roomId===90)'));
+    await evaluate(`(async()=>{await shelterAct({type:'assign',residentId:2,roomId:5});clock=${state}.nextAt+60000;})()`);
+    await reloadCampaign();await settle('manual control persists beyond one minute');
+    assert.equal(await evaluate('sm.view.state.residents[1].roomId'),5);
+    assert.deepEqual(await evaluate(`${state}.campaign.defenseManual`),[2]);
+    await evaluate(`sm.view.state.rooms.find(r=>r.id===90).incident=null;sm.view.state.rooms[0].incident={kind:'raiders',hp:60,maxHp:80};
+      ${panel}.getElementById('shelter-check').click();`);await settle('do not pull manual responder into pursuit');
+    assert.equal(await evaluate('sm.view.state.residents[1].roomId'),5);
+    await evaluate(`sm.view.state.rooms[0].incident=null;${panel}.getElementById('shelter-check').click();`);await settle('end manual responder protection');
+    assert.deepEqual(await evaluate(`${state}.campaign.defenseManual`),[]);
+    assert.deepEqual(await evaluate(`sm.calls.map(call=>[call.type,call.roomId])`),[['rescue_incident',90],['rescue_incident',90],['assign',5]]);
+    assert.equal(await evaluate('sm.view.state.residents[1].roomId'),5);assert.equal(await evaluate(pending),null);
   });
   const workshopScene=scene({},`${construction}localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
     s.rooms.find(r=>r.id===4).level=2;s.residents[4].roomId=4;s.residents[5].roomId=5;s.resources.parts=0;`);
@@ -5064,7 +5313,8 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       s.rooms.push({id:90,type:'door',floor:1,col:0,width:1,level:1,builtAt:0,upgradeAt:null,stored:0,unpowered:false,incident:null});`);
     await drive(`!!document.querySelector('[data-construction-dialog]')`,'construction dialog before raid');
     await evaluate(`sm.view.state.rooms.find(r=>r.id===90).incident={kind:'raiders',hp:80,maxHp:80};`);await pulse(11000);
-    await drive(`sm.calls.some(a=>a.type==='assign'&&a.roomId===90)`,'defense replaces unsubmitted construction');
+    await drive(`sm.calls.some(a=>a.type==='rescue_incident'&&a.roomId===90)`,'defense replaces unsubmitted construction');
+    await settle('incomplete construction closed for rescue');
     assert.ok(!await evaluate(`sm.calls.some(a=>['build','upgrade','dig'].includes(a.type))`));
     assert.equal(await evaluate(`!!document.querySelector('[data-construction-dialog]')`),false);
   });
@@ -5158,6 +5408,182 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       if(u==='/api/shelter/action'&&JSON.parse(o.body).action.type==='explore_claim'){
         const body=await response.json();body.result.sodaDropped=sm.sodaAmount;return new Response(JSON.stringify(body),{status:response.status});}
       return response;};`;
+  const worldScout=`sm.view.drops.minMinutes=120;sm.view.env.unlockedTechs=[];sm.ui20261121=true;
+    s.rooms.push({...s.rooms[0],id:110,type:'cooling_tower',floor:3,col:3,level:1});`;
+  const scoutFlags={explore:true,sodaEfficiency:true};
+  await t.test('旧版救援：设置显示仅普通布局，保存其他选项不自动授权大世界，明确勾选后才开启',async()=>{
+    await setupShelter(scene(scoutFlags,worldScout+`s.rooms[0].incident={kind:'fire'};`));
+    await settle('legacy world rescue permission');
+    const box=`${panel}.getElementById('shelter-campaign-defense')`,save=`${panel}.getElementById('shelter-campaign-save').click()`;
+    assert.equal(await evaluate(`${box}.indeterminate`),true);
+    assert.equal(await evaluate(`${panel}.getElementById('shelter-defense-legacy').hidden`),false);
+    await evaluate(save);
+    assert.equal(await evaluate(`Object.hasOwn(JSON.parse(localStorage.getItem('${key}')),'defense')`),false);
+    assert.equal(await evaluate(`Boolean(${state}.defenseWaitKey)`),false);
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+    await evaluate(`${box}.click();${save}`);
+    assert.equal(await evaluate(`JSON.parse(localStorage.getItem('${key}')).defense`),true);
+    assert.equal(await evaluate(`${panel}.getElementById('shelter-defense-legacy').hidden`),true);
+  });
+  const supplyScene=worldScout+`s.resources.scrap=5000;s.resources.parts=75;s.daily.counters={caravan:0};
+    localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:false,dig:false,upgrade:false,scrapLimit:10000,partsLimit:100,scrapReserve:0,partsReserve:0}));
+    sm.supplyMode='supplies';sm.caravanFallback={boundSoda:1,item:'六档装备',scrap:576,parts:10};
+    sm.caravan={offers:[{slot:1,difficulty:1,scrap:960,parts:16,reward:100,delivered:false},
+      {slot:7,difficulty:3,scrap:2880,parts:50,reward:0,delivered:false,canChooseSupplies:true,supplies:{itemTier:6,boundSoda:1,available:true}}]};`;
+  const supplies={caravanReserve:true,caravanSoda:true};
+  await t.test('三星商队：四项授权由面板独立保存，推荐不扩大授权',async()=>{
+    const options=`['caravanReserve','caravanSoda','sodaOvernight','sodaAdaptive'].map(name=>${panel}.getElementById('shelter-campaign-'+name))`;
+    await setupShelter(scene({},worldScout+`localStorage.setItem('arkengine:auto-expedition:enabled:v1','false');`));
+    assert.deepEqual(await evaluate(`${options}.map(field=>field.checked)`),[false,false,false,false]);
+    await evaluate(`${panel}.getElementById('shelter-preset').click()`);await reloadShelter();
+    assert.deepEqual(await evaluate(`${options}.map(field=>field.checked)`),[false,false,false,false]);
+    await evaluate(`${options}[1].checked=true;${panel}.getElementById('shelter-campaign-save').click()`);
+    assert.equal(await evaluate(`!!JSON.parse(localStorage.getItem('${key}')).caravanSoda`),false);
+    await evaluate(`for(const field of ${options})if(!field.checked)field.click();${panel}.getElementById('shelter-campaign-save').click()`);await reloadShelter();
+    assert.deepEqual(await evaluate(`${options}.map(field=>field.checked)`),[true,true,true,true]);
+    await evaluate(`${options}[0].click();${panel}.getElementById('shelter-campaign-save').click()`);await reloadShelter();
+    assert.deepEqual(await evaluate(`${options}.map(field=>field.checked)`),[false,false,true,true]);
+    assert.equal(await evaluate(`${options}[1].disabled`),true);
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+  });
+  await t.test('三星商队：只交补给、按原回执入账，刷新不重交',async()=>{
+    await setupShelter(scene(supplies,supplyScene));await settle('three-star supplies');
+    assert.deepEqual(await evaluate('sm.calls.map(row=>[row.type,row.slot,row.rewardMode])'),[['caravan',7,'supplies']]);
+    assert.deepEqual(await evaluate('[sm.view.state.resources.scrap,sm.view.state.resources.parts]'),[2696,35]);
+    assert.deepEqual(await evaluate(`${state}.constructionLedger.map(row=>[row.scrap,row.parts])`),[[2880,50]]);
+    assert.equal(await evaluate(`${state}.caravan.pending`),null);
+    assert.equal(await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).totals['避难所汽水']`),1);
+    await reloadCampaign();await settle('three-star reload');assert.equal(await evaluate('sm.calls.length'),1);
+    await evaluate(`clock+=86400000;sm.view.state.daily.day=new Date(clock+28800000).toISOString().slice(0,10);
+      Object.assign(sm.caravan.offers[1],{delivered:false,slot:3,scrap:1400,parts:30});`);
+    await reloadCampaign();await settle('three-star new day price');
+    assert.deepEqual(await evaluate('sm.calls.map(row=>row.slot)'),[7,3]);
+    assert.deepEqual(await evaluate(`${state}.constructionLedger.map(row=>row.scrap)`),[2880,1400]);
+  });
+  for(const [label,flags,extra] of [['仅预留',{caravanReserve:true},''],['旧授权',{caravanDaily:true,dailyGoals:true},''],
+    ['先付后返',supplies,'s.resources.parts=49;'],['保留手动代币',supplies,`sm.supplyMode='tokens';`],
+    ['接收受限',supplies,'sm.caravan.offers[1].canChooseSupplies=false;'],['非唯一订单',supplies,'sm.caravan.offers[0].difficulty=3;'],
+    ['奖励漂移',supplies,'sm.displaySoda=0;'],['错误请求',supplies,`sm.requestMode='tokens';`],
+    ['跨页面撤权',supplies,`sm.beforeCaravan=()=>localStorage.setItem('${key}',JSON.stringify(${JSON.stringify(defaults)}));`]]){
+    await t.test('三星商队：'+label+'不花材料',async()=>{
+      await setupShelter(scene(flags,supplyScene+extra));await settle('three-star blocked '+label);
+      assert.deepEqual(await evaluate('sm.calls'),[]);
+      if(label==='仅预留')assert.match(await evaluate(`${panel}.getElementById('shelter-world').textContent`),/预留 2880 废料、50 零件/);
+    });
+  }
+  await t.test('三星商队：未知原单跨日不重放',async()=>{
+    await setupShelter(scene(supplies,supplyScene+'sm.caravanUnknown=true;'));await settle('three-star unknown');
+    const before=await evaluate(`${state}.caravan.pending`);assert.equal(before.slot,7);assert.ok(before.key);
+    await evaluate(`clock+=86400000;sm.view.state.daily.day='2026-12-14';sm.caravanUnknown=false;`);
+    await reloadCampaign();await settle('three-star unknown reload');
+    assert.equal(await evaluate(`${state}.caravan.pending.id`),before.id);assert.equal(await evaluate('sm.calls.length'),1);
+  });
+  await t.test('三星商队：零代币但没有绑定汽水回执不报成功，不重交',async()=>{
+    await setupShelter(scene(supplies,supplyScene+'sm.caravanFallback={item:"装备"};'));await settle('three-star missing soda');
+    assert.equal(await evaluate('sm.calls.length'),1);assert.ok(await evaluate(`${state}.caravan.pending.key`));
+    assert.equal(await evaluate(`!!${state}.caravan.sodaDay`),false);
+    assert.equal(await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).totals['避难所汽水']||0`),0);
+  });
+  const crossFlags={...scoutFlags,sodaOvernight:true,sodaAdaptive:true};
+  const crossScene=worldScout+`clock=Date.parse('2026-12-13T11:30:00+08:00');sm.view.serverTime=clock;s.lastSettledAt=clock;
+    sm.view.drops.droppedToday=2;sm.view.drops.rules={minExpeditionMinutes:120,baseChancePermille:50,perTenFloorsPermille:20,maxChancePermille:250,multiplier:1.2};`;
+  await t.test('跨日探险：达额只延长新行程，准时召回，刷新后等零点领再补派',async()=>{
+    await setupShelter(scene(crossFlags,crossScene));await settle('overnight start');
+    const trip=await evaluate(`${state}.campaign.trips[0]`);assert.equal(trip.hours,8);
+    assert.equal(trip.claimAt,Date.parse('2026-12-14T00:00:00+08:00'));
+    await pulse(await evaluate(`${trip.startedAt}+8*3600000+3000-clock`));
+    await drive(`sm.calls.length>=2&&${pending}===null&&${done}`,'overnight recall');
+    assert.deepEqual(await evaluate('sm.calls.map(row=>row.type)'),['explore_start','explore_recall']);
+    await pulse(await evaluate('sm.view.state.explorers[0].returnAt-clock+3000'));
+    await drive(done,'overnight waiting');
+    assert.equal(await evaluate('sm.calls.length'),2);await reloadCampaign();await settle('overnight reload');
+    assert.equal(await evaluate('sm.calls.length'),2);
+    await pulse(await evaluate(`${trip.claimAt}-180000-clock`));
+    await drive(`${done}&&${state}.nextAt>=${trip.claimAt}`,'check midnight deadline');
+    assert.ok(await evaluate(`${state}.nextAt<=${trip.claimAt}+5000`));
+    assert.equal(await evaluate('sm.calls.length'),2);
+    await evaluate(`sm.view.drops.droppedToday=0;`);await pulse(await evaluate(`${trip.claimAt}+5000-clock`));
+    await drive(`sm.calls.length>=4&&${pending}===null`,'overnight refill');
+    assert.deepEqual(await evaluate('sm.calls.map(row=>row.type)'),['explore_start','explore_recall','explore_claim','explore_start']);
+    assert.equal(await evaluate(`${state}.campaign.trips[0].hours`),2);
+    assert.equal(await evaluate(`${state}.scoutHistory[0].minutes`),480);
+  });
+  await t.test('自适应区域：倒下证据触发浅一档原生普通出发',async()=>{
+    await setupShelter(scene({...scoutFlags,sodaAdaptive:true},worldScout+`s.depth=10;
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'区域证据',vaultNo:77,
+        scoutHistory:[{vaultNo:77,explorerId:50,residentId:5,tier:1,startedAt:clock-3600000,at:clock-2000,minutes:59,outcome:'down'}]}));`));
+    await settle('adaptive ordinary departure');
+    assert.ok(await evaluate('sm.calls.length>0&&sm.calls.every(row=>row.type==="explore_start"&&row.tier===0&&row.abyss===false)'));
+  });
+  await t.test('自适应区域：明确零掉落入可比样本，刷新不重复统计',async()=>{
+    await setupShelter(scene({...scoutFlags,sodaAdaptive:true},worldScout+sodaReturn+`sm.sodaAmount=0;
+      const entry=s.explorers[0];entry.startedAt=clock-10800000;entry.recalledAt=clock-3600000;
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'探险归队',vaultNo:77,
+        campaign:{roles:[],attempts:[],heals:[],trainingRest:[],trips:[{vaultNo:77,id:101,resident:5,tier:0,at:entry.startedAt,startedAt:entry.startedAt,hours:2}]}}));`));
+    await settle('adaptive sample recorded');await reloadCampaign();await settle('adaptive sample retained');
+    assert.deepEqual(await evaluate(`${state}.scoutHistory.map(row=>[row.tier,row.minutes,row.outcome,row.drop])`),[[0,120,'safe',0]]);
+    assert.equal(await evaluate(`sm.calls.filter(row=>row.type==='explore_claim').length`),1);
+  });
+  await t.test('大世界汽水：50层六个普通名额，深渊裂谷不勾门票，每人只发一次',async()=>{
+    await setupShelter(scene(scoutFlags,`Object.assign(s,${JSON.stringify(fourExplorerView().state)});
+      s.lastSettledAt=clock;s.depth=50;s.resources.stimpak=495;sm.view.drops.tierPermille=[50,70,90,110,130,150];`+worldScout));
+    await drive(`sm.calls.length>=6&&${pending}===null`,'world six ordinary explorers',200);
+    const calls=await evaluate('sm.calls');
+    assert.equal(calls.length,6);assert.equal(new Set(calls.map(call=>call.residentId)).size,6);
+    assert.ok(calls.every(call=>call.type==='explore_start'&&call.tier===5&&call.abyss===false&&call.stimpaks===2));
+    assert.equal(await evaluate('sm.view.state.resources.stimpak'),483);
+    assert.deepEqual(await evaluate(`${state}.campaign.trips.map(trip=>trip.hours)`),[2,2,2,2,2,2]);
+  });
+  await t.test('大世界汽水：默认三项开启，普通出发保存两小时计划，刷新后仅召回一次',async()=>{
+    await setupShelter(scene(scoutFlags,worldScout));await settle('world ordinary start');
+    assert.deepEqual(await evaluate('sm.calls.map(call=>[call.type,call.abyss,call.stimpaks])'),[['explore_start',false,2]]);
+    assert.equal(await evaluate(`${state}.campaign.trips[0].hours`),2);
+    await reloadCampaign();await settle('world ordinary reload');
+    const wait=await evaluate('sm.view.state.explorers[0].startedAt+7201000-clock');
+    await pulse(wait);await drive(`sm.calls.some(call=>call.type==='explore_recall')&&${pending}===null`,'world timed recall');
+    assert.deepEqual(await evaluate('sm.calls.map(call=>call.type)'),['explore_start','explore_recall']);
+    assert.ok(await evaluate('sm.view.state.explorers[0].returnAt>clock'));
+  });
+  await t.test('大世界汽水：到家按回执记账一次并补派，不开启商队、周任务或换装',async()=>{
+    await setupShelter(scene({...scoutFlags,quests:true,caravanDaily:true,combatGear:true},worldScout+sodaReturn+`sm.sodaAmount=1;`));
+    await settle('world return and refill');
+    assert.deepEqual(await evaluate('sm.calls.map(call=>call.type)'),['explore_claim','explore_start']);
+    assert.deepEqual(await evaluate(`${state}.sodaReceipts.map(row=>row.amount)`),[1]);
+    assert.match(await evaluate(`${state}.campaignNote`),/北京时间今日已确认 1\/1/);
+    assert.match(await evaluate(`${panel}.getElementById('shelter-world').textContent`),/废土 1\/1.*外出 2 小时.*含返程至少 3 小时.*汽水 1\/1/);
+    const check=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(event=>event.type==='shelter-check').at(-1)`);
+    assert.equal(check.data.sodaQuota.today,1);assert.equal(check.data.sodaRules.minMinutes,120);
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const [label,extra] of [['手动门票','sm.abyss=true;'],['手动委托',`sm.commission='survey';`],['缺针','s.resources.stimpak=3;'],
+    ['房间事件',`s.rooms[0].incident={kind:'fire'};`],['满仓待领',sodaReturn+`s.explorers[0].loot.parts=99999;`],
+    ['深渊归来',sodaReturn+`s.explorers[0].abyss=true;`],['探险关闭','']]){
+    await t.test('大世界汽水：'+label+'时不越权',async()=>{
+      await setupShelter(scene({...scoutFlags,explore:label!=='探险关闭'},worldScout+extra));await settle('world scout held');
+      assert.deepEqual(await evaluate('sm.calls'),[]);assert.equal(await evaluate(pending),null);
+    });
+  }
+  await t.test('大世界汽水：未知出发回执留档，刷新后不重发',async()=>{
+    await setupShelter(scene(scoutFlags,worldScout+`sm.mode='unknown';`));
+    await drive('sm.calls.length===1','world unknown departure');const before=await evaluate(pending);
+    await reloadShelter();await settle('world departure preserved');
+    assert.equal(before.kind,'explore-start');assert.equal(await evaluate(`${pending}.id`),before.id);
+    assert.deepEqual(await evaluate('sm.calls.map(call=>call.type)'),['explore_start']);
+  });
+  await t.test('大世界汽水：只开归来领取，收普通探险后不补派',async()=>{
+    await setupShelter(scene({},worldScout+sodaReturn+`sm.sodaAmount=1;
+      localStorage.setItem('arkengine:auto-shelter:explore-claim:v1','true');`));
+    await settle('world claim only');
+    assert.deepEqual(await evaluate('sm.calls.map(call=>call.type)'),['explore_claim']);
+    assert.equal(await evaluate(`${state}.sodaReceipts.length`),1);
+  });
+  for(const close of ['growth','explore'])await t.test('大世界汽水：出发排队时撤销授权，撤掉原选择 '+close,async()=>{
+    await setupShelter(scene(scoutFlags,worldScout));
+    await drive(`${panel}.getElementById('status').textContent.includes('秒后普通探险区域')`,'queued world scout');
+    const field=close==='growth'?'world-growth':'campaign-explore',save=close==='growth'?'development-save':'campaign-save';
+    await evaluate(`${panel}.getElementById('shelter-${field}').checked=false;${panel}.getElementById('shelter-${save}').click()`);
+    await settle('revoked world scout');assert.deepEqual(await evaluate('sm.calls'),[]);assert.equal(await evaluate(pending),null);
+  });
   await t.test('汽水额度浏览器：领取达额仍新派，刷新和重复原记录不多计也不重复派遣',async()=>{
     await setupShelter(scene({explore:true,sodaEfficiency:true},`${sodaReturn}sm.sodaAmount=1;
       const save=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){
@@ -5811,8 +6237,9 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.deepEqual(claims,['完成','失败','旧版'].includes(variant)?[91]:[]);
   });
   await t.test('综合调度浏览器：医疗用针、值班和保留量同时生效',async()=>{
-    await setupShelter(scene({medical:true},`s.residents[4].hp=30;s.rooms.push({id:30,type:'medbay',floor:3,col:2,width:1,level:1,builtAt:0,stored:0,upgradeAt:null,incident:null,unpowered:false});`));
+    await setupShelter(scene({medical:true},`s.resources.stimpak=3;s.residents[4].hp=30;s.rooms.push({id:30,type:'medbay',floor:3,col:2,width:1,level:1,builtAt:0,stored:0,upgradeAt:null,incident:null,unpowered:false});`));
     await drive(done,'heal then staff medical');const calls=await evaluate('sm.calls');
+    assert.equal(await evaluate('sm.view.state.resources.stimpak'),2);
     assert.equal(calls.filter(c=>c.type==='stimpak').length,1);assert.ok(calls.some(c=>c.type==='assign'&&c.roomId===30));assert.equal(await evaluate(pending),null);
   });
   await t.test('训练实际用途浏览器：过剩净水不送训，可调工人实际接回收岗且刷新不反复调动',async()=>{
@@ -6054,7 +6481,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.deepEqual(await evaluate(`sm.calls.map(c=>[c.residentId,c.roomId])`),[[5,4]]);
   });
   await t.test('训练备用返岗浏览器：原生确认后直接补备用空岗，刷新不重发、不立即重训',async()=>{
-    await setupShelter(alternativeTrainingReturnScene());
+    await setupShelter(alternativeTrainingReturnScene()+'sm.ui20261109=true;');
     await drive(`Boolean(document.querySelector('[role="alertdialog"]'))`,'alternative return native confirmation');
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign").length'),0);
     await settle('confirmed alternative training return');
@@ -6066,7 +6493,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.deepEqual(await evaluate('sm.calls.filter(c=>c.type==="assign").map(c=>[c.residentId,c.roomId])'),[[5,4]]);
   });
   for(const moment of ['居民窗口','原生确认'])await t.test(`训练备用返岗浏览器：${moment}中备用房失效时撤销旧目标`,async()=>{
-    await setupShelter(alternativeTrainingReturnScene());
+    await setupShelter(alternativeTrainingReturnScene()+`sm.ui20261109=${moment==='原生确认'};`);
     await drive(moment==='居民窗口'?`Boolean(document.querySelector('[role="dialog"] select'))`:
       `Boolean(document.querySelector('[role="alertdialog"]'))`,'alternative return before target changes');
     await evaluate('sm.view.state.rooms.find(r=>r.id===4).unpowered=true;');
@@ -6087,7 +6514,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.ok(await evaluate(`!${state}.campaign.trainingRest.some(r=>r.id===5)`));
   });
   for(const change of ['居民受伤','空位被训练预留'])await t.test(`训练备用返岗浏览器：原生确认前${change}则取消未发送调岗`,async()=>{
-    await setupShelter(alternativeTrainingReturnScene());
+    await setupShelter(alternativeTrainingReturnScene()+'sm.ui20261109=true;');
     await drive(`Boolean(document.querySelector('[role="alertdialog"]'))`,'alternative return before safety change');
     if(change==='居民受伤')await evaluate('sm.view.state.residents.find(p=>p.id===5).hp=20;');
     else await evaluate(`sm.view.state.residents.find(p=>p.id===6).roomId=90;sm.view.state.rooms.find(r=>r.id===4).width=1;
@@ -6113,7 +6540,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
           until:clock+3*3600000,windowEnd:clock+168*3600000,destination:2}],trips:[],attempts:[],heals:[],trainingRest:[]}}));`));
     const original=await evaluate(`${state}.campaign.roles.find(role=>role.id===5)`);
     await settle('upgrading destination keeps training');
-    assert.match(await evaluate(`${state}.campaignNote`),/原返岗房正在升级/);
+    assert.match(await evaluate(`${state}.campaignNote`),/居民5原岗位房正在升级，保留当前训练和原期限/);
     await reloadCampaign();await settle('upgrading destination survives reload');
     assert.deepEqual(await evaluate(`${state}.campaign.roles.find(role=>role.id===5)`),original);
     assert.equal(await evaluate('sm.calls.filter(call=>call.type==="assign"&&call.residentId===5).length'),0);
@@ -6141,29 +6568,32 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await reloadCampaign();await settle('completed return survives reload');
     assert.deepEqual(await evaluate('sm.calls.filter(call=>call.type==="assign"&&call.residentId===5).map(call=>call.roomId)'),[2]);
   });
-  await t.test('生产训练浏览器：按单格回报入室，刷新保留返岗空位与期限，完成后直接返岗',async()=>{
+  await t.test('生产训练浏览器：按单格回报入室，刷新保留期限，完成时有空位则直接返岗',async()=>{
     await setupShelter(scene({training:true,trainTarget:10},`s.rooms.push({id:30,type:'training',trainStat:'end',floor:3,col:2,width:1,level:1,builtAt:0,stored:0,upgradeAt:null,incident:null,unpowered:false});
       for(const p of s.residents){p.stats.end=10;p.training=0;}
       // Start with a working trainee; resting adults correctly get employment priority since 1.17.57.
-      Object.assign(s.residents[4],{roomId:4,xp:0,hp:100});s.residents[4].stats.end=5;s.residents[5].roomId=1;
+      Object.assign(s.residents[4],{roomId:4,xp:0,hp:100});s.residents[4].stats.end=5;s.residents.pop();
+      localStorage.setItem('arkengine:auto-shelter:diagnostics:v1','true');
       localStorage.setItem('arkengine:auto-shelter:staff:v1','production');localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');`));
     await settle('production training and reserved destination');
     const role=await evaluate(`${state}.campaign.roles.find(r=>r.purpose==='production')`);
     assert.ok(role);assert.equal(role.id,5);assert.equal(role.destination,4);
     assert.equal(await evaluate('sm.view.state.residents.find(p=>p.id===5).roomId'),30);
-    assert.ok(await evaluate('sm.view.state.residents.filter(p=>p.roomId===4).length<=1'));
+    assert.deepEqual(await evaluate('sm.view.state.residents.filter(p=>p.roomId===4).map(p=>p.id)'),[4]);
     const logged=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events
       .filter(e=>e.type==='shelter-decision-detail').flatMap(e=>e.data.rows).findLast(r=>r.kind==='assigned-role'&&r.id===5)`);
     assert.equal(logged?.windowEnd,role.windowEnd);assert.equal(logged?.destination,4);
+    await evaluate(`clock=${state}.nextAt-120000;`);
     await reloadCampaign();await settle('production training restored');
     const restored=await evaluate(`${state}.campaign.roles.find(r=>r.id===5)`);
     assert.equal(restored.until,role.until);assert.equal(restored.windowEnd,role.windowEnd);
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.residentId===5&&c.roomId===30).length'),1);
-    await evaluate('sm.view.state.residents.find(p=>p.id===5).stats.end=6;');
+    await evaluate(`clock=${role.until}-600000;sm.view.state.lastSettledAt=clock;sm.view.state.residents.find(p=>p.id===5).stats.end=6;`);
     await reloadCampaign();await settle('production trainee returns after one attribute');
     assert.ok(await evaluate('sm.calls.some(c=>c.type==="assign"&&c.residentId===5&&c.roomId===4)'));
     assert.ok(await evaluate(`${state}.campaign.trainingRest.some(r=>r.id===5)`));
     assert.ok(await evaluate(`${state}.campaign.roles.every(r=>r.id!==5)`));
+    await evaluate(`clock=${state}.nextAt-120000;`);
     await reloadCampaign();await settle('returned worker must not restart training before a new settlement');
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.residentId===5&&c.roomId===30).length'),1);
     assert.notEqual(await evaluate('sm.view.state.residents.find(p=>p.id===5).roomId'),30);
@@ -6235,20 +6665,35 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await drive(done,'training with production');
     const role=await evaluate(`${state}.campaign.roles.find(r=>r.role==='training')`);assert.ok(role);
     assert.equal(await evaluate(`sm.view.state.residents.find(p=>p.id===${role.id}).roomId`),30);
-    await evaluate(`sm.view.state.residents.find(p=>p.id===${role.id}).stats.end++;`);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.residentId,c.roomId])'),[['assign',5,4],['assign',4,30],['assign',6,4]]);
+    assert.equal(role.id,4);
+    assert.match(await evaluate(`${state}.campaignNote`),/原回收岗已满员生产/);
+    await evaluate(`sm.view.state.residents.find(p=>p.id===${role.id}).training=0;clock=${state}.nextAt-120000;`);
+    await reloadCampaign();await settle('covered trainee does not bounce after reload');
+    assert.deepEqual(await evaluate(`${state}.campaign.roles.find(r=>r.id===${role.id})`),role);
+    assert.equal(await evaluate('sm.calls.length'),3);
+    await evaluate(`clock=${state}.nextAt;sm.view.state.lastSettledAt=clock;sm.view.state.residents.find(p=>p.id===${role.id}).training=.9;`);
+    await reloadCampaign();await settle('covered trainee finishes the remaining fraction');
+    const short=await evaluate(`${state}.campaign.roles.find(r=>r.id===${role.id})`);
+    assert.equal(short?.purpose,'current');assert.equal(short.destination,undefined);assert.ok(short.until<=role.until);
+    await evaluate(`clock=${state}.nextAt;`);await reloadCampaign();await settle('covered short cell persists through reload');
+    assert.equal(await evaluate('sm.calls.length'),3);
+    assert.deepEqual(await evaluate(`${state}.campaign.roles.find(r=>r.id===${role.id})`),short);
+    await evaluate(`const trainee=sm.view.state.residents.find(p=>p.id===${role.id});trainee.stats.end++;trainee.training=0;`);
     await pulse(await evaluate(`${state}.nextAt-clock+1000`));await drive(done,'release improved trainee');
     assert.ok(await evaluate(`${state}.campaign.trainingRest.some(r=>r.id===${role.id})`));
     assert.notEqual(await evaluate(`sm.view.state.residents.find(p=>p.id===${role.id}).roomId`),30);
   });
   await t.test('综合调度浏览器：训练室绑定短板属性建造，仍遵守建设额度',async()=>{
-    await setupShelter(scene({training:true,trainTarget:9},`${construction}s.residents[4].stats.end=3;s.residents[4].hp=120;`));
+    await setupShelter(scene({training:true,trainTarget:9},`${constructionSettings(false)}s.residents[4].stats.end=3;s.residents[4].hp=120;`));
     await drive(done,'build training stat');const calls=await evaluate('sm.calls');
     assert.equal(calls.filter(c=>c.type==='build').length,1);assert.equal(calls.find(c=>c.type==='build').room,'training');
     assert.equal(calls.find(c=>c.type==='build').trainStat,'end');assert.equal(await evaluate(pending),null);
   });
   await t.test('综合调度浏览器：即使有空地也能按第8层探险位规划下挖',async()=>{
     await setupShelter(scene({explore:true},construction));await drive(done,'exploration milestone dig');
-    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['explore_start','dig']);assert.equal(await evaluate('sm.view.state.digging.floor'),8);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['dig','explore_start']);assert.equal(await evaluate('sm.view.state.digging.floor'),8);
+    assert.equal(await evaluate(pending),null);
   });
   const employmentGrowthScene=radio=>{
     const f=parent72Scene(),s=f.view.state;

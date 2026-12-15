@@ -4,7 +4,9 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 
 const source=readFileSync(process.env.ARKENGINE_TEST_SOURCE||new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
-const selectSeed=source.match(/^  function bestFarmSeed\([^]*?^  }/m)[0];
+const model=source.slice(source.indexOf('  function farmRound('),source.indexOf('  function bestFarmSeed('));
+const selectSeed=model+source.match(/^  function bestFarmSeed\([^]*?^  }/m)[0];
+const {farmWorldAnalysis,farmWorldReport,farmRotation}=vm.runInNewContext(model+'({farmWorldAnalysis,farmWorldReport,farmRotation})');
 function setup(plantingSource='safe',count=3,plots=1) {
   const seeds=Array.from({length:count},(_,index)=>({id:index+1,key:`crop-${index}`,name:`作物${index}`,growSeconds:3600,yieldQuantity:10}));
   const data={seeds,prices:seeds.map(seed=>({seedId:seed.id,priceMilli:1000})),
@@ -19,6 +21,65 @@ function setup(plantingSource='safe',count=3,plots=1) {
   const choose=vm.runInNewContext(selectSeed+'\nbestFarmSeed',context);
   return {data,context,buttons,choose:()=>choose(dialog,{entries:[],empty:Array.from({length:plots},()=>({})),total:plots})};
 }
+
+test('大世界农场：逐地块额外产量上取整且封顶，使用作物加速、活动价和供给系数',()=>{
+  const {data,choose}=setup('safe',1,3);
+  Object.assign(data.seeds[0],{yieldQuantity:12,growSpeedMultiplier:2,saleValueMultiplier:1.25});
+  data.growSpeedMultiplier=3;data.outputFactor=.8;
+  data.plots.forEach((plot,index)=>plot.yieldPct=[-1,1,20][index]);
+  assert.equal(choose().income,(12+13+14-3)*2);
+  data.seeds[0].yieldQuantity=10;
+  assert.equal(choose().income,(10+11+11-3)*2);
+});
+
+test('大世界农场：从空田逐次扣种收体力，慢作满槽不结转；制汁只算普通果且留一轮',()=>{
+  const {data}=setup('safe',3,12);
+  data.stamina.max=100;data.stamina.current=22;
+  data.seeds.forEach((seed,index)=>Object.assign(seed,{name:['小麦','黄金苹果','葡萄'][index],growSeconds:[720,34560,25920][index],
+    qualityChances:{fine:.18,rare:.04}}));
+  data.prices[0].priceMilli=5000;
+  data.inventory.forEach((item,index)=>item.quantity=[12,1032,791][index]);
+  data.inventory.push({seedKey:'crop-2',quality:'fine',quantity:401},{seedKey:'crop-1',quality:'rare',quantity:66});
+  const snapshot=structuredClone(data),analysis=farmWorldAnalysis(data);
+  assert.equal(analysis.juiceLimit,194);assert.equal(analysis.juiceCost,6);
+  assert.equal(analysis.free.drinks,0);assert.equal(analysis.free.crops[0].rounds,15);
+  assert.ok(analysis.boosted.value>analysis.free.value);assert.ok(analysis.boosted.drinks<=194);
+  assert.match(farmWorldReport(data),/优 401 \/ 稀 66.*2 天/);
+  assert.doesNotMatch(farmWorldReport(data),/概率缺失/);assert.deepEqual(data,snapshot);
+  data.inventory[2].quantity=15;assert.equal(farmWorldAnalysis(data).juiceLimit,0);
+  data.inventory[2].quantity=791;data.prices[2].priceMilli=10000000;
+  data.seeds[2].minSoilLevel=1;
+  assert.equal(farmWorldAnalysis(data).boosted,null);
+  delete data.seeds[0].qualityChances;data.prices[2].priceMilli=1000;
+  assert.match(farmWorldReport(data),/概率缺失/);
+  delete data.inventory[0].quality;assert.equal(farmWorldAnalysis(data),null);
+});
+
+test('大世界农场：混种按实际成熟与恢复刻结算，先留稀有药剂再用多余稀有补口粮',()=>{
+  const clock={count:12,regen:240000,maximum:100,start:72,firstTick:240000};
+  const slow={name:'慢',fine:0,rare:10,value:2,income:120,growth:288*60000};
+  const fast={...slow,name:'快',growth:48*60000};
+  const plan=farmRotation(fast,slow,4,clock,0,0);
+  assert.equal(plan.drinks,0);assert.equal(plan.rare,150);assert.equal(plan.covers,true);
+  assert.equal(plan.value,15*120-134*4);
+  assert.equal(farmRotation(fast,slow,4,{...clock,start:12},0,0).rare,140);
+  assert.equal(farmRotation(fast,slow,4,{...clock,start:12},0,0,true).rare,150);
+  const capped=farmRotation(slow,null,1,{...clock,start:100},0,0);
+  assert.equal(capped.crops[0].rounds,4);
+});
+
+test('大世界农场：不花最后一轮种子，按实报祝福概率估算额外价值，无效上限不给建议',()=>{
+  const {data}=setup('safe',1,1);
+  data.stamina.max=100;
+  const seed=data.seeds[0];
+  seed.qualityChances={fine:.4,rare:.13};seed.fertilizedChances={fine:.45,rare:.15};
+  const result=farmWorldAnalysis(data);
+  assert.equal(result.free.assumed,false);assert.equal(result.free.fine,92);
+  assert.ok(Math.abs(result.fertilizer.bonus-.375)<1e-9);
+  seed.fertilizedChances.rare=.16;assert.equal(farmWorldAnalysis(data).fertilizer,undefined);
+  data.inventory[0].quality='rare';assert.equal(farmWorldAnalysis(data).free,null);
+  data.seedPouch[seed.key]=1;assert.ok(farmWorldAnalysis(data).free);
+});
 
 test('新作物：指定作物按缺少份数补买并种满十二块地',()=>{
   const state=setup('safe',1,12);state.context.farmCrop='作物0';
@@ -63,6 +124,30 @@ test('农场选种：最高收益与同收益顺序保持，指定作物不被�
   state.data.inventory[1].quantity=0;assert.match(state.choose().error,/购买种子价格无法核对/);
 });
 
+test('农场选种：按未舍入的次优值解释成熟与体力瓶颈，不改变同收益顺序',()=>{
+  const state=setup('safe',3,3);
+  assert.match(state.choose().description,/作物0.*可售 27 份.*成熟时间约 60 分钟.*与作物1同收益/);
+  state.data.prices[1].priceMilli=2000;state.data.prices[2].priceMilli=1700;
+  assert.match(state.choose().description,/作物1.*比作物2约多 8.1 代币\/小时/);
+  for(const seed of state.data.seeds)seed.growSeconds=300;
+  assert.match(state.choose().description,/体力恢复约 24 分钟/);
+  state.context.farmCrop='作物0';assert.doesNotMatch(state.choose().description,/代币\/小时|体力恢复/);
+});
+
+test('农场选种：价格、地块、种子或数量不可信时不建议种植，库存错误不能抵消为补买',()=>{
+  for(const change of [data=>data.prices.push({...data.prices[0],priceMilli:999999}),
+    data=>data.plots[1].plotIndex=0,data=>data.seeds[0].id=data.seeds[1].id,
+    data=>data.seeds[0].key=data.seeds[1].key,data=>data.seedPouch['crop-0']=-1,
+    data=>data.inventory.push({...data.inventory[0],quantity:-1})]){
+    const state=setup('safe',2,2);change(state.data);
+    assert.ok(state.choose().error);assert.equal(state.choose().button,undefined);
+  }
+  const state=setup('shop',1,2);state.context.farmCrop='作物0';
+  state.data.seeds[0].buyPriceTokens=Number.MAX_SAFE_INTEGER;
+  state.buttons[0].textContent=`${state.data.seeds[0].buyPriceTokens} 代币`;
+  assert.match(state.choose().error,/补种总价无法核对/);
+});
+
 test('农场选种：同名种子、缺价与地块变化仍不猜测',()=>{
   for(const mode of ['duplicate','price','plot']) {
     const state=setup();
@@ -71,6 +156,26 @@ test('农场选种：同名种子、缺价与地块变化仍不猜测',()=>{
     if(mode==='plot')state.data.crops.push({plotIndex:0});
     assert.equal(state.choose().button,undefined,mode);
     assert.ok(state.choose().error,mode);
+  }
+});
+
+test('农场选种：指定补买要能核对缺口，不能按冲突的按钮库存估价',()=>{
+  const state=setup('safe',1,12);state.context.farmCrop='作物0';
+  state.data.seeds[0].buyPriceTokens=7;state.data.inventory[0].quantity=5;
+  for(const text of ['免费 · 存货 12','免费 · 存货 4','7 代币']){
+    state.buttons[0].textContent=text;
+    assert.equal(state.choose().button,undefined);assert.match(state.choose().error,/库存.*核对/);
+  }
+  state.buttons[0].textContent='免费 · 存货 5';assert.equal(state.choose().seedCost,49);
+  state.data.inventory[0].quantity=12;state.buttons[0].textContent='免费 · 存货 14';
+  assert.equal(state.choose().seedCost,0);
+});
+
+test('农场选种：不把缺失标识、字符串报价或小数库存当作有效信号',()=>{
+  for(const change of [data=>delete data.seeds[0].key,data=>delete data.seeds[0].id,
+    data=>data.prices[0].priceMilli='2000',data=>data.inventory[0].quantity=.5]){
+    const state=setup();change(state.data);
+    assert.equal(state.choose().button,undefined);assert.ok(state.choose().error);
   }
 });
 

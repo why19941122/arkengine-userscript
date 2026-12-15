@@ -164,6 +164,41 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
     assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.explorerId])'),[['explore_claim',11],['explore_claim',12]]);
     assert.deepEqual(await evaluate('sm.view.state.explorers.map(e=>e.id)'),[13,14]);
   });
+  await t.test('探险留仓：归来者恰好能入库时，不能先收整批废料挤掉探险',async()=>{
+    await setupShelter(`${scene}${flag}s.resources.scrap=2050;s.rooms[0].stored=30;`);
+    await drive(done,'protect last fifty scrap slots');
+    assert.deepEqual(await evaluate('sm.calls.map(action=>[action.type,action.explorerId])'),[['explore_claim',11]]);
+    assert.deepEqual(await evaluate('[sm.view.state.resources.scrap,sm.view.state.rooms[0].stored,sm.view.state.explorers.length]'),[2100,30,0]);
+    assert.equal(await evaluate(pending),null);
+  });
+  await t.test('探险留仓：两队返程合并预留，照收电力，归队后逐队释放名额',async()=>{
+    await setupShelter(`${scene}${flag}sm.fixtureSearch=location.search;sm.tutorial=true;
+      s.resources.scrap=2000;s.rooms[0].stored=30;s.rooms.push({...s.rooms[0],type:'power',id:2});
+      s.explorers[0].returnAt=clock+600000;s.residents.push({...s.residents[0],name:'居民乙',id:2});
+      s.explorers.push({...s.explorers[0],id:12,residentId:2});`);
+    await drive(done,'leave both returning packs room');
+    assert.deepEqual(await evaluate('sm.calls.map(action=>[action.type,action.roomId])'),[['collect',2]]);
+    assert.deepEqual(await evaluate('[sm.view.state.resources.scrap,sm.view.state.resources.power]'),[2000,130]);
+    assert.match(await evaluate(`${panel}.getElementById('shelter-operations').textContent`),/为返程探险预留仓容/);
+    await evaluate(`clock=Math.max(${state}.nextAt,sm.view.state.explorers[0].returnAt);sm.view.state.lastSettledAt=clock;
+      history.replaceState({},'','/shelter'+sm.fixtureSearch);renderShelter();`);
+    await reloadShelter();await drive(done,'claim protected trips');
+    assert.deepEqual(await evaluate('sm.calls.map(action=>[action.type,action.explorerId??action.roomId])'),
+      [['collect',2],['explore_claim',11],['explore_claim',12]]);
+    assert.deepEqual(await evaluate('[sm.view.state.resources.scrap,sm.view.state.explorers.length]'),[2100,0]);
+    assert.equal(await evaluate(pending),null);
+  });
+  await t.test('探险留仓：免费档不抢返程装备的最后一格，关闭自动领取后不再预留',async()=>{
+    for(const enabled of [true,false]){
+      await setupShelter(`${scene}${enabled?flag:''}sm.ui20261109=true;sm.ui20261201=true;
+        s.explorers[0].returnAt=clock+600000;s.explorers[0].loot.items=[{id:20}];
+        s.items=Array.from({length:19},(_,index)=>({id:index+1}));
+        s.season.points=300;s.season.claimedFree=[1,2,3,4];`);
+      await drive(done,'reserve the final equipment slot');
+      assert.deepEqual(await evaluate('sm.calls.map(action=>[action.type,action.tier])'),enabled?[]:[['claim_season',5]]);
+      assert.equal(await evaluate('sm.view.state.explorers.length'),1);
+    }
+  });
   await t.test('探险归来：背包、装备或携带治疗针可能溢出时保留奖励',async()=>{
     for(const extra of [`s.resources.scrap=2090;`,`s.resources.stimpak=8;`,
       `s.items=Array.from({length:20},(_,i)=>({id:i+1}));s.explorers[0].loot.items=[{id:30}];`]){

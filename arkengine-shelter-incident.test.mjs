@@ -56,3 +56,12 @@ test('local incident: raiders retain priority without pulling people out of anot
   const p=run(v);assert.deepEqual(normalize(p.actions.map(a=>[a.kind,a.room])),[['rescue',90],['rescue',3]]);
   assert.ok(!p.actions.some(a=>a.id===3));
 });
+test('manual responder protection leaves urgent healing available without dispatching a native batch',()=>{
+  const view=incident('raiders');view.state.residents[2].hp=20;
+  const settings={defense:true,medical:true,reserve:2,maintenanceOnly:true};
+  const plan=()=>api.campaign(api.model(view),settings,record({defenseManual:[2]}));
+  assert.deepEqual(normalize(plan().actions.map(action=>[action.kind,action.id])),[['stimpak',3]]);
+  view.state.resources.stimpak=2;assert.deepEqual(normalize(plan().actions),[]);
+  view.state.residents[1].roomId=3;
+  assert.deepEqual(normalize(plan().actions.map(action=>[action.kind,action.room])),[['rescue',3]]);
+});

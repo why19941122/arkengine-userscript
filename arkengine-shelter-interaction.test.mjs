@@ -81,9 +81,11 @@ test('奖励精简：待领奖励判断复用已定位页签，空奖励不点�
 
 test('产出精简：没有满批房间时保留核对记录，无需遍历全页领取按钮',()=>{
   let scans=0;const model={rooms:[]},info={rooms:[],roomCount:0};
-  const context={shelterRead:{at:Date.now()},shelterFutureCollection:()=>({amounts:{},totals:{}}),
+  const context={Date:{now:()=>12000},shelterRead:{at:9500},shelterFutureCollection:(snapshot,horizon)=>{
+    assert.equal(snapshot,model);assert.equal(horizon,12500);return {amounts:{},totals:{}};
+  },
     document:{querySelectorAll(){scans++;return [];}},locator:{pick:()=>null},shelterCollectionInfo:()=>info};
-  const step=vm.runInNewContext(extract('shelterProductionClaimStep')+'\nshelterProductionClaimStep',context);
+  const step=vm.runInNewContext([extract('shelterCollectionHorizon'),extract('shelterProductionClaimStep'),'shelterProductionClaimStep'].join('\n'),context);
   assert.equal(step(model),false);assert.equal(context.shelterCollection,info);assert.equal(scans,0);
 });
 

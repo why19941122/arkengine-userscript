@@ -10,9 +10,11 @@ function setup(path='/farm'){
   const context={clock:at,location:{pathname:path},farmState:{nextAt:at+360000,expeditionAt:at+2400000,expeditionReviewAt:at+3600000},
     farmEnabled:true,shelterEnabled:true,shelterState:{nextAt:at+900000},stockLedger:{nextAt:at+300000},stockFault:false,
     stockEnabled:()=>true,stockCapacityWait:()=>false,stockCanConfirmHere:()=>false,stateFault:()=>false,
+    stockHoldReason:()=>context.stockLedger.holdReason||context.stockLedger.note,
     cultivation:{dueAt:()=>at+360000},shelterPending:null,farmPlan:null,plan:null,claimWait:null,
     nativePending:()=>[],shelterReadOnlyWait:()=>false,shelterReload:()=>false,stockReload:()=>false,stockCheckRequested:false,
-    stockRecoverRejectedHold:()=>false,
+    stockRecoverRejectedHold:()=>false,stockSending:new Set(),STOCK_VISIT_TIMEOUT:90000,stockManualUntil:0,stockNative:()=>[],shelterExploreManualUntil:0,
+    shelterCampaign:{defense:true},shelterDefenseEnabled:settings=>settings.defense,
     cancelQueued(){},cancelStockRead(){},cancelShelterRead(){},schedule(){},say(){},visible:()=>true,
     document:{querySelectorAll:()=>[]},sessionStorage:{removeItem:key=>storage.delete(key)},
     localStorage:{getItem:()=>null},BURST_DAY:'burst',beijingTime:()=>({day:'2026-11-19'}),
@@ -22,13 +24,44 @@ function setup(path='/farm'){
   context.Date=class extends Date{static now(){return context.clock;}};
   context.saveFarmState=state=>context.farmState=state;
   const api=vm.runInNewContext(part('  function rememberExpeditionTime(','  function overduePatrol(')+
+    part('  function stockRejectedHoldDue(','  function stockRecoverRejectedHold(')+
     part('  function scheduledVisits(','  function farmSnapshot(')+
-    part('  function maybeVisitStock(','  function readStock(')+
+    part('  function stockBack(','  function stockBackgroundCheck(')+part('  function maybeVisitStock(','  function readStock(')+
     part('  function maybeVisitShelter(','  function shelterFits(')+
-    '\n({finish:finishScheduledVisit,remember:rememberExpeditionTime})',context);
+    '\n({finish:finishScheduledVisit,remember:rememberExpeditionTime,stockBack,shelterStandby,visits:scheduledVisits})',context);
   return {context,api,at,offers,navigations};
 }
+test('股市旧拒绝：仅明确未成交且无原请求时恢复预约，不在计算预约时写账本',()=>{
+  const {context,api,at}=setup();
+  const rejected={nextAt:at+5000,hold:true,note:'交易被网站拒绝，未执行',entries:[{result:'rejected'}]};
+  const due=()=>api.visits().find(visit=>visit.path==='/stock').at;
+  context.stockLedger=structuredClone(rejected);assert.equal(due(),rejected.nextAt);assert.deepEqual(context.stockLedger,rejected);
+  for(const change of [{holdReason:'人工暂停'},{note:'等待人工核对'},{entries:[{result:'unknown'}]},{pending:{id:'unresolved'}}]){
+    context.stockLedger={...rejected,...change};assert.equal(due(),Infinity);
+  }
+  context.stockLedger=rejected;context.stockNative=()=>[{}];assert.equal(due(),Infinity);
+  context.stockNative=()=>[];context.stockEnabled=()=>false;assert.equal(due(),Infinity);
+});
 
+test('股市离场：无新任务时返回避难所，短空档或关闭救援回远征，人工与原单优先',()=>{
+  for(const [condition,expected] of [['normal','/shelter'],['short','/activities/expedition'],['disabled','/activities/expedition'],
+    ['manual',null],['sending',null],['dialog',null]]){
+    const {context,api,at,offers,navigations}=setup('/stock');
+    if(condition==='short')context.farmState.nextAt=at+59000;
+    if(condition==='disabled')context.shelterCampaign.defense=false;
+    if(condition==='manual')context.stockManualUntil=at+60000;
+    if(condition==='sending')context.stockSending.add({at});
+    if(condition==='dialog')context.document.querySelectorAll=()=>[{}];
+    api.stockBack();assert.equal(offers.length,expected?1:0,condition);
+    if(expected){offers[0].callback();assert.deepEqual(navigations,[expected]);}
+  }
+});
+test('避难所驻留：农场长空档交给巡检，不在避难所反复跳转或改写普通预约',()=>{
+  const {context,api,offers,navigations}=setup(),before=JSON.stringify(context.shelterState);
+  api.finish('farm',api.shelterStandby);offers[0].callback();assert.deepEqual(navigations,['/shelter']);
+  context.location.pathname='/shelter';api.finish('shelter');assert.equal(offers.length,1);
+  assert.equal(JSON.stringify(context.shelterState),before);
+});
 test('页面预约：远征四十分钟后归来，无到期任务不切换、不推迟原预约',()=>{
   const state=setup(),before=JSON.stringify(state.context.farmState);
   for(let index=0;index<20;index++){state.api.finish('farm');state.context.clock+=1000;}

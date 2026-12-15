@@ -41,11 +41,11 @@ export async function singlePageTests({t,setupUnified,reloadUnified,evaluate,pul
       const probe=document.createTextNode(''),query=document.querySelectorAll;document.body.append(probe);
       const counts=window.cultivateProbe={checks:0,animations:0,hints:0,buttons:0};
       document.querySelectorAll=function(selector){if(selector==='button')counts.buttons++;return query.call(this,selector);};
-      try{for(let index=0;index<24;index++){probe.data=String(index);await Promise.resolve();await Promise.resolve();}return counts;}
+      try{for(let index=0;index<24;index++){probe.data=String(index);await new Promise(resolve=>setTimeout(resolve,50));}return counts;}
       finally{document.querySelectorAll=query;delete window.cultivateProbe;probe.remove();}
     })()`);
     console.log('cultivation repeated work '+JSON.stringify(counts));
-    assert.ok(counts.checks>=20);assert.equal(counts.buttons,counts.checks);
+    assert.ok(counts.checks>=1&&counts.checks<=5,JSON.stringify(counts));assert.equal(counts.buttons,counts.checks);
     assert.equal(counts.animations,counts.checks);assert.equal(counts.hints,counts.checks);
     await evaluate(`window.oldSeek=document.getElementById('seek');oldSeek.onclick=()=>{throw Error('Stale control');};clock=${schedule}.nextAt;cm.cooldownAt=0;renderFeature();`);
     await drive(`cm.calls.includes('choose')&&${schedule}?.nextAt>clock`,'new controls finish encounter');

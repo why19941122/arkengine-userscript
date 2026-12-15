@@ -123,6 +123,28 @@ test('滚动培养：没有宿舍的毕业配对跨刷新不拆散，不占两�
   assert.ok(!x.api.pairAllowed(x.m(),[people[0],s.residents[0]],saved));
 });
 
+test('满床预备：全10配偶不拆给学员，不提前入住，刷新释放床位后才接续',()=>{
+  const session=setupParentPreparation(source),state=session.f.view.state;
+  session.context.shelterState.families=[];
+  state.rooms=state.rooms.filter(room=>room.id!==7);
+  state.rooms.find(room=>room.id===5).level=1;
+  for(let id=10;id<=12;id++)state.residents.push({...structuredClone(state.residents[3]),id,name:`儿童${id}`,
+    roomId:5,adultAt:session.f.view.serverTime+3600000});
+  for(const parent of state.residents.filter(person=>[6,7].includes(person.id)))
+    for(const stat of Object.keys(parent.stats))parent.stats[stat]=10;
+  session.f.campaign.training=false;
+  assert.equal(session.m().populationCap,state.residents.length);
+  session.api.update(session.m());const saved=plain(session.context.shelterState);
+  assert.deepEqual(saved.parentPreparation.ready?.map(pair=>[pair.a,pair.b]),[[6,7]]);
+  assert.deepEqual(saved.parentPreparation.pairs.map(pair=>[pair.a,pair.b]),[[4,5],[8,9]]);
+  const reload=setupParentPreparation(source,{...session.f,state:saved});
+  assert.notEqual(reload.api.staff(reload.m())?.room,5);assert.ok(!reload.context.shelterState.pair);
+  assert.deepEqual(plain(reload.context.shelterState.parentPreparation),saved.parentPreparation);
+  reload.f.view.state.residents.pop();reload.tick();
+  const choice=reload.api.staff(reload.m());assert.deepEqual([choice.id,choice.room],[6,5]);
+  const pair=reload.context.shelterState.pair;assert.deepEqual([pair.a,pair.b],[6,7]);
+});
+
 test('父母预培养：失效宿舍释放被动家庭，真实感情、待产和当前训练保留',()=>{
   for(const protection of ['none','romance','birth','unknown-birth','training']){
     const x=setupParentPreparation(source),s=x.f.view.state;
@@ -195,6 +217,29 @@ test('发展提速：训练名单满时仍登记已满属性的新配偶，不�
   assert.ok(saved.ready?.some(pair=>pair.a===10&&pair.b===11));assert.equal(saved.pairs.length,2);
   assert.ok(x.api.pairAllowed(x.m(),s.residents.filter(person=>[10,11].includes(person.id)),saved));
   assert.equal(x.api.pairAllowed(x.m(),s.residents.filter(person=>[4,10].includes(person.id)),saved),false);
+});
+
+test('原家庭暂缺一人：不拆配偶、不占宿舍换届，刷新后仍可培养其他居民',()=>{
+  for(const absent of [{deadAt:1,hp:0},{away:{kind:'explore'}}]){
+    const seed=parentPreparationScene(),people=seed.view.state.residents,original=plain(seed.state.families);
+    Object.assign(people.find(person=>person.id===8),absent);
+    const partner=people.find(person=>person.id===9);partner.roomId=null;
+    for(const stat of Object.keys(partner.stats))partner.stats[stat]=10;
+    for(let visit=0;visit<2;visit++){
+      const session=setupParentPreparation(source,seed),model=session.m();
+      const families=session.api.remember(model),context=session.api.pairing(model,families,()=>true);
+      assert.equal(context.replaceable.size,0);
+      assert.ok(!context.rooms.some(room=>room.id===7)&&context.rooms.some(room=>room.id===5));
+      assert.ok(!context.candidates.some(person=>[8,9].includes(person.id)));
+      const plan=session.schedule();seed.state=plain(session.context.shelterState);
+      assert.deepEqual(seed.state.families,original);
+      assert.deepEqual(seed.state.parentPreparation.pairs.flatMap(pair=>[pair.a,pair.b]),[4,5,6,7]);
+      assert.ok(training(plan).some(action=>[4,5,6,7].includes(action.id)));
+    }
+    Object.assign(people.find(person=>person.id===8),{deadAt:null,hp:100,away:null});
+    const restored=setupParentPreparation(source,seed);
+    assert.equal(restored.api.pairing(restored.m(),seed.state.families,()=>true).replaceable.size,1);
+  }
 });
 
 test('旧配偶外出时保留双方，另选可用成人实际入训',()=>{

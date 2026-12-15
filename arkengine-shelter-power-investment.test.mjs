@@ -95,6 +95,8 @@ test('补电投资：人口模式有可接替原家庭时先完成家庭，不�
   // The isolated infrastructure seed had three adults in a two-seat training
   // room. Settle the extra adult into a real job before testing family priority.
   seed.view.state.residents.find(p=>p.id===115).roomId=9000;
+  for(const person of seed.view.state.residents.filter(person=>[15,94].includes(person.id)))
+    for(const stat of Object.keys(person.stats))person.stats[stat]=Math.max(10,person.stats[stat]);
   const x=setup(seed,'population'),{m}=x.plan(),move=x.api.staff(m);
   assert.match(move.reason,/原家庭.*净水/);assert.equal(move.room,7);
   assert.equal(move.id,65,'直接补水接替父母，不能抢先把41号调去准备等级工程');

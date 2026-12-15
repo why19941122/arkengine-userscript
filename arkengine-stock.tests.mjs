@@ -26,7 +26,7 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     localStorage.setItem('arkengine:auto-stock:ledger:v1',JSON.stringify(l));}`;
   const delayedReceipt=`{const receiptFetch=window.fetch;window.fetch=(u,o)=>{const response=receiptFetch(u,o);
     return u==='/api/stock'&&o?.method==='POST'?response.then(r=>new Promise(resolve=>{window.releaseStockReceipt=()=>resolve(r);})):response;};}`;
-  const manualOldBuy=async()=>{await pulse(1000);await evaluate(`navFarm('/stock');void stockAct('buy',{});`);
+  const manualOldBuy=async()=>{await drive(done,'historical buy paused before manual confirmation');await pulse(1000);await evaluate(`navFarm('/stock');void stockAct('buy',{});`);
     await until(()=>evaluate(`km.calls.length===1 && typeof window.releaseStockReceipt==='function'`),'manual original receipt held');};
   const owned=`km.view.positions=[{stockId:1,shares:10,costBasisTokens:100,holdUntil:null}];
     localStorage.setItem('arkengine:auto-stock:ledger:v1',JSON.stringify({version:1,userId:77,nextAt:0,note:'fixture',hold:false,
@@ -34,6 +34,37 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
   const saleOnce=`km.saleReceipt=true;{const saleFetch=window.fetch;window.fetch=async(u,o)=>{
     const response=await saleFetch(u,o);if(u==='/api/stock'&&o?.method==='POST')km.view.rules.reserveTokens=0;return response;};}`;
   const done=`location.pathname==='/activities/expedition'`;
+  const assertInFlight=async()=>{
+    const original=await evaluate(`${ledger}.pending`);
+    await pulse(31000);await pulse(3000);
+    assert.equal(await evaluate('location.pathname'),'/stock');
+    assert.equal(await evaluate('km.busy'),true);
+    assert.equal(await evaluate('km.calls.length'),1);
+    assert.equal(await evaluate('km.calls[0].idempotencyKey'),original.key);
+    assert.deepEqual(await evaluate(`${ledger}.pending`),original);
+    assert.equal(await evaluate(`${ledger}.entries[0].result`),'reserved');
+  };
+  const aged=owned+`km.view.stocks[0].stale=true;km.view.stocks[0].priceCents=1000;
+    {const original=${ledger},unlock=new Date(clock-31*86400000).toISOString();km.view.positions[0].holdUntil=unlock;
+    original.owned['1'].stalled={price:1000,unlock,at:clock-3600000,since:clock-86400000};
+    localStorage.setItem('arkengine:auto-stock:ledger:v1',JSON.stringify(original));}`;
+  await t.test('长期停滞浏览器：默认不亏卖，面板授权后按实际回款扣减，刷新不重记',async()=>{
+    await setupStock(settings+aged+`km.saleReceipt=true;km.fillPrice=980;`);
+    await drive(done,'default loss exit disabled');assert.deepEqual(await evaluate('km.calls'),[]);
+    await evaluate(`${panel}.getElementById('stock-stalled-enable').checked=true;${panel}.getElementById('stock-save').click()`);
+    assert.equal(await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-stock:config:v1')).stalledLossLimit`),undefined);
+    await evaluate(`${panel}.getElementById('stock-stalled-limit').value='3';${panel}.getElementById('stock-save').click()`);
+    await drive(`${ledger}.stalledLossUsed===5&&${done}`,'actual net loss recorded');
+    assert.equal(await evaluate(`${ledger}.entries[0].proceeds`),95);
+    assert.deepEqual(await evaluate(`km.calls.map(call=>[call.action,call.shares])`),[['sell',10]]);
+    await reloadStock();await drive(done,'exit state preserves allowance');
+    assert.equal(await evaluate(`${ledger}.stalledLossUsed`),5);assert.equal(await evaluate('km.calls.length'),1);
+  });
+  await t.test('长期停滞浏览器：未知实际到账后锁住额外授权，不沿用估值',async()=>{
+    await setupStock(settings+aged+`localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({...${cfg},stalledLossLimit:30}));`);
+    await drive(`${ledger}.stalledLossUnknown===true&&${done}`,'unpriced exit blocks further loss exits');
+    assert.equal(await evaluate('km.calls.length'),1);assert.equal(await evaluate(`${ledger}.stalledLossUsed`),undefined);
+  });
   const incomeTotals=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).totals`;
   const manualIncomeSetup=`localStorage.setItem('arkengine:auto-expedition:enabled:v1','false');
     localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({...${cfg},trade:false,predict:false}));`;
@@ -87,7 +118,7 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     for(const privateValue of ['123456789','987654321','765432109','876543219','must-not-copy-private','accessToken'])
       assert.equal(JSON.stringify(snapshots).includes(privateValue),false,privateValue);
     await evaluate(`window.exportedBlob=null;URL.createObjectURL=b=>{exportedBlob=b;return 'blob:local';};HTMLAnchorElement.prototype.click=function(){};
-      [...${panel}.querySelectorAll('details button')].find(b=>b.textContent==='导出全部日志（7 天）').click();`);
+      ${panel}.getElementById('log-export').click();`);
     await until(()=>evaluate('Boolean(window.exportedBlob)'),'market evidence JSON export');
     const restored=stockSnapshotsFromLog(JSON.parse(await evaluate('exportedBlob.text()')));
     assert.deepEqual(restored,snapshots);assert.equal(await evaluate('km.calls.length'),0);
@@ -163,13 +194,13 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     assert.equal(await evaluate(`${ledger}.entries[0].result`),'success');
   });
   await t.test('原买单信号浏览器：入场等待期间迟到绑定回执照常入账，不借信号作成交判断',async()=>{
-    await setupStock(unknownBuy+delayedReceipt);await drive(done,'old buy before manual confirmation');await manualOldBuy();
+    await setupStock(unknownBuy+delayedReceipt);await manualOldBuy();
     const p=await evaluate(`${ledger}.pending`),balance=await evaluate('km.tokens');
     await evaluate(`${weakEntry}km.hidePositions=true;${panel}.getElementById('stock-check').click();`);
-    await drive(`location.pathname==='/stock'`,'manual fill recheck visit');await drive(done,'unreflected fill waits for entry signal or receipt');
+    await drive(`location.pathname==='/stock'`,'manual fill recheck visit');await assertInFlight();
     assert.match(await evaluate(`${ledger}.note`),/暂停/);assert.equal(await evaluate('km.calls.length'),1);
     await evaluate(`km.hidePositions=false;window.releaseStockReceipt();`);await until(()=>evaluate(`${ledger}.pending?.result==='success'`),'late bound receipt saved');
-    await pulse(await evaluate(`${ledger}.nextAt-clock+1000`));await drive(`${ledger}.pending===null`,'late receipt reconciles despite weak signal');
+    await drive(`${ledger}.pending===null&&${done}`,'late receipt reconciles despite weak signal');
     assert.equal(await evaluate('km.calls.length'),1);assert.equal(await evaluate('km.tokens'),balance);
     assert.equal(await evaluate(`${ledger}.entries[0].id`),p.id);assert.equal(await evaluate(`${ledger}.entries[0].debit`),10000-balance);
   });
@@ -296,9 +327,9 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
       window.fetch=(u,o)=>{const response=originalFetch(u,o);return u==='/api/stock'&&o?.method==='POST'?
         response.then(r=>new Promise(resolve=>{window.releaseStockReceipt=()=>resolve(r);})):response;};`);
     await drive('km.calls.length===1','sale executed with delayed receipt');const p=await evaluate(`${ledger}.pending`);
-    await evaluate(`km.view.rules.reserveTokens=0;${panel}.getElementById('stock-check').click();`);await drive(done,'zero reserve waits for original receipt');
+    await evaluate(`km.view.rules.reserveTokens=0;${panel}.getElementById('stock-check').click();`);await assertInFlight();
     await evaluate('window.releaseStockReceipt();');await until(()=>evaluate(`${ledger}.pending?.result==='success'`),'bound sale receipt saved');
-    await pulse(await evaluate(`${ledger}.nextAt-clock+1000`));await drive(`${ledger}.pending===null`,'receipt reconciles without another sale');
+    await drive(`${ledger}.pending===null&&${done}`,'receipt reconciles without another sale');
     assert.equal(await evaluate('km.calls.length'),1);assert.equal(await evaluate(`${ledger}.entries[0].id`),p.id);
     assert.equal(await evaluate(`${ledger}.entries[0].proceeds`),117);assert.equal(await evaluate('km.tokens'),10117);
   });
@@ -387,9 +418,9 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     await setupStock(websiteSettings+stockHistoricalRequest()+delayedReceipt+`km.view.dailyBoughtTokens=0;`);
     await manualOldBuy();const original=await evaluate(`${ledger}.pending`);
     await evaluate(`km.view.dailyBoughtTokens=10000;${panel}.getElementById('stock-check').click();`);
-    await drive(done,'unknown result waits at exhausted allowance');assert.equal(await evaluate('km.calls.length'),1);
+    await assertInFlight();
     await evaluate('window.releaseStockReceipt();');await until(()=>evaluate(`${ledger}.pending?.result==='success'`),'late bound receipt saved');
-    await pulse(await evaluate(`${ledger}.nextAt-clock+1000`));await drive(`${ledger}.pending===null`,'late success reconciled despite allowance');
+    await drive(`${ledger}.pending===null&&${done}`,'late success reconciled despite allowance');
     assert.equal(await evaluate('km.calls.length'),1);assert.equal(await evaluate(`${ledger}.entries[0].id`),original.id);
     assert.equal(await evaluate(`${ledger}.entries[0].debit`),10000-await evaluate('km.tokens'));
   });
@@ -663,6 +694,10 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     await setupStock(manualIncomeSetup+owned+`km.saleReceipt=true;`);await readManualIncome();
     await evaluate(`stockAct('sell',{modelName:'模型甲',shares:3})`);
     await evaluate(`stockAct('buy',{modelName:'模型甲',shares:1})`);await readManualIncome();
+    const receipts=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(event=>
+      event.type==='stock-income'&&event.data.source==='manual').map(event=>event.data.action)`;
+    await until(()=>evaluate(`(${receipts}).length>=2`),'both interleaved manual income receipts persisted');
+    assert.deepEqual((await evaluate(receipts)).sort(),['buy','sell']);
     assert.equal(await evaluate(`${incomeTotals}['股市卖出到账']`),35);
     assert.equal(await evaluate(`${incomeTotals}['股市卖出成本待核对']`),1);
     assert.equal(await evaluate(`${incomeTotals}['股市已实现盈亏']??null`),null);
@@ -682,11 +717,11 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
       localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({...${cfg},trade:false,predict:true,riskLimit:500}));`);
     await drive(done,'unknown cost blocks explicit risk cap');assert.equal(await evaluate('km.calls.length'),0);
     assert.equal(await evaluate(`${ledger}.pending`),null);
-    await reloadStock(`km.view.positions[0].costBasisTokens=401;
+    await reloadStock(`clock=Math.max(clock,${ledger}.nextAt);km.view.positions[0].costBasisTokens=401;
       km.view.rounds[0].lockAt=new Date(clock+240000).toISOString();km.view.rounds[0].closeAt=new Date(clock+900000).toISOString();`);
     await drive(done,'risk headroom below stake');assert.equal(await evaluate('km.calls.length'),0);
     assert.equal(await evaluate('km.view.positions[0].costBasisTokens'),401);
-    await reloadStock(`km.view.positions[0].costBasisTokens=400;
+    await reloadStock(`clock=Math.max(clock,${ledger}.nextAt);km.view.positions[0].costBasisTokens=400;
       km.view.rounds[0].lockAt=new Date(clock+240000).toISOString();km.view.rounds[0].closeAt=new Date(clock+900000).toISOString();`);
     await drive(done,'risk headroom exactly one stake');assert.equal(await evaluate('km.calls.length'),0);
     assert.deepEqual(await evaluate(`${ledger}.owned`),{});assert.equal(await evaluate(`${incomeTotals}['股市下注支出']||0`),0);
@@ -739,7 +774,12 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     await setupStock(oldPrediction+stringStockReads);await drive(done,'alias historical prediction bound');
     assert.equal(await evaluate('km.calls.length'),0);assert.equal(await evaluate(`${ledger}.entries[0].betId`),1);
     await evaluate(`km.view.myBets[0].settled=true;km.view.myBets[0].payoutTokens=180;`);
-    await reloadStock(stringStockReads);await drive(done,'alias prediction settlement');
+    await reloadStock(stringStockReads);await drive(done,'alias prediction still before scheduled review');
+    assert.equal(await evaluate(`${ledger}.entries[0].settlement??null`),null);
+    assert.ok(await evaluate(`${ledger}.nextAt>clock`));
+    await reloadStock(`${stringStockReads}clock=${ledger}.nextAt;`);
+    await drive(`${ledger}.entries[0].settlement?.payout===180`,'alias prediction settlement at scheduled review');
+    await drive(done,'alias prediction settlement');
     assert.equal(await evaluate('km.calls.length'),0);assert.equal(await evaluate(`${incomeTotals}['股市下注支出']`),100);
     assert.equal(await evaluate(`${incomeTotals}['股市返还']`),180);assert.equal(await evaluate(`${incomeTotals}['股市预测净盈亏']`),80);
   });
@@ -868,11 +908,13 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
       await second.evaluate(`void fetch('/api/stock').then(r=>r.json());`);
       await until(()=>second.evaluate(`typeof releaseIncomeRead==='function'`),'other tab old read held');
       await evaluate(`stockAct('buy',{modelName:'模型甲',shares:2})`);await readManualIncome();
-      assert.equal(await evaluate(`${incomeTotals}['股市买入支出']`),25);
+      await until(()=>evaluate(`${incomeTotals}['股市买入支出']===25`),'first tab cost written before old view arrives');
+      assert.equal(await evaluate(`${incomeTotals}['股市买入待核对']||0`),0);
       const serverView=await evaluate('km.view');
       await second.evaluate(`km.view=${JSON.stringify(serverView)};km.holdIncomeRead=false;releaseIncomeRead();`);await second.pulse(1000);
       await second.evaluate(`stockAct('buy',{modelName:'模型甲',shares:2})`);
       await second.evaluate(`fetch('/api/stock').then(r=>r.json())`);await second.pulse(1000);
+      await until(()=>evaluate(`${incomeTotals}['股市买入待核对']===1`),'late view cannot provide new cost evidence');
       assert.equal(await evaluate(`${incomeTotals}['股市买入支出']`),25);
       assert.equal(await evaluate(`${incomeTotals}['股市买入待核对']`),1);
       assert.equal(await second.evaluate('km.calls.length'),1);
@@ -1183,7 +1225,7 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     const snapshots=stockSnapshotsFromLog({events});assert.equal(snapshots.length,1);
     assert.equal(snapshots[0].view.stocks.length,67);assert.equal(snapshots[0].view.ticks.length,67*12);
     await evaluate(`window.exportedBlob=null;URL.createObjectURL=b=>{exportedBlob=b;return 'blob:local';};HTMLAnchorElement.prototype.click=function(){};
-      [...${panel}.querySelectorAll('details button')].find(b=>b.textContent==='导出全部日志（7 天）').click();`);
+      ${panel}.getElementById('log-export').click();`);
     await until(()=>evaluate('Boolean(window.exportedBlob)'),'native JSON export generated');
     const exportedText=await evaluate('exportedBlob.text()'),exported=JSON.parse(exportedText),restored=stockSnapshotsFromLog(exported);
     assert.deepEqual(restored,snapshots,'actual export bytes must reconstruct the same complete observed market');
@@ -1262,16 +1304,22 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     assert.equal(await evaluate(`${ledger}.pending`),null);assert.match(await evaluate(`${ledger}.note`),/未能完整读取/);
   });
   const receiptReadRace=path=>settings+owned+`km.saleReceipt=true;
+    const opening=${ledger},at=clock-10000,id='original-sale',key='original-sale-request';
+    const input={action:'sell',modelName:'模型甲',shares:10,expectedUserId:77};
+    opening.pending={id,key,at,input,result:null,retries:0,beforeShares:10,beforeCost:100,beforeBets:[],
+      choice:{action:'sell',stockId:1,modelName:'模型甲',shares:10,debit:0,reason:'历史卖单'}};
+    opening.entries.push({id,at,action:'sell',stockId:1,debit:0,result:'reserved'});
+    sessionStorage.setItem('stock:request:77',JSON.stringify({input,idempotencyKey:key}));
+    localStorage.setItem('arkengine:auto-stock:ledger:v1',JSON.stringify(opening));
     km.receiptReleased=false;km.receiptReads=[];const receiptRead=window.fetch;
     window.fetch=(url,options)=>{
       if(url==='/api/stock'&&options?.method==='POST'){
-        km.beforeReceiptView=structuredClone(km.view);km.beforeReceiptTokens=km.tokens;
         return receiptRead(url,options).then(response=>new Promise(resolve=>{
           km.releaseReceipt=()=>{km.receiptReleased=true;km.receiptAt=clock;resolve(response);};
         }));
       }
-      if(url==='${path}'&&options?.method!=='POST'&&km.calls.length&&!km.receiptReleased){
-        const data=url==='/api/stock'?km.beforeReceiptView:{tokens:km.beforeReceiptTokens,diamonds:10};
+      if(url==='${path}'&&options?.method!=='POST'&&!km.receiptReleased){
+        const data=url==='/api/stock'?structuredClone(km.view):{tokens:km.tokens,diamonds:10};
         const response=new Response(JSON.stringify(data));km.oldReadSignal=options.signal;
         // The headers arrived, but a body copy can finish after cancellation.
         response.json=()=>new Promise(resolve=>{km.releaseOldRead=()=>resolve(structuredClone(data));});
@@ -1281,11 +1329,18 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
         km.receiptReads.push({url,at:clock});
       return receiptRead(url,options);
     };`;
+  const confirmDuringRead=async()=>{
+    await drive(`typeof km.releaseOldRead==='function'`,'pre-receipt read body held',45);
+    assert.deepEqual(await evaluate('km.calls'),[]);
+    await evaluate(`void stockAct('sell',{});`);
+    await until(()=>evaluate(`typeof km.releaseReceipt==='function'`),'original confirmation in flight');
+    assert.equal(await evaluate('km.calls.length'),1);
+    assert.equal(await evaluate('km.calls[0].idempotencyKey'),'original-sale-request');
+    await evaluate('km.releaseReceipt();');
+  };
   for(const path of ['/api/stock','/api/me/balance'])await t.test('股市回执换代：'+path+'旧读取未返回也能核对成交，迟到结果不覆盖',async()=>{
     await setupStock(receiptReadRace(path));
-    await drive(`typeof km.releaseOldRead==='function'`,'pre-receipt read body held',45);
-    assert.equal(await evaluate('km.calls.length'),1);
-    await evaluate('km.releaseReceipt();');
+    await confirmDuringRead();
     await until(()=>evaluate(`${ledger}.pending?.result==='success'`),'successful original receipt recorded');
     for(let i=0;i<4;i++)await pulse();
     assert.equal(await evaluate(`${ledger}.pending`),null,'fresh reads can confirm before the obsolete body finishes');
@@ -1310,7 +1365,7 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
           return response.then(r=>new Promise(resolve=>{km.releaseFreshRead=()=>resolve(r);}));
         }return response;
       };`);
-    await drive(`typeof km.releaseOldRead==='function'`,'old read held before receipt');await evaluate('km.releaseReceipt();');
+    await confirmDuringRead();
     await drive(`typeof km.releaseFreshRead==='function'`,'fresh replacement read starts before old body resolves',12);
     assert.equal(await evaluate('km.oldReadSignal.aborted'),true);
     await evaluate('km.releaseOldRead();');await pulse(2000);
@@ -1694,10 +1749,10 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
           response.then(r=>new Promise(resolve=>{window.releaseStockReceipt=()=>resolve(r);})):response;};`);
       await drive('km.calls.length===1','original sale executed with held receipt');
       const original=await evaluate(`${ledger}.pending`),tokens=await evaluate('km.tokens');
-      await evaluate(`${change};${panel}.getElementById('stock-check').click();`);await drive(done,'current quote blocks unknown sell');
+      await evaluate(`${change};${panel}.getElementById('stock-check').click();`);await assertInFlight();
       assert.equal(await evaluate('km.calls.length'),1);await evaluate('window.releaseStockReceipt();');
       await until(()=>evaluate(`${ledger}.pending?.result==='success'`),'original sale success saved');
-      await pulse(await evaluate(`${ledger}.nextAt-clock+1000`));await drive(`${ledger}.pending===null`,'original successful sale reconciles');
+      await drive(`${ledger}.pending===null&&${done}`,'original successful sale reconciles');
       assert.equal(await evaluate('km.calls.length'),1);assert.equal(await evaluate('km.tokens'),tokens);
       assert.equal(await evaluate(`${ledger}.entries[0].id`),original.id);assert.equal(await evaluate(`${ledger}.entries[0].result`),'success');
       assert.equal(await evaluate(`${ledger}.hold`),false);assert.equal(await evaluate(`${ledger}.owned['1']`),undefined);
@@ -1764,9 +1819,9 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     await setupStock(unknownBuy+delayedReceipt);await manualOldBuy();
     const positions=await evaluate('km.view.positions'),tokens=await evaluate('km.tokens');
     await evaluate(`km.view.positions[0].shares+=1;${panel}.getElementById('stock-check').click();`);
-    await drive(done,'external mismatch waits for receipt');assert.equal(await evaluate('km.calls.length'),1);
+    await assertInFlight();
     await evaluate('window.releaseStockReceipt();');await until(()=>evaluate(`${ledger}.pending?.result==='success'`),'original success stored');
-    await pulse(await evaluate(`${ledger}.nextAt-clock+1000`));await drive(`location.pathname==='/stock'`,'read changed successful position');
+    await drive(`location.pathname==='/stock'`,'read changed successful position');
     await drive(done,'confirmed receipt cannot override position mismatch');
     assert.equal(await evaluate(`${ledger}.pending.result`),'success');assert.equal(await evaluate('km.calls.length'),1);
     await evaluate(`km.view.positions=${JSON.stringify(positions)};`);await pulse(await evaluate(`${ledger}.nextAt-clock+1000`));
@@ -1816,9 +1871,9 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     await setupStock(unknownBuy+delayedReceipt);await manualOldBuy();
     const tokens=await evaluate('km.tokens'),original=await evaluate(`${ledger}.pending`);
     await evaluate(`km.view.stocks[0].priceCents=2000;${panel}.getElementById('stock-check').click();`);
-    await drive(done,'high quote waits before late receipt');assert.match(await evaluate(`${ledger}.note`),/暂停/);
+    await assertInFlight();assert.match(await evaluate(`${ledger}.note`),/暂停/);
     await evaluate('window.releaseStockReceipt();');await until(()=>evaluate(`${ledger}.pending?.result==='success'`),'original receipt saved');
-    await pulse(await evaluate(`${ledger}.nextAt-clock+1000`));await drive(`${ledger}.pending===null`,'late receipt confirms original cost');
+    await drive(`${ledger}.pending===null&&${done}`,'late receipt confirms original cost');
     assert.equal(await evaluate('km.calls.length'),1);assert.equal(await evaluate('km.tokens'),tokens);
     assert.equal(await evaluate(`${ledger}.entries[0].id`),original.id);assert.equal(await evaluate(`${ledger}.entries[0].debit`),10000-tokens);
     assert.equal(await evaluate(`${ledger}.hold`),false);
@@ -1850,7 +1905,8 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     try{
       await second.evaluate(`void stockAct('buy',{modelName:'模型甲',shares:1});`);
       await until(()=>second.evaluate('km.calls.length===1&&!km.busy'),'manual trade on other page');
-      assert.equal(await evaluate(`${ledger}.pending.manualTouched`),true);
+      await until(()=>evaluate(`${ledger}.pending?.manualTouched===true`),'original sale reflects the manual trade');
+      assert.equal(await evaluate(`${ledger}.pending.id`),original.id);
       await evaluate(`km.mode='success';`);await pulse(31000);await drive(done,'manual ownership blocks original sell retry');
       assert.equal(await evaluate('km.calls.length'),1);assert.equal(await evaluate(`${ledger}.pending.id`),original.id);
       assert.equal(await evaluate(`${ledger}.pending.retries`),0);assert.equal(await evaluate(`${ledger}.owned['1'].manual`),true);
@@ -1874,11 +1930,12 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
   await t.test('股市原交易迟到回执：余额不足续发时仍接收成功回执，到期只读核对而不再扣款',async()=>{
     await setupStock(unknownBuy+delayedReceipt);await manualOldBuy();
     const original=await evaluate(`${ledger}.pending`);await evaluate('km.tokens=100;');const tokens=await evaluate('km.tokens');
-    await drive(done,'insufficient balance waits with original receipt pending');
+    await assertInFlight();
     assert.match(await evaluate(`${ledger}.note`),/暂停/);assert.equal(await evaluate(`${ledger}.pending.retries`),0);
     await evaluate('window.releaseStockReceipt();');
     await until(()=>evaluate(`${ledger}.pending?.result==='success'`),'late bound receipt saved');
-    await pulse(await evaluate(`${ledger}.nextAt-clock+1000`));await drive(`${ledger}.pending===null`,'late receipt reconciles without funds to resubmit');
+    await pulse(await evaluate(`Math.max(1000,${ledger}.nextAt-clock+1000)`));
+    await drive(`${ledger}.pending===null&&${done}`,'late receipt reconciles without funds to resubmit');
     assert.equal(await evaluate('km.calls.length'),1);assert.equal(await evaluate('km.tokens'),tokens);
     assert.equal(await evaluate(`${ledger}.entries[0].id`),original.id);assert.equal(await evaluate(`${ledger}.hold`),false);
   });
@@ -1915,9 +1972,10 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
       await evaluate('rejectStockRead();');await drive(done,'failed read yields without undoing manual ownership');
       assert.equal(await evaluate(`${ledger}.owned['1'].manual`),true);
       assert.deepEqual(await evaluate('km.calls'),[]);
-      await evaluate('flushStockEvents();');await reloadStock();await drive(done,'manual ownership persists on reload');
-      assert.equal(await evaluate(`${ledger}.owned['1'].manual`),true);assert.deepEqual(await evaluate('km.calls'),[]);
+      await evaluate('flushStockEvents();');
     }finally{await second.close();}
+    await reloadStock();await drive(done,'manual ownership persists on reload');
+    assert.equal(await evaluate(`${ledger}.owned['1'].manual`),true);assert.deepEqual(await evaluate('km.calls'),[]);
   });
   await t.test('股市跨页同步：读取失败期间别页账本损坏时保留原文，不覆盖为缓存副本',async()=>{
     await setupStock(`${settings}${delayedStorage}${deferredRead}`);
@@ -2083,6 +2141,26 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     await drive('km.calls.length===1','positive proceeds resumes');
     assert.equal(await evaluate('km.calls[0].action'),'sell');assert.equal(await evaluate('km.calls[0].shares'),3);
     assert.equal(await evaluate('km.tokens'),10001);
+  });
+  await t.test('股市请求边界：同步发送异常跨刷新不续发，人工确认原单后只记一次',async()=>{
+    await setupStock(settings+owned+`km.saleReceipt=true;const prior=window.fetch;
+      window.fetch=(url,options)=>{
+        if(url==='/api/stock'&&options?.method==='POST')throw new TypeError('synchronous transport error');
+        return prior(url,options);
+      };`);
+    await drive(`${ledger}.pending?.sendError&&${ledger}.hold&&location.pathname!=='/stock'`,'unknown dispatch held',30);
+    const original=await evaluate(`${ledger}.pending.id`);
+    await reloadStock('clock+=360000;');await drive(done,'hold after reload',35);await pulse();
+    assert.equal(await evaluate(`${ledger}.pending.id`),original);
+    assert.equal(await evaluate(`${ledger}.pending.retries`),0);
+    assert.deepEqual(await evaluate('km.calls'),[]);
+    await evaluate(`navFarm('/stock');void stockAct('sell',{});`);
+    await drive(`${ledger}.pending===null&&${ledger}.entries[0]?.result==='success'`,'manual receipt verified',35);
+    assert.equal(await evaluate(`${ledger}.hold`),false);
+    assert.equal(await evaluate(`${ledger}.entries.length`),1);
+    assert.equal(await evaluate(`${ledger}.entries[0].id`),original);
+    assert.equal(await evaluate(`${ledger}.entries[0].proceeds`),117);
+    assert.deepEqual(await evaluate('km.calls.map(call=>call.action)'),['sell']);
   });
   await t.test('股市请求边界：Request自带正文、错误地址或方法在发送前停止并保留原记录',async()=>{
     for(const transport of [
@@ -2659,9 +2737,11 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
         entries:Array.from({length:2000},(_,i)=>({id:'old-open-'+i,action:'predict',roundId:10000+i,betId:10000+i,
           at:clock-8*86400000,debit:100,result:'success'}))}));`,'/activities/expedition');
     await drive('km.reads>0','legacy capacity wait still reads settlement');
+    await drive(`${ledger}.nextAt>clock&&!${ledger}.hold`,'capacity review accepted and next review scheduled');
     await drive(done,'full unresolved ledger waits without trading');
     assert.equal(await evaluate(`${ledger}.entries.length`),2000);assert.deepEqual(await evaluate('km.calls'),[]);
-    assert.ok(stockSnapshotsFromLog({events:await evaluate(observationEvents)}).length>0,'capacity exit still preserves accepted market data');
+    const snapshots=stockSnapshotsFromLog({events:await evaluate(observationEvents)});
+    assert.ok(snapshots.some(frame=>frame.sourceObservation.reading.phase==='background'),'capacity exit preserves the background market read');
     assert.equal(await evaluate(`${ledger}.hold`),false);
     await reloadStock();await drive(done,'capacity wait survives reload');
     await evaluate(`km.view.myBets=[{id:10000,roundId:10000,betTokens:100,direction:'up',settled:true,payoutTokens:180}];`);
@@ -2722,7 +2802,7 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     await setupStock(`${settings}${owned}Object.defineProperty(navigator,'onLine',{get:()=>false});`);await drive(done,'offline skipped');assert.equal(await evaluate('km.calls.length'),0);
   });
   await t.test('股市：无导航入口时直接跳转仍持久限次，加载中断不反复刷新',async()=>{
-    await setupStock(settings,'/activities/expedition');
+    await setupStock(settings+owned,'/activities/expedition');
     await evaluate(`document.querySelector('a[href="/stock"]').remove();`);
     await withDelayedStockNavigation(async(count,stopLoading)=>{
       // Chromium queues Runtime.evaluate during a pending cross-document navigation.

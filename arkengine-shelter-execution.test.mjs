@@ -66,6 +66,23 @@ test('完成返岗期限修复：不受原训练减十分钟、他人冷却或�
   assert.equal(x.api.current(x.model(),w),w.execution);
   assert.deepEqual(structuredClone(w.execution.choice),saved);
 });
+test('回收接班返岗：已完成的收尾格按真实原岗交接，不能放宽其他房间或忽略新格进度',()=>{
+  for(const change of ['normal','other','occupied','sleeping','supply','new-progress']){
+    const context=completedReturn(),state=context.f.view.state,resident=state.residents.find(person=>person.id===5);
+    const role=context.c.shelterState.campaign.roles[0];
+    delete role.destination;delete role.windowEnd;
+    Object.assign(role,{purpose:'current',coveredScrap:4,finishCurrent:true});
+    if(change==='other')context.returnChoice.room=2;
+    if(change==='sleeping')state.rooms.find(room=>room.id===4).sleeping=true;
+    const work=context.capture(context.returnChoice);
+    assert.equal(Boolean(work.execution.returning),!['other','sleeping'].includes(change),change);
+    context.advance(11000);state.lastSettledAt=context.f.view.serverTime;
+    if(change==='occupied')state.residents[0].roomId=4;
+    if(change==='supply')state.resources.food--;
+    if(change==='new-progress')resident.training=.95;
+    assert.equal(context.api.current(context.model(),work),change==='normal'?work.execution:null,change);
+  }
+});
 test('完成返岗期限修复：岗位占用、属性回退、供给下降、人工操作和未知原单仍撤销',()=>{
   for(const change of ['occupancy','stats','supply','manual','pending','clock']){
     const x=completedReturn(),w=x.capture(x.returnChoice);x.advance(4000);
@@ -171,6 +188,22 @@ test('训练连续生命周期：旧返岗确认遇到已保存的当前90%训�
   assert.equal(context.c.shelterState.campaign.roles[0].until,role.until);
 });
 
+test('等级工程缺口：仅提示当前额度可负担的达级备选，未到账不作为已选工程',()=>{
+  for(const variant of ['available','disabled','below-limit','committed','capacity']){
+    const fixture=growthInvestmentScene();fixture.view.state.resources.scrap=299;
+    Object.assign(fixture.construction,{dig:false,upgrade:variant!=='disabled',scrapLimit:variant==='below-limit'?199:200});
+    if(variant==='committed')fixture.state.constructionLedger=[{id:'paid',at:fixture.view.serverTime-1000,scrap:1,parts:0}];
+    if(variant==='capacity')fixture.construction.scrapReserve=20000;
+    const {context,plan}=setupPowerInvestment(source,fixture,'population');
+    context.shelterPopulationTarget=200;context.shelterLevelTarget=5;
+    const {development}=plan();
+    assert.equal(development.next.reason.includes('达级备选'),variant==='available',variant);
+    if(variant==='available'){
+      assert.match(development.next.reason,/达级备选「[^」]*仓库[^」]*」尚缺 1 废料.*保留量/);
+      assert.equal(development.next.status,'blocked');assert.equal(development.next.project.type,'scrap');
+    }
+  }
+});
 test('等级工程交接：保留实际完整路线依据，正常产出增长后仍可确认原工程',()=>{
   const x=setup(growthInvestmentScene());x.c.shelterPopulationTarget=7;x.c.shelterLevelTarget=5;
   x.c.shelterConstruction.scrapLimit=200;
@@ -390,13 +423,29 @@ test('建设提交复核：可用废料刚够下挖时撤销未发升级，不�
     const work=x.capture(project),prepared=phase==='prepared'?{id:'upgrade-prepared',kind:'upgrade',targets:[4],
       before:{construction:{project}},lifecycle:{page:'execution-page',phase:'prepared'}}:null;
     x.c.shelterPending=prepared;
-    stock.scrap=2205;assert.equal(x.api.current(x.model(),work,prepared),work.execution);
-    stock.scrap=2206;assert.equal(x.api.current(x.model(),work,prepared),null,phase);
+    stock.scrap=2206;assert.equal(x.api.current(x.model(),work,prepared),work.execution);
+    stock.scrap=2305;assert.equal(x.api.current(x.model(),work,prepared),work.execution);
+    stock.scrap=2306;assert.equal(x.api.current(x.model(),work,prepared),null,phase);
     assert.equal(work.executionFailure.reason,'continuous-dig-ready');assert.equal(x.c.shelterPending,prepared);
     x.c.shelterPending=null;assert.equal(x.native.construction(x.model()).floor,8);
   }
 });
 
+test('大世界建设提交复核：零件入库释放投料后才够下挖，不沿用未发送的旧升级',()=>{
+  const current=setup(),stock=current.f.view.state.resources;
+  Object.assign(current.c.shelterConstruction,{dig:true,steelTarget:1});
+  Object.assign(stock,{scrap:2626,parts:11});
+  const work=current.capture();stock.parts=12;
+  assert.equal(current.api.current(current.model(),work),null);
+  assert.equal(work.executionFailure.reason,'continuous-dig-ready');
+  assert.equal(current.native.construction(current.model()).floor,8);
+});
+test('大世界建设提交复核：确认窗口出现后布局转为新建筑，不继续旧开工',()=>{
+  const current=setup(),work=current.capture();
+  current.f.view.state.rooms[0].damaged=true;
+  assert.equal(current.api.current(current.model(),work),null);
+  assert.equal(work.executionFailure.reason,'world-preview');
+});
 test('建设提交复核：下挖关闭、已经在挖或废料仍有原单占用时，继续原升级',()=>{
   for(const condition of ['disabled','digging','reserved']){
     const x=setup(),s=x.f.view.state;
@@ -406,10 +455,10 @@ test('建设提交复核：下挖关闭、已经在挖或废料仍有原单占�
       x.c.shelterConstruction.scrapLimit=402;x.c.shelterState.caravan={pending:{id:'order',cost:{scrap:2,parts:0}}};
     }
     const project=x.native.construction(x.model());assert.equal(project.kind,'upgrade');
-    const work=x.capture(project);s.resources.scrap=2207;
+    const work=x.capture(project);s.resources.scrap=2307;
     assert.equal(x.api.current(x.model(),work),work.execution,condition);
     if(condition==='reserved'){
-      s.resources.scrap=2208;assert.equal(x.api.current(x.model(),work),null);
+      s.resources.scrap=2308;assert.equal(x.api.current(x.model(),work),null);
       assert.equal(work.executionFailure.reason,'continuous-dig-ready');
     }
   }
@@ -433,6 +482,30 @@ test('普通建设：库存下降复核同一工程，资金不足或岗位产�
   const y=setup();y.f.view.state.rooms[0].stored=1;const work=y.capture();y.f.view.state.rooms[0].stored=0;
   assert.equal(y.api.current(y.model(),work),null);
   assert.ok(work.executionFailure.fields.includes('rooms.1.stored'));
+});
+test('普通建设：基础库存跌破两小时需求直接撤销，不在已开窗口重复规划',()=>{
+  for(const resource of ['power','food','water']){
+    const context=setup(),project=context.native.construction(context.model()),work=context.capture(project);
+    const demand=context.native.growth(context.model()).demand;
+    context.f.view.state.resources[resource]=2*demand[resource]-.01;
+    context.c.shelterCampaignSchedule=()=>assert.fail('紧急库存不能等待全局重算');
+    assert.equal(context.api.current(context.model(),work),null);
+    assert.equal(work.executionFailure.reason,'construction-safety-bound');
+    assert.deepEqual([...work.executionFailure.fields],[`resources.${resource}`]);
+  }
+});
+test('普通建设：库存小降但复核耗时超过提交时限，撤销而非反复规划',()=>{
+  for(const elapsed of [1500,1501]){
+    const context=setup(),work=context.capture(context.native.construction(context.model()));
+    context.f.view.state.resources.scrap-=.01;
+    const schedule=context.c.shelterCampaignSchedule;
+    context.c.shelterCampaignSchedule=model=>{context.local(elapsed);return schedule(model);};
+    assert.equal(context.api.current(context.model(),work),elapsed===1500?work.execution:null);
+    if(elapsed>1500){
+      assert.equal(work.executionFailure.reason,'construction-stock-recheck');
+      assert.deepEqual([...work.executionFailure.fields],['resources.scrap']);
+    }
+  }
 });
 test('普通建设：真实施工名额、预留人手、身份和规则变化均重新规划',()=>{
   for(const change of [
@@ -569,6 +642,31 @@ test('闲置调岗：废料变化撤销旧单，仅允许新快照重新选人�
   sample.c.shelterPending=null;sample.api.recheck(fresh);assert.equal(sample.api.deferred(choice),false);
   assert.equal(sample.api.current(fresh,work),null);sample.api.defer(work);sample.api.recheck(sample.model());
   assert.equal(sample.api.deferred(choice),true);
+});
+test('闲置补供给：仅其他供给工人的在岗属性变化允许新快照重选一次，旧单始终失效',()=>{
+  for(const mode of ['other','self','room','unrelated','settings','manual','pending','sent','not-idle']){
+    const sample=setup(),state=sample.f.view.state,person=state.residents.find(row=>row.id===5);
+    person.roomId=mode==='not-idle'?4:null;
+    const choice={kind:'assign',id:5,from:person.roomId,room:3,idleEmployment:true};
+    const work=sample.capture(choice);
+    state.residents[1].stats.agi=0;state.residents[2].stats.per=3;
+    if(mode==='self')person.stats.per++;
+    if(mode==='room')state.residents[2].roomId=null;
+    if(mode==='unrelated')state.residents[1].stats.lck++;
+    if(mode==='settings')sample.c.shelterOptimize=!sample.c.shelterOptimize;
+    const changed=sample.model();assert.equal(sample.api.current(changed,work),null,mode);
+    if(mode==='manual')work.manual=true;
+    if(mode==='pending')sample.c.shelterPending={id:'original'};
+    if(mode==='sent')work.submitted=true;
+    sample.api.defer(work);
+    if(mode==='pending'||mode==='sent'){assert.equal(sample.c.shelterExecutionDeferrals.size,0);continue;}
+    assert.ok(sample.api.deferred(choice));
+    const fresh=sample.model();sample.c.shelterRead.startedAt=sample.f.view.serverTime;
+    sample.api.recheck(fresh);
+    assert.equal(sample.api.deferred(choice),mode!=='other',mode);
+    assert.equal(sample.api.current(fresh,work),null,mode);
+    sample.api.defer(work);sample.api.recheck(sample.model());assert.ok(sample.api.deferred(choice));
+  }
 });
 test('执行耗时：合法导航和慢读取超过30秒仍续接，真实结算边界仍撤销',()=>{
   const x=setup();x.f.view.state.lastSettledAt=x.f.view.serverTime;

@@ -21,6 +21,169 @@ export function fourExplorerView(time=2_000_000_000){
   Object.assign(state.residents.at(-1).stats,{str:1,end:1,agi:1});state.residents.at(-1).hp=118;
   return view;
 }
+export function worldFurnaceView(){
+  const view=fullRosterAllocationView(200),{state}=view,base=state.rooms[0];
+  state.depth=27;
+  for(let floor=1;floor<=state.depth;floor++)state.rooms.push({...base,id:3000+floor,type:'elevator',floor,col:1,width:1,level:1});
+  state.rooms.push({...base,id:2001,type:'smelter',width:5,level:1,floor:26,col:2},
+    {...base,id:2002,type:'cooling_tower',width:1,level:1,floor:26,col:7},
+    {...base,id:2003,type:'smelter',width:2,level:1,floor:27,col:2});
+  for(const person of state.residents.slice(0,2)){
+    Object.assign(person,{roomId:2001,xp:7203,happiness:92,hp:443,outfitId:4000+person.id});
+    Object.assign(person.stats,{str:10,end:10});
+    state.items.push({id:person.outfitId,bonus:{str:2}});
+  }
+  Object.assign(state.resources,{parts:26,scrap:37907});
+  return view;
+}
+export function syncWorldLevel(view){
+  const {state,serverTime}=view;
+  const score=2*state.residents.filter(person=>person.deadAt===null).length+3*state.depth+
+    state.rooms.filter(room=>room.builtAt<=serverTime&&!['door','elevator'].includes(room.type))
+      .reduce((sum,room)=>sum+room.width*room.level,0);
+  const level=1+Math.floor(Math.sqrt(Math.max(0,score-30))/1.5);
+  view.progress={level,score,next:30+Math.ceil(2.25*level**2)};
+  return view;
+}
+export function worldGrowthView(){
+  const view=worldFurnaceView(),{state}=view;
+  view.env.unlockedTechs=['tech_drone_network'];
+  state.rooms=state.rooms.filter(room=>![2002,2003].includes(room.id));
+  state.rooms.find(room=>room.id===2001).width=2;
+  state.rooms.push({...state.rooms[0],id:2004,type:'storage',floor:25,col:5,width:1,level:1});
+  state.residents.at(-1).roomId=null;
+  return syncWorldLevel(view);
+}
+export function industryView(view){
+  const product=(key,room,scrap,parts,soda,dailyLimit)=>({key,sourceModule:'shelter',owned:0,craftedToday:0,
+    dailyLimit,shelterRecipe:{scrap,parts,soda,requiresRoom:room}});
+  const node=(key,alloySteelCost,prerequisites=[])=>({key,unlocked:view.env.unlockedTechs.includes(key),
+    alloySteelCost,prerequisites,creditsCost:100,blueprintCost:1});
+  return {serverTime:view.serverTime,forge:{craftEnabled:true},exchange:{soda:{bound:2,cooling:0,tradable:1}},
+    craft:{shelter:{hasShelter:true,smelterLevel:1,freightHubLevel:0,scrap:view.state.resources.scrap,parts:view.state.resources.parts},
+      specialties:[product('ark_alloy_steel','smelter',320,12,0,10),product('ark_disaster_core','freight_hub',450,15,1,6),
+        product('ark_auto_farm_module','freight_hub',500,18,1,6)]},
+    tech:{techTreeEnabled:true,balances:{alloySteel:0,credits:2000,blueprints:8},nodes:[
+      node('tech_deep_radar',2),node('tech_drone_network',3,['tech_deep_radar']),
+      node('tech_thermal_t1',0),node('tech_grid_stabilizer',2,['tech_thermal_t1']),
+      node('tech_fusion_core',4,['tech_grid_stabilizer']),node('tech_mod_bench',3,['tech_thermal_t1']),
+      node('tech_awakening_lab',6,['tech_fusion_core','tech_mod_bench'])]}};
+}
+export function researchView(view){
+  const world=industryView(view),{tech}=world;
+  tech.nodes.push({key:'tech_surface_defense',alloySteelCost:4,prerequisites:['tech_deep_radar'],creditsCost:240,blueprintCost:1});
+  const names=['深空灾变遥感','自主巡检机群','工业隔热材料','低温电网稳压','受控核聚变腔','星核装备精工','星核基因觉醒','自动防卫炮塔'];
+  for(const [i,node] of tech.nodes.entries()){
+    node.name=names[i];node.unlocked=view.env.unlockedTechs.includes(node.key);
+    node.canUnlock=!node.unlocked&&node.prerequisites.every(k=>view.env.unlockedTechs.includes(k));
+  }
+  tech.balances.alloySteel=world.craft.specialties[0].owned=3;
+  return world;
+}
+export function worldLifeView(training=false){
+  const view=worldGrowthView(),{state}=view;
+  Object.assign(state.resources,{power:1500,water:1500,food:1500});
+  state.radioRecruitmentPaused=true;
+  state.legacy.points=0;
+  for(const person of state.residents.slice(-2))Object.assign(person,{roomId:null,xp:0,hp:100,training:0,
+    stats:{str:10,end:training?9:10,per:10,int:10,cha:10,agi:10,lck:10}});
+  if(training)state.rooms.push({...state.rooms[0],id:5001,type:'training',level:3,width:1,col:2,floor:27,trainStat:'end'});
+  return syncWorldLevel(view);
+}
+export function worldAcademyView(){
+  const view=worldLifeView(),{state}=view;
+  for(const [index,trainStat] of ['end','int','str','per','agi','cha','lck'].entries()){
+    const floor=++state.depth;
+    state.rooms.push({...state.rooms[0],id:3000+floor,type:'elevator',floor,col:1,width:1,level:1});
+    for(const offset of [0,1])state.rooms.push({...state.rooms[0],id:5001+index*2+offset,type:'training',trainStat,
+      floor,col:2+3*offset,width:3,level:3});
+  }
+  for(const [index,person] of state.residents.slice(2,16).entries())person.roomId=5001+Math.floor(index/6);
+  Object.assign(state.residents.at(-2).stats,{end:9,int:9});
+  return syncWorldLevel(view);
+}
+export function worldEconomyView(deficit=false){
+  const view=worldAcademyView(),{state}=view;
+  const recycling=state.rooms.filter(room=>room.type==='scrap');
+  const workers=state.residents.filter(person=>recycling.some(room=>room.id===person.roomId));
+  const students=state.rooms.filter(room=>room.type==='training').flatMap(room=>Array(room.width*2).fill(room.id));
+  let occupied=state.residents.filter(person=>students.includes(person.roomId)).length;
+  for(const person of workers){
+    if(deficit&&person===workers[0]){person.roomId=4;person.stats.end=0;}
+    else if(!deficit&&[4,8].includes(person.roomId))person.stats.end=person.roomId===8?10:0;
+    else person.roomId=students[occupied++];
+  }
+  recycling[0].level=1;
+  if(deficit){
+    for(const person of state.residents)person.locked=person.id<199;
+    for(const person of state.residents.slice(-2))person.stats.end=0;
+  }else recycling[1].level=1;
+  state.rooms.find(room=>room.id===2004).level=3;
+  Object.assign(state.resources,{scrap:deficit?1500:3000,parts:60});
+  return syncWorldLevel(view);
+}
+export function worldTransferView(type='scrap'){
+  const view=worldEconomyView(true),{state}=view;
+  for(const person of state.residents.slice(-2))Object.assign(person,{roomId:4,locked:person.id!==199||type!=='scrap'});
+  state.residents.at(-2).stats.end=10;
+  state.rooms.find(room=>room.id===12).stored=90;
+  if(type==='scrap')return view;
+  const rooms=state.rooms.filter(room=>room.type===type),stat={power:'str',diner:'agi',water:'per'}[type];
+  const workers=state.residents.filter(person=>rooms.some(room=>room.id===person.roomId));
+  rooms[0].level=1;
+  const power=type==='power';
+  for(const [index,person] of workers.entries()){
+    person.roomId=index<2?rooms[0].id:index<(power?14:11)?rooms[1+Math.floor((index-2)/5)].id:null;
+    person.stats[stat]=index<2?(power?[6,0]:[10,5])[index]:9;
+    person.locked=index>=2;
+  }
+  return syncWorldLevel(view);
+}
+export function worldTransferPoolView(empty=76,occupied=0,end=6){
+  const view=worldTransferView(),{state}=view;
+  state.rooms.find(room=>room.id===12).stored=empty;
+  const crew=state.residents.filter(person=>person.roomId>=5001);
+  for(const [index,roomId] of [8,16,20,24].entries()){
+    const person=crew[index];
+    person.roomId=roomId;person.locked=true;person.stats.end=end;
+    state.rooms.find(room=>room.id===roomId).stored=occupied+index/4;
+  }
+  return view;
+}
+export function worldSwapView(type='diner'){
+  const view=worldTransferView(),{state}=view;
+  const supply=state.rooms.find(room=>room.type===type),stat={power:'str',diner:'agi',water:'per'}[type];
+  state.rooms.find(room=>room.id===4).level=3;
+  const [recycler,supplier]=state.residents.slice(-2);
+  supplier.roomId=supply.id;supplier.locked=false;
+  recycler.stats.end=supplier.stats[stat]=0;
+  recycler.stats[stat]=supplier.stats.end=10;
+  const extras=state.residents.filter(person=>person.roomId===5001);
+  for(const room of [supply.id,4]){
+    const count=state.residents.filter(person=>person.roomId===room).length;
+    for(const worker of extras.splice(0,6-count)){worker.roomId=room;worker.stats.end=0;}
+  }
+  state.resources.scrap=29000;
+  return syncWorldLevel(view);
+}
+export function worldSwapPoolView(first=31,second=34){
+  const view=worldSwapView('water'),{state}=view;
+  state.residents.at(-1).stats.end=1;
+  const primary=state.residents.filter(person=>person.roomId===4);
+  for(const [index,person] of primary.entries()){person.locked=false;person.stats.per=5+index;}
+  const crew=state.residents.filter(person=>person.roomId>=5001).slice(0,6);
+  for(const person of crew){person.roomId=8;person.stats.end=0;person.stats.per=1;}
+  crew[0].locked=false;
+  state.rooms.find(room=>room.id===4).stored=first;
+  state.rooms.find(room=>room.id===8).stored=second;
+  return view;
+}
+export function worldSwapStandbyView(first=90){
+  const view=worldSwapPoolView(first,34);
+  const recyclers=view.state.residents.filter(person=>person.roomId===4);
+  for(const [index,person] of recyclers.entries())person.happiness=100-index;
+  return view;
+}
 export function fullRosterAllocationView(count=24,time=2_000_000_000){
   const v=campaignView(time),base=v.state.residents[0],room=v.state.rooms[0],types=['power','diner','water','scrap'];
   if(![24,200].includes(count))throw Error('Explicit full-roster fixture size required');
@@ -174,18 +337,36 @@ export function familyWorkshopCycleView(time=2_000_000_000){
   s.resources={scrap:5318.8127,parts:1,power:826.6667,food:1257.9167,water:1119.9167,stimpak:9};
   v.progress={level:6,score:106,next:111};return v;
 }
+export function familyWorkshopSupplyView(time=2_000_000_000){
+  const view=familyWorkshopCycleView(time),state=view.state;
+  state.rooms.push({...state.rooms.find(room=>room.id===1006),id:1100,col:7,stored:0});view.progress.score++;
+  for(const person of state.residents){
+    if(person.id===1)person.roomId=2;
+    if(person.id===14)person.roomId=3;
+    if([1,3].includes(person.id))for(const stat of Object.keys(person.stats))person.stats[stat]=10;
+    else person.stats.agi=2;
+  }
+  return view;
+}
 export function workshopFamilyReturnView(time=2_000_000_000){
-  // 双人工坊低遗传模拟在原家庭返宿舍后的28人状态，非实号回放。
   const v=familyWorkshopCycleView(time),s=v.state;
   s.rooms.find(r=>r.id===2).level=3;s.rooms.find(r=>r.id===1003).level=2;
   s.rooms.push({...s.rooms.find(r=>r.id===1003),id:1007,col:7,stored:3.6});
   const posts={1:3,2:3,3:2,4:50,5:2,6:null,7:3,8:2,9:4,10:1001,11:1002,12:1001,13:5,14:5,21:3,35:2,36:4,
     37:1003,38:1,39:1,40:1005,41:1005,42:4,43:1002,44:1003,45:4,46:4,47:4};
   for(const p of s.residents){p.roomId=posts[p.id];if([13,14].includes(p.id))p.romance={partnerId:p.id===13?14:13,progress:0};}
+  for(const person of s.residents.filter(person=>[4,11].includes(person.id)))
+    for(const stat of Object.keys(person.stats))person.stats[stat]=10;
   const stored={1:65.916,2:121.08,3:219.4643,4:50.853,50:1.9512,1001:2.652,1002:13.98,1003:6.48,1005:9.54,1007:3.6};
   for(const r of s.rooms)r.stored=stored[r.id]||0;
   s.resources={scrap:6013.2927,parts:4,power:1173.75003,food:1147.4167,water:1234.4167,stimpak:9};
   v.progress={level:7,score:111,next:141};return v;
+}
+export function workshopFamilyRelief(time=2_000_000_000){
+  const view=workshopFamilyReturnView(time),person=id=>view.state.residents.find(entry=>entry.id===id);
+  person(11).roomId=2;person(35).roomId=1002;person(8).stats.int=10;
+  const parentPreparation={version:1,pairs:[[37,43],[39,40]].map(([a,b])=>({a,b,at:time,target:10}))};
+  return {view,parentPreparation};
 }
 export function handyMaterialView(time=2_000_000_000){
   // 真实容量公式为3600废料；两格医务室升3也需3600，回收站存180但库存只空100。

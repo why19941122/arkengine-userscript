@@ -47,13 +47,44 @@ test('调岗520恢复：先完整留档并隔离居民，再解除全局等待�
   assert.equal(plan.actions.some(action=>action.id===state.resident.id),false);
 });
 
-test('免费调岗恢复：请求已结束且目标训练室已满足，归档原单并按新鲜训练状态接管',()=>{
-  const state=setup('training');assert.equal(state.recover(state.model,[]),true);
+test('免费调岗恢复：目标训练室已满足且没有在练进度，归档原单并按新鲜训练状态接管',()=>{
+  const state=setup('training');state.resident.training=0;
+  assert.equal(state.recover(state.model,[]),true);
   assert.equal(state.context.shelterPending,null);
   assert.deepEqual(structuredClone(state.context.shelterState.assignmentRecovery.original),state.original);
   assert.equal(state.context.shelterState.assignmentRecovery.outcome,'target-observed');
   assert.equal(state.context.shelterState.assignmentRecovery.original.result.campaignProof,undefined);
   assert.equal(state.context.shelterState.campaign.assignmentHolds,undefined);
+});
+
+test('调岗520恢复：目标室已有在练进度，完整保存原响应，完成本格才解锁本人',()=>{
+  const state=setup('training'),context=state.context;
+  assert.equal(state.recover(state.model,[]),true);
+  assert.equal(context.shelterPending,null);
+  const entry=context.shelterState.campaign.assignmentHolds[0];
+  assert.deepEqual(structuredClone(entry.original),state.original);
+  assert.equal(entry.base,3);assert.equal(entry.stat,state.room.trainStat);
+  assert.equal(entry.resolvedAt,undefined);
+  assert.equal(state.api.schedule(state.model).actions.some(action=>action.id===state.resident.id),false);
+  state.f.view.serverTime+=600000;
+  context.shelterRead={at:state.f.view.serverTime,startedAt:state.f.view.serverTime};
+  assert.equal(state.release(state.api.model(state.f.view)),false);
+  state.resident.stats[entry.stat]++;state.resident.training=0;
+  assert.equal(state.release(state.api.model(state.f.view)),true);
+  assert.equal(context.shelterState.campaign.assignmentHolds[0].resolvedAt,state.f.view.serverTime);
+});
+
+test('调岗520恢复：训练已升级、已满或只有其他属性的进度不隔离，正常响应不隔离',()=>{
+  for(const condition of ['completed','max','other-stat','success']){
+    const state=setup('training');
+    if(condition==='completed')state.resident.stats[state.room.trainStat]++;
+    if(condition==='max')state.resident.stats[state.room.trainStat]=10;
+    if(condition==='other-stat')state.resident.trainingStat=state.room.trainStat==='end'?'str':'end';
+    if(condition==='success')Object.assign(state.original.result,{status:200,outcome:'ok'});
+    assert.equal(state.recover(state.model,[]),true,condition);
+    assert.deepEqual(structuredClone(state.context.shelterState.assignmentRecovery.original),state.original);
+    assert.equal(state.context.shelterState.campaign.assignmentHolds,undefined,condition);
+  }
 });
 
 test('免费调岗恢复：普通目标岗已满足可继续，仍不把原错误认作成功',()=>{
@@ -62,6 +93,38 @@ test('免费调岗恢复：普通目标岗已满足可继续，仍不把原错�
   assert.equal(state.recover(state.model,[]),true);
   assert.equal(state.context.shelterState.assignmentRecovery.original.result.status,520);
   assert.equal(state.context.shelterPending,null);
+});
+
+test('免费调岗恢复：常规成功只更新最近一次岗位观察，保留旧训练或错误回执原单',()=>{
+  for(const outcome of ['obsolete-current-state','target-observed']){
+    const state=setup('training'),context=state.context;
+    const prior={outcome,original:structuredClone(state.original),snapshotAt:state.now-1000};
+    if(outcome==='obsolete-current-state')delete prior.original.result;
+    context.shelterState.assignmentRecovery=structuredClone(prior);
+    for(const id of ['regular-first','regular-second']){
+      context.shelterPending={...state.original,id,result:{...state.original.result,status:200,outcome:'ok'}};
+      const request=structuredClone(context.shelterPending);
+      assert.equal(state.recover(state.model,[]),true);
+      assert.equal(context.shelterPending,null);
+      assert.deepEqual(structuredClone(context.shelterState.assignmentRecovery),prior);
+      assert.deepEqual(structuredClone(context.shelterState.assignmentObservation),
+        {original:request,snapshotAt:state.now,outcome:'target-observed'});
+    }
+  }
+});
+
+test('免费调岗恢复：没有异常时只保留最新观察，保存失败仍保留在途原单',()=>{
+  const state=setup('training'),context=state.context;
+  state.original.result={...state.original.result,status:200,outcome:'ok'};
+  context.shelterState.assignmentRecovery={outcome:'target-observed',original:{...state.original,id:'prior'}};
+  const save=context.saveShelter;
+  context.saveShelter=()=>{throw Error('archive unavailable');};
+  assert.throws(()=>state.recover(state.model,[]),/archive unavailable/);
+  assert.equal(context.shelterPending,state.original);
+  context.saveShelter=save;
+  assert.equal(state.recover(state.model,[]),true);
+  assert.deepEqual(structuredClone(context.shelterState.assignmentRecovery.original),state.original);
+  assert.equal(context.shelterState.assignmentObservation,undefined);
 });
 
 test('免费调岗恢复：原请求结束的200或400且实际目标满足可归档，保留原响应',()=>{

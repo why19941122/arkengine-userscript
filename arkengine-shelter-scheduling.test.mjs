@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
-import {campaignView,workshopChurnView,dormWorkshopCycleView,familyWorkshopCycleView,workshopFamilyReturnView,workshopUpgradeView,multiWorkshopView,workshopBuildView,workshopBudgetCycleView,workshopPowerCycleView,materialProducerCycleView} from './arkengine-shelter-campaign.fixture.mjs';
+import {campaignView,workshopChurnView,dormWorkshopCycleView,familyWorkshopSupplyView,workshopFamilyReturnView,workshopFamilyRelief,workshopUpgradeView,multiWorkshopView,workshopBuildView,workshopBudgetCycleView,workshopPowerCycleView,materialProducerCycleView} from './arkengine-shelter-campaign.fixture.mjs';
 const source=readFileSync(process.env.ARKENGINE_TEST_SOURCE||new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
 const segment=(from,to)=>source.slice(source.indexOf(from),source.indexOf(to));
 const declarations=['shelterRooms','shelterBuildRules','campaignDefaults'].map(n=>source.match(new RegExp(`const ${n}\\s*=[^;]*;`))[0]).join('\n');
 const implementation=[declarations,segment('  function shelterWorkerRate(','  function readShelter('),
   segment('  const staffRoomTypes =','  function shelterExploreStep('),
   segment('  function shelterCampaignSchedule(','  function shelterDailyClaimStep('),
+  segment('  function shelterMaintenanceSchedule(','  function shelterCampaignChoice('),
   segment('  function recordShelterCampaign(','  function shelterFormValue('),
   segment('  function shelterConstructionChoice(','  function shelterBuildTitle(')].join('\n');
 
@@ -28,20 +29,25 @@ test('持续人口家庭接替：后备家庭的普通回收增产不能撤销�
   assert.ok(!moves.some((a,i)=>a[0]===8&&a[1]===3&&a[2]===4&&moves.slice(i+1).some(b=>b[0]===8&&b[1]===4&&b[2]===3)),JSON.stringify(moves));
 });
 
-test('深层预算边界：固定30人15级所需下挖单笔10268超过10000总额度，等待恢复不能解锁',()=>{
+test('深层预算边界：持续下挖核对库存，普通工程单笔超过日额不能靠等待解锁',()=>{
   const fixture=JSON.parse(readFileSync(new URL('./arkengine-shelter-population-level.fixture.json',import.meta.url),'utf8'));
   const {v,api,context,plan}=setup(fixture.view,false);
   context.shelterState=fixture.state;context.shelterPopulationTarget=30;context.shelterLevelTarget='auto';context.shelterOptimize=true;
+  context.shelterConstruction.dig=true;
   const {m,p}=plan(),project=p.next.project;
   assert.equal(project.kind,'dig');assert.equal(project.floor,24);assert.equal(project.cost.scrap,10268);
-  assert.match(api.allowance(project,m,context.shelterConstruction,context.shelterState,null,v.serverTime),/单笔需 10268.*总额度 10000.*等待额度恢复也不足/);
+  assert.equal(project.continuousDig,true);assert.equal(api.construction(m).floor,24);
+  assert.equal(api.allowance(project,m,context.shelterConstruction,context.shelterState,null,v.serverTime),'');
+  assert.match(api.allowance({...project,continuousDig:false},m,context.shelterConstruction,context.shelterState,null,v.serverTime),/单笔需 10268.*总额度 10000.*等待额度恢复也不足/);
+  v.state.resources.scrap=project.cost.scrap+context.shelterConstruction.scrapReserve-1;
+  assert.match(api.allowance(project,m,context.shelterConstruction,context.shelterState,null,v.serverTime),/预留/);
   assert.equal(api.construction(m),null);assert.equal(context.shelterConstruction.scrapLimit,10000);
 });
 function setup(v=workshopChurnView(),explore=true,offlineComparison=false){
   const context={objectState:x=>x!==null&&typeof x==='object'&&!Array.isArray(x),
     shelterResources:{power:'电力',food:'食物',water:'净水',scrap:'废料',parts:'零件',stimpak:'治疗针'},
     shelterStaffMode:'population',shelterStaffHold:'',shelterOptimize:false,shelterGear:false,shelterPopulationTarget:14,shelterLevelTarget:10,
-    shelterConstruction:{build:true,upgrade:true,dig:true,scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0},
+    shelterConstruction:{build:true,upgrade:true,dig:false,budgetMode:'daily',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0},
     shelterState:{campaign:{roles:[{id:21,room:50,role:'workshop',at:v.serverTime}],trips:[],attempts:[],heals:[],trainingRest:[]}},
     shelterPending:null,shelterRead:null,shelterCaravanNote:'',shelterConstructionNote:'',shelterStaffNote:'',shelterPopulationNote:'',shelterSocialNote:'',
     Date:class extends Date{constructor(...args){super(...(args.length?args:[v.serverTime]));}static now(){return v.serverTime;}},
@@ -50,6 +56,7 @@ function setup(v=workshopChurnView(),explore=true,offlineComparison=false){
   const kernel=offlineComparison?implementation.replace('offlineComparison:false,runtimeSimple:true','offlineComparison:true,runtimeSimple:false'):implementation;
   const api=vm.runInNewContext(`${kernel}\nshelterCampaign={...campaignDefaults,explore:${explore},sodaEfficiency:true};
     ({model:shelterModel,campaign:shelterCampaignSchedule,staff:shelterStaffPlan,record:recordShelterCampaign,development:shelterDevelopmentPlan,
+      fastEmployment:model=>shelterIdleEmploymentChoice(model,shelterEmploymentSchedule(model)),
       valid:validCampaignRecord,releasePreview:shelterWorkshopReleasePlan,powerReserve:shelterConstructionPowerReserve,populationDiagnostics:shelterPopulationDiagnostics,
       allowance:shelterConstructionAllowance,construction:shelterConstructionChoice,materials:shelterConstructionMaterials,
       startCache:()=>shelterCampaignSchedule.cache={},endCache:()=>delete shelterCampaignSchedule.cache,
@@ -73,7 +80,7 @@ function employmentPrioritySetup(){
 
 test('成年就业接岗：扩建补电腾出回收空岗后先安排待就业子女，不把补电居民立即调回',()=>{
   const {v,context,api,plan}=employmentPrioritySetup(),before=structuredClone(v.state.resources);
-  assert.deepEqual(Array.from(plan().c.unemployedResidents),[43]);
+  assert.deepEqual(Array.from(plan().c.unemployedResidents),[10,43]);
   const power=api.staff(api.model(v));assert.equal(power.id,1);assert.equal(power.room,1);
   v.state.residents.find(p=>p.id===power.id).roomId=power.room;
   const next=api.staff(api.model(v));assert.equal(next.id,43,'空岗优先消化待就业子女，不能重新抽回补电人员');
@@ -86,27 +93,32 @@ test('成年就业接岗：扩建补电腾出回收空岗后先安排待就业�
   const following=api.staff(api.model(v));assert.ok(following?.id!==1||following?.room!==1004);
 });
 
-test('成年就业接岗边界：人工宿舍成人、未成年、外出和伤员不借就业优先移走',()=>{
-  for(const kind of ['manual','child','away','injured']){
+test('成年就业接岗边界：无亲缘记录的闲置成人可接岗，感情、未成年、外出和伤员不移走',()=>{
+  for(const kind of ['no-parents','romance','child','away','injured']){
     const {v,api}=employmentPrioritySetup(),p=v.state.residents.find(p=>p.id===43);
     v.state.residents.find(p=>p.id===1).roomId=1;
-    if(kind==='manual')p.parents=[];
+    if(kind==='no-parents')p.parents=[];
+    if(kind==='romance')p.romance={partnerId:10,progress:.5};
     if(kind==='child')p.adultAt=v.serverTime+60000;
     if(kind==='away')p.away={kind:'explore'};
     if(kind==='injured')p.hp=1;
-    assert.notEqual(api.staff(api.model(v))?.id,43,kind);
+    const move=api.staff(api.model(v));
+    if(kind==='no-parents'){assert.equal(move.id,43);assert.equal(move.room,1004);}
+    else assert.notEqual(move?.id,43,kind);
   }
 });
 
 test('成年就业空间：旧回收站升级不增加岗位，不能挡住两名成年子女所需的扩层',()=>{
   for(const target of [7,10]){
     const {v,context,api,plan}=employmentSetup();context.shelterLevelTarget=target;
+    api.campaign(api.model(v));
     const before=JSON.stringify({v,state:context.shelterState}),{m,c,p}=plan();
     assert.deepEqual(Array.from(c.unemployedResidents),[48,49]);assert.equal(api.staff(m),null,'现有生产岗已满');
     assert.ok(p.candidates.some(c=>c.kind==='upgrade'&&c.type==='scrap'),'仍保留原回收增产候选');
     const jobs=p.candidates.find(c=>c.kind==='dig'&&c.employment);
     assert.ok(jobs,'增产升级不能抹掉待就业子女需要的新岗位');assert.equal(jobs.purpose.type,'scrap');
-    assert.equal(api.allowance(jobs,m,context.shelterConstruction,context.shelterState,null,v.serverTime),'');
+    assert.match(api.allowance(jobs,m,context.shelterConstruction,context.shelterState,null,v.serverTime),/未开启/);
+    assert.equal(api.allowance(jobs,m,{...context.shelterConstruction,dig:true},context.shelterState,null,v.serverTime),'');
     assert.equal(JSON.stringify({v,state:context.shelterState}),before,'规划不预先腾岗或扣除扩层费用');
     if(target===10){
       assert.equal(p.next.project.id,1002,'原已确认备料不被新增岗位来回抢走');
@@ -114,36 +126,42 @@ test('成年就业空间：旧回收站升级不增加岗位，不能挡住两�
       v.state.rooms.find(r=>r.id===1002).level=3;v.progress.score++;
       v.state.resources.scrap-=480;v.state.resources.parts=0;delete context.shelterState.campaign.materials;
     }
-    assert.equal(plan().p.next.project?.kind,'dig');assert.equal(plan().p.next.status,'ready');
+    context.shelterConstruction.dig=true;
+    const next=plan().p.next;assert.equal(next.project.kind,'dig');assert.equal(next.project.floor,jobs.floor);
+    assert.equal(next.status,'ready');assert.equal(next.project.continuousDig,true);
   }
 });
 
-test('成年就业空间：儿童、手动宿舍成人、已预留施工岗位或人员关闭时不提前为就业扩层',()=>{
-  for(const kind of ['child','manual','pending-jobs','off']){
+test('成年就业空间：无亲缘记录不排除成人，儿童、有感情、已预留施工岗位或人员关闭不扩层',()=>{
+  for(const kind of ['child','no-parents','romance','pending-jobs','off']){
     const {v,context,plan}=employmentSetup(),s=v.state;
     if(kind==='child')for(const p of s.residents.filter(p=>[48,49].includes(p.id)))p.adultAt=v.serverTime+3600000;
-    if(kind==='manual')for(const p of s.residents.filter(p=>[48,49].includes(p.id)))p.parents=[];
+    if(kind==='no-parents')for(const p of s.residents.filter(p=>[48,49].includes(p.id)))p.parents=[];
+    if(kind==='romance')for(const p of s.residents.filter(p=>[48,49].includes(p.id)))p.romance={partnerId:p.id===48?49:48,progress:.5};
     if(kind==='off')context.shelterStaffMode='off';
     if(kind==='pending-jobs'){
       // 合成场将一格空容量房定义为在建回收房；不会挤出旧生产者制造新的待就业人数。
       const room=s.rooms.find(r=>r.id===1004);
       Object.assign(room,{type:'scrap',level:1,builtAt:v.serverTime+3600000,upgradeAt:null});
     }
-    const {p}=plan();assert.ok(!p.candidates.some(c=>c.employment),kind);
+    const {p}=plan();assert.equal(p.candidates.some(c=>c.employment),kind==='no-parents',kind);
   }
 });
 
 test('成年就业空间：有需求也不突破下挖开关、预算、保留量、缺电或未知请求',()=>{
   for(const kind of ['off','budget','reserve','power','pending']){
     const {v,context,api,plan}=employmentSetup();context.shelterLevelTarget=7;
-    const {m,p}=plan(),project=p.next.project;
+    const {m,p}=plan(),project=p.candidates.find(candidate=>candidate.employment);
     assert.equal(project.kind,'dig');
-    if(kind==='off')context.shelterConstruction.dig=false;
+    context.shelterConstruction.dig=kind!=='off';
     if(kind==='budget')context.shelterConstruction.scrapLimit=project.cost.scrap-1;
     if(kind==='reserve')context.shelterConstruction.scrapReserve=v.state.resources.scrap;
     if(kind==='power')for(const r of v.state.rooms.filter(r=>r.type==='power'))r.unpowered=true;
-    const current=kind==='power'?plan():{m,p};
-    assert.ok(api.allowance(kind==='power'?current.p.next.project:project,current.m,context.shelterConstruction,context.shelterState,
+    if(kind==='power'){
+      const blocked=plan().p.candidates.find(candidate=>candidate.employment);
+      assert.ok(!blocked||blocked.blocks.some(reason=>reason.includes('电力')));continue;
+    }
+    assert.ok(api.allowance(project,m,context.shelterConstruction,context.shelterState,
       kind==='pending'?{kind:'upgrade'}:null,v.serverTime),kind);
   }
 });
@@ -270,7 +288,11 @@ test('就绪升级生产者稳定：换位期间候选临时改为发电升级�
   const snapshot=JSON.parse(readFileSync(new URL('./arkengine-shelter-funded-producer.fixture.json',import.meta.url),'utf8'));
   const {v,context,api,plan}=setup(snapshot.view,false),s=v.state,seen=new Set();
   context.shelterState=snapshot.state;context.shelterPopulationTarget=30;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
-  assert.equal(plan().p.next.project.type,'storage');assert.equal(context.shelterState.campaign.materials,undefined);
+  assert.equal(plan().p.next.status,'blocked');assert.equal(context.shelterState.campaign.materials,undefined);
+  s.rooms.push({...s.rooms.find(room=>room.id===1026),id:1028,col:7,type:'power'});
+  v.progress.score++;
+  s.items=Array.from({length:api.model(v).itemCap},(_,index)=>({id:5000+index,slot:'outfit',bonus:{end:1}}));
+  assert.equal(plan().p.next.project.type,'storage');assert.ok(plan().p.next.project.storageDemand);
   for(let step=0;step<16;step++){
     const fingerprint=JSON.stringify({posts:s.residents.map(p=>p.roomId),state:context.shelterState});
     assert.ok(!seen.has(fingerprint),'不能抽空即将升级的发电房而在仓库与发电升级间往返');seen.add(fingerprint);
@@ -383,7 +405,8 @@ test('等级投资接续：施工名额暂满仍保留备料工程，刷新后�
   const score=2*v.state.residents.length+3*v.state.depth+v.state.rooms.filter(r=>!['door','elevator'].includes(r.type)).reduce((n,r)=>n+r.width*r.level,0);
   v.progress={level:1+Math.floor(Math.sqrt((score-30))/1.5),score,next:174};
   v.state.resources.parts=100;
-  const {m,p}=plan(),project=p.next.project;assert.ok(project?.levelInvestment);assert.equal(p.next.status,'ready');
+  const {m,p}=plan(),project=p.next.project;assert.ok(project?.levelInvestment);assert.equal(p.next.status,'waiting');
+  assert.match(p.next.reason,/额度/);assert.equal(api.construction(m),null);
   assert.match(api.allowance(project,m,context.shelterConstruction,context.shelterState,null,v.serverTime),/额度/,'原24小时已用90件，不能提前消费30件');
   const releasedAt=v.serverTime+86400000;
   assert.equal(api.allowance(project,m,context.shelterConstruction,context.shelterState,null,releasedAt),'');
@@ -392,10 +415,14 @@ test('等级投资接续：施工名额暂满仍保留备料工程，刷新后�
   assert.match(api.allowance(project,m,{...context.shelterConstruction,upgrade:false},context.shelterState,null,v.serverTime),/未开启/);
   assert.match(api.allowance(project,m,context.shelterConstruction,context.shelterState,{kind:'assign'},v.serverTime),/原操作/);
 });
-test('等级投资供电：原工程缺电缺件时，工坊释放不取消发电准备或重新抽人备料',()=>{
+test('等级投资供电：原工程缺电时先备够零件，齐料释放不取消发电准备或重新抽人',()=>{
   const snapshot=JSON.parse(readFileSync(new URL('./arkengine-shelter-level-power.fixture.json',import.meta.url),'utf8'));
   const {v,context,api,plan}=setup(snapshot.view,false),seen=new Set(),actions=[];
   context.shelterState=snapshot.state;context.shelterPopulationTarget=30;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
+  const initial=plan();assert.equal(initial.p.next.project.type,'power');assert.equal(initial.c.choice.role,'workshop');
+  assert.equal(initial.p.retainedProject.id,1027);assert.equal(initial.p.retainedProject.cost.parts,15);
+  assert.match(initial.c.notes.join('；'),/工程优先备料.*15 零件/);
+  v.state.resources.parts=15;
   for(let step=0;step<12;step++){
     const key=JSON.stringify({rooms:v.state.residents.map(p=>[p.id,p.roomId]),state:context.shelterState});
     assert.ok(!seen.has(key),'发电准备不能随工坊最后一人离岗而消失');seen.add(key);
@@ -541,7 +568,7 @@ test('生产升级交接边界：停产储备、预算、原请求和紧急供�
 function outageReturnSetup(){
   const snapshot=JSON.parse(readFileSync(new URL('./arkengine-shelter-outage-return.fixture.json',import.meta.url),'utf8'));
   const result=setup(snapshot.view,false),{context}=result;
-  context.shelterState=snapshot.state;context.shelterPopulationTarget=30;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
+  context.shelterState=snapshot.state;context.shelterPopulationTarget=200;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
   return result;
 }
 
@@ -700,6 +727,7 @@ test('等级投资开工优先：材料供电均满足时先建仓库，不让�
   const snapshot=JSON.parse(readFileSync(new URL('./arkengine-shelter-ready-investment.fixture.json',import.meta.url),'utf8'));
   const {v,context,api,plan}=setup(snapshot.view,false);
   context.shelterState=snapshot.state;context.shelterPopulationTarget=30;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
+  assert.equal(plan().p.next.status,'blocked');context.shelterLevelTarget='auto';
   const {m,p}=plan();assert.equal(p.next.project.type,'storage');assert.equal(p.next.project.levelInvestment,true);
   assert.equal(api.allowance(p.next.project,m,context.shelterConstruction,context.shelterState,null,v.serverTime),'');
   assert.equal(api.staff(m),null,'实际可以开工时普通收益换位不插队');
@@ -845,20 +873,29 @@ test('工坊调度稳定：仅启用自动建设也应保持备料，不被新�
       if(a.role)api.record({kind:'assign',targets:[a.id,a.room],before:{campaign:{choice:a}},result:{campaignProof:{at:v.serverTime}}},api.model(v));
       context.shelterState=JSON.parse(JSON.stringify(context.shelterState));
     }
-    assert.equal(s.residents.find(p=>p.id===1).roomId,50);assert.ok(plan().m.production.parts>0);
+    const workers=s.residents.filter(person=>person.roomId===50).map(person=>person.id);
+    assert.deepEqual(workers,assigned?[1,42]:[42,43]);assert.ok(plan().m.production.parts>0);
+    assert.ok(actions.every(action=>action.role!=='workshop'||action.materials.id===1));
     assert.equal(actions.filter(a=>a.role==='workshop').length,assigned?1:2);
   }
 });
 test('家庭备料稳定：抽调工坊留下的回收空岗不能冒充口粮接替进展并取消备料',()=>{
-  const {v,context,api,plan}=setup(familyWorkshopCycleView(),false),s=v.state;
-  context.shelterPopulationTarget=30;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
+  const {v,context,api,plan}=setup(familyWorkshopSupplyView(),false),s=v.state;
+  context.shelterPopulationTarget=200;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
   context.shelterState.families=[[1,3,6],[2,10,1000],[4,11,1004],[13,14,5]].map(([a,b,room])=>({a,b,room}));
   context.shelterState.campaign.roles=[];
+  const initial=plan();assert.deepEqual(Array.from(initial.c.populationFamilySupply.family),[1,3,6]);
+  assert.equal(initial.p.partsTarget,30);assert.equal(initial.p.next.project.id,2);
   const actions=[],seen=new Set();
   for(let step=0;step<12;step++){
     const {m,c,p}=plan(),fingerprint=JSON.stringify({posts:s.residents.map(p=>p.roomId),state:context.shelterState});
     assert.ok(!seen.has(fingerprint),'unchanged state must not repeat');seen.add(fingerprint);
-    assert.equal(p.next.type,'diner','food replacement remains necessary regardless of scrap vacancy');
+    assert.deepEqual(Array.from(c.populationFamilySupply.family),[1,3,6]);
+    assert.ok(c.populationFamilySupply.resources.food.capacity<c.populationFamilySupply.resources.food.need);
+    if(p.next.type!=='diner'){
+      assert.equal(p.next.type,'scrap');assert.equal(p.next.status,'ready');
+      assert.equal(p.retainedProject.id,2);assert.equal(p.retainedProject.cost.parts,30);
+    }
     assert.ok(!c.choice?.role?.endsWith('release'),JSON.stringify(c.choice));
     const a=c.choice||api.staff(m);if(!a)break;actions.push(a);
     s.residents.find(p=>p.id===a.id).roomId=a.room;
@@ -867,7 +904,9 @@ test('家庭备料稳定：抽调工坊留下的回收空岗不能冒充口粮�
     assert.ok(step<11,'staffing must settle');
   }
   assert.equal(actions.filter(a=>a.role==='workshop').length,2);
-  assert.equal(s.residents.find(p=>p.id===4).roomId,50);assert.ok(plan().m.production.parts>0);
+  assert.equal(plan().p.next.project.id,2);assert.equal(plan().p.partsTarget,30);
+  assert.ok(actions.some(action=>action.role==='workshop'&&s.rooms.find(room=>room.id===action.from)?.type==='scrap'));
+  assert.equal(s.residents.filter(person=>person.roomId===50).length,2);assert.ok(plan().m.production.parts>0);
   s.resources.parts=31;
   assert.equal(plan().c.choice?.role,'workshop-release','actual sufficient stock still ends automatic duty');
 });
@@ -907,12 +946,136 @@ test('工坊备料效率：不能抽走目标升级房的最后一名生产者�
   assert.equal(c.actions.filter(a=>a.role==='workshop').length,0,'leave the last producer supporting the actual upgrade');
   assert.equal(c.actions.filter(a=>a.role==='workshop-release').length,0,'the existing workshop worker still has a real material demand');
 });
-test('工坊人口衔接：原家庭可返宿舍时不因预留工人改变工程而反复释放再补入',()=>{
-  const {v,context,api,plan}=setup(workshopFamilyReturnView(),false),s=v.state;
-  context.shelterPopulationTarget=30;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
+function workshopReturnSetup({view=workshopFamilyReturnView(),parentPreparation}={}){
+  const scene=setup(view,false),{v,context}=scene;
+  context.shelterPopulationTarget=200;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
+  context.shelterState.parentPreparation=parentPreparation;
   context.shelterState.families=[[1,3,6],[2,10,1000],[4,11,1004],[13,14,5]].map(([a,b,room])=>({a,b,room}));
   context.shelterState.campaign.roles=[{id:4,room:50,role:'workshop',at:v.serverTime}];
   context.shelterState.campaign.materials={vaultNo:77,id:1002,type:'scrap',level:3,targetLevel:8,finalTarget:10};
+  return scene;
+}
+test('工坊补员：父母离岗后仍需的餐厅工不能被高智力排序抢走，换人备料并接完原家庭',()=>{
+  for(const dig of [false,true]){
+    const {v,context,api,plan}=workshopReturnSetup(workshopFamilyRelief()),state=v.state;
+    context.shelterConstruction.dig=dig;
+    const moves=[],person=id=>state.residents.find(entry=>entry.id===id);
+    for(let step=0;step<4;step++){
+      const {m,c}=plan(),action=c.choice||api.staff(m);
+      assert.ok(action);moves.push([action.id,action.from,action.room]);
+      assert.notEqual(action.id,8,JSON.stringify(moves));
+      person(action.id).roomId=action.room;
+      if(action.role)api.record({kind:'assign',targets:action.targets,before:{campaign:{choice:action}},result:{campaignProof:{at:v.serverTime}}},api.model(v));
+      context.shelterState=JSON.parse(JSON.stringify(context.shelterState));
+    }
+    assert.deepEqual(moves[0],[4,50,1004]);assert.equal(person(11).roomId,1004);
+    assert.equal(state.residents.filter(person=>person.roomId===50).length,2);
+    const {m,p}=plan();assert.ok(m.production.food>=36&&m.production.parts>0);
+    assert.equal(p.retainedProject.id,1002);assert.equal(p.partsTarget,15);
+  }
+});
+test('工坊补员：原家庭无法返宿舍时不虚占餐厅人手，待产、等待和锁定不能触发直返',()=>{
+  for(const reason of ['birth','blocked','locked','cooldown','injury','lowStat']){
+    const {v,context,plan}=workshopReturnSetup(workshopFamilyRelief()),state=v.state,partner=state.residents.find(person=>person.id===11);
+    if(reason==='birth')state.births.push({id:1,roomId:6,parents:[4,11],dueAt:v.serverTime+3600000});
+    if(reason==='blocked')context.shelterState.pairBlocks=[{a:11,b:4,until:v.serverTime+60000}];
+    if(reason==='locked')partner.locked=true;
+    if(reason==='cooldown')partner.familyCooldownUntil=v.serverTime+60000;
+    if(reason==='injury')partner.hp=1;
+    if(reason==='lowStat')partner.stats.lck=9;
+    const {c}=plan();assert.ok(!c.actions.some(action=>action.room===1004),reason);
+    assert.equal(c.choice?.role,'workshop',reason);assert.equal(c.choice.id,8,reason);
+  }
+});
+test('工坊补员：水站同样保护，餐厅尚有富余时仍用高智力工人，齐料或关闭升级不增员',()=>{
+  for(const reason of ['water','surplus','stock','upgradeOff']){
+    const {v,context,plan}=workshopReturnSetup(workshopFamilyRelief()),person=id=>v.state.residents.find(entry=>entry.id===id);
+    if(reason==='water'){
+      person(11).roomId=3;person(21).roomId=2;person(8).stats.int=4;person(7).stats.int=10;
+      for(const id of [1,2,7])person(id).stats.per=8;
+    }
+    if(reason==='surplus')for(const id of [3,5])person(id).stats.agi=10;
+    if(reason==='stock')v.state.resources.parts=50;
+    if(reason==='upgradeOff')context.shelterConstruction.upgrade=false;
+    const {c}=plan(),next=c.actions.find(action=>action.role==='workshop');
+    assert.deepEqual([c.choice.id,c.choice.room],[4,1004],reason);
+    if(reason==='water')assert.equal(next.id,6);
+    else if(reason==='surplus')assert.equal(next.id,8);
+    else assert.equal(next,undefined,reason);
+  }
+});
+test('工坊原家庭：待产、等待期、锁定、人工工位和未决请求不能发起直返',()=>{
+  for(const reason of ['birth','blocked','locked','manual','pending','hold']){
+    const {v,context,plan}=workshopReturnSetup();
+    if(reason==='birth')v.state.births.push({id:1,roomId:6,parents:[4,11],dueAt:v.serverTime+3600000});
+    if(reason==='blocked')context.shelterState.pairBlocks=[{a:11,b:4,until:v.serverTime+60000}];
+    if(reason==='locked')v.state.residents.find(person=>person.id===11).locked=true;
+    if(reason==='manual')context.shelterState.campaign.roles=[];
+    if(reason==='pending')context.shelterPending={kind:'upgrade'};
+    if(reason==='hold')context.shelterStaffHold='暂停';
+    assert.ok(!plan().c.actions.some(action=>action.room===1004),reason);
+  }
+});
+test('工坊原家庭：伴侣在休息区也能直接接回，冷却期间不妨碍正常就业',()=>{
+  const {v,api,plan}=workshopReturnSetup();v.state.residents.find(person=>person.id===11).roomId=null;
+  assert.equal(api.fastEmployment(api.model(v)),null);
+  const {c}=plan();assert.deepEqual([c.choice.id,c.choice.from,c.choice.room],[4,50,1004]);
+  v.state.residents.find(person=>person.id===4).familyCooldownUntil=v.serverTime+3600000;
+  const job=api.fastEmployment(api.model(v));assert.deepEqual([job.id,job.room],[6,1002]);
+  v.state.residents.find(person=>person.id===job.id).roomId=job.room;
+  assert.equal(api.fastEmployment(api.model(v)),null);
+  const hire=plan().c.choice;assert.deepEqual([hire.id,hire.from,hire.room,hire.role],[11,null,50,'workshop']);
+  v.state.resources.parts=50;
+  assert.equal(api.fastEmployment(api.model(v)).id,11);
+});
+test('工坊接班：明确补入原工程的闲人不绕道回收，关升级、齐料或出现真实缺供则不留人',()=>{
+  for(const reason of ['ready','upgradeOff','stock','shortage']){
+    const {v,api,context,plan}=workshopReturnSetup(workshopFamilyRelief()),state=v.state;
+    if(reason==='upgradeOff')context.shelterConstruction.upgrade=false;
+    if(reason==='stock')state.resources.parts=50;
+    if(reason==='shortage')state.residents.find(person=>person.id===38).roomId=1007;
+    const job=api.fastEmployment(api.model(v));
+    if(reason==='ready'){
+      const next=plan().c.actions.find(action=>action.role==='workshop');
+      assert.deepEqual([next.id,next.room,next.materials.id],[6,50,1002]);assert.equal(job,null);
+    }else{
+      assert.equal(job.id,6,reason);
+      assert.equal(state.rooms.find(room=>room.id===job.room).type,reason==='shortage'?'power':'scrap',reason);
+    }
+  }
+});
+test('就业锁定：休息区手动锁定后不补回收或缺电岗，解锁后恢复就业',()=>{
+  for(const shortage of [false,true]){
+    const {v,api,context,plan}=workshopReturnSetup(workshopFamilyRelief()),s=v.state;
+    context.shelterConstruction.upgrade=false;
+    if(shortage)s.residents.find(p=>p.id===38).roomId=1007;
+    const idle=s.residents.find(p=>p.id===6);
+    idle.locked=true;
+    assert.equal(api.fastEmployment(api.model(v)),null);
+    assert.ok(!plan().c.restingResidents.includes(idle.id));
+    idle.locked=false;
+    const job=api.fastEmployment(api.model(v));
+    assert.equal(job.id,idle.id);
+    assert.equal(s.rooms.find(r=>r.id===job.room).type,shortage?'power':'scrap');
+  }
+});
+test('工坊锁定：齐料或供应下降均保留锁定工人，其他人可以正常返岗',()=>{
+  for(const shortage of [false,true]){
+    const {v,context,plan}=buildWorkshopSetup(),s=v.state;
+    s.resources.parts=100;context.shelterConstruction.partsLimit=29;
+    if(shortage)s.resources.food=1;
+    const worker=s.residents.find(p=>p.id===10);
+    worker.locked=true;
+    const {c}=plan();
+    assert.ok(!c.actions.some(a=>a.id===worker.id));
+    assert.equal(c.choice?.id,35);
+    assert.equal(c.choice.role,'workshop-release');
+    worker.locked=false;
+    assert.ok(plan().c.actions.some(a=>a.id===worker.id&&a.role==='workshop-release'));
+  }
+});
+test('工坊人口衔接：原家庭可返宿舍时不因预留工人改变工程而反复释放再补入',()=>{
+  const {v,context,api,plan}=workshopReturnSetup(),s=v.state;
   const seen=new Set(),actions=[];
   for(let step=0;step<16;step++){
     const key=JSON.stringify({posts:s.residents.map(p=>p.roomId),state:context.shelterState});
@@ -1066,7 +1229,7 @@ test('工坊直接接岗：材料齐备但建设额度不足时两名自动工�
 });
 
 test('工坊直接接岗边界：人口就业、供给、人工和临时岗位限制仍保留原交接',()=>{
-  for(const kind of ['off','held','family','population','child','birth','unemployed','supply','idle','hurt','incident','upgrade','manual','full','pair','swap']){
+  for(const kind of ['off','held','family','population','child','birth','unemployed','supply','idle','hurt','incident','upgrade','historical','full','pair','swap']){
     const {v,context,plan}=buildWorkshopSetup(),s=v.state;s.resources.parts=100;context.shelterConstruction.partsLimit=29;
     if(kind==='off')context.shelterStaffMode='off';
     if(kind==='held')context.shelterStaffHold='manual';
@@ -1080,12 +1243,16 @@ test('工坊直接接岗边界：人口就业、供给、人工和临时岗位�
     if(kind==='hurt')for(const id of [10,35])s.residents.find(p=>p.id===id).hp=40;
     if(kind==='incident')s.rooms.find(r=>r.id===50).incident={kind:'fire',hp:10,maxHp:20};
     if(kind==='upgrade')s.rooms.find(r=>r.id===50).upgradeAt=v.serverTime+3600000;
-    if(kind==='manual')context.shelterState.campaign.roles=[];
+    if(kind==='historical')context.shelterState.campaign.roles=[];
     if(kind==='full')for(const r of s.rooms.filter(r=>r.type==='scrap'))r.upgradeAt=v.serverTime+3600000;
     if(kind==='pair')context.shelterState.pair={a:1,b:2,room:5,step:0};
     if(kind==='swap')context.shelterState.swap={people:[{id:1,from:1,to:2}],step:0};
     const c=plan().c;
-    assert.ok(!c.actions.some(a=>a.role==='workshop-release'&&a.room!==null),kind);
+    const direct=c.actions.filter(action=>action.role==='workshop-release'&&action.room!==null);
+    if(['population','child','birth','historical'].includes(kind)){
+      assert.deepEqual(Array.from(direct,action=>[action.id,action.room]),[[10,1010]],kind);
+      assert.equal(s.rooms.find(room=>room.id===1010).type,'scrap');assert.equal(c.workshopConstructionHandoff,undefined);
+    }else assert.equal(direct.length,0,kind);
   }
   const {v,context,plan}=buildWorkshopSetup();v.state.resources.parts=100;context.shelterConstruction.partsLimit=29;
   assert.notEqual(plan().c.choice.room,null,'人口30且全部就业后允许直接接岗');
@@ -1202,7 +1369,15 @@ test('备料额度等待：建设额度暂不足不抽空原工程，不触发�
   assert.equal(plan().p.next.project.id,4);assert.ok(plan().m.production.parts>4.3);
   s.resources.parts=46;assert.equal(plan().c.actions.filter(a=>a.role==='workshop-release').length,8,'材料齐备仍释放');
   s.resources.parts=37;context.shelterConstruction.upgrade=false;
-  assert.equal(api.staff(api.model(v))?.id,4,'关闭原工程后不再保护特殊备料岗位');
+  const cancelled=plan();
+  assert.equal(cancelled.c.actions.filter(action=>action.role==='workshop-release').length,8,'关闭升级不能继续为原工程占用工坊');
+  assert.doesNotMatch(cancelled.c.notes.join('；'),/工程优先备料/);
+  assert.equal(cancelled.c.workshopPreparation,null);assert.equal(api.construction(cancelled.m),null);
+  assert.equal(context.shelterState.campaign.materials.id,4,'不伪造完工或提前删除原记录');
+  context.shelterConstruction.partsReserve=45;
+  assert.equal(plan().c.actions.filter(action=>action.role==='workshop-release').length,0,'独立的零件保留量仍需补足');
+  context.shelterConstruction.partsReserve=0;context.shelterConstruction.upgrade=true;
+  assert.equal(plan().c.actions.filter(action=>action.role==='workshop-release').length,0,'恢复授权后原工程继续备料');
 });
 
 test('工坊扩产等待：缺件较多且本金充裕时先升工坊，施工与刷新仍保留原工程需求',()=>{

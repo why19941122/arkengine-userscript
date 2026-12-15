@@ -443,6 +443,115 @@ test('废土堵塞：返岗席位已满时只保留当前训练格，不占队�
   }
 });
 
+test('回收接班：已开练且生产满员时不撤掉零进度或长格，不续期也不挤占岗位',()=>{
+  for(const progress of [0,.25,undefined]){
+    const context=upgradingTrainingScene(),{s,v,p,record,destination}=context;
+    destination.upgradeAt=null;s.residents[5].roomId=destination.id;p.training=progress;
+    record.roles[0].at=v.serverTime;
+    const role=record.roles[0],before=JSON.stringify(record);
+    for(const elapsed of [0,60000]){
+      v.serverTime+=elapsed;
+      const plan=context.run();
+      assert.ok(plan.reserved.includes(p.id));assert.ok(!plan.actions.some(action=>action.id===p.id));
+      assert.ok(!plan.actions.some(action=>action.purpose==='production'&&action.from===destination.id));
+      assert.equal(plan.trainingDestinations.length,0);assert.equal(plan.adoptions.length,0);
+      assert.ok(plan.events.includes(role.until-v.serverTime));assert.equal(JSON.stringify(record),before);
+    }
+    p.stats.end++;p.training=0;
+    const released=context.run().actions.find(action=>action.id===p.id&&action.role==='training-release');
+    assert.equal(released?.room,null);
+    s.residents[5].roomId=null;
+    assert.equal(context.run().actions.find(action=>action.id===p.id&&action.role==='training-release')?.room,destination.id);
+  }
+});
+
+test('回收接班：进入两小时收尾后不抽走接班人，刷新不预留原岗或重置截止',()=>{
+  for(const progress of [.4,.51,.88,.95]){
+    const context=upgradingTrainingScene(),{s,v,p,record,room,destination}=context;
+    destination.upgradeAt=null;s.residents[5].roomId=destination.id;p.training=progress;
+    const original=record.roles[0];original.at=v.serverTime;
+    const plan=context.run(),short=plan.adoptions.find(entry=>entry.id===p.id);
+    assert.equal(short?.purpose,'current');assert.equal(short.destination,undefined);assert.ok(short.until<=original.until);
+    assert.deepEqual(Array.from(plan.trainingDestinations),[]);
+    assert.ok(!plan.actions.some(action=>action.role==='training'&&action.from===destination.id),String(progress));
+    record.roles=[short];assert.ok(api.valid(record));v.serverTime+=60000;
+    const next=context.run();assert.equal(next.adoptions.length,0);assert.equal(next.trainingDestinations.length,0);
+    assert.ok(next.reserved.includes(p.id));assert.ok(next.events.includes(short.until-v.serverTime));
+    assert.ok(!next.actions.some(action=>action.role==='training'&&action.from===destination.id));
+    assert.equal(api.capacity({...api.model(v),trainingDestinations:next.trainingDestinations},destination),destination.width*2);
+    p.stats.end++;p.training=.95;
+    const release=()=>context.run().actions.find(action=>action.id===p.id&&action.role==='training-release');
+    const advanced=context.run(),continued=advanced.adoptions.find(entry=>entry.id===p.id);
+    assert.equal(continued?.base,p.stats.end);assert.equal(continued.coveredScrap,destination.id);
+    assert.ok(!advanced.actions.some(action=>action.id===p.id||action.from===destination.id));
+    p.training=0;
+    assert.equal(release()?.room,null);
+    s.residents[5].roomId=null;assert.equal(release()?.room,destination.id);
+    destination.sleeping=true;assert.equal(release()?.room,null);
+    destination.sleeping=false;destination.unpowered=true;assert.equal(release()?.room,null);
+    destination.unpowered=false;destination.type='diner';assert.equal(release()?.room,null);
+    destination.type='scrap';p.hp=78;assert.equal(release()?.room,null);
+    assert.equal(api.valid({...record,roles:[{...short,coveredScrap:'4'}]}),false);
+    assert.equal(api.valid({...record,roles:[{...short,stat:'int'}]}),false);
+    assert.equal(room.id,short.room);
+  }
+});
+
+test('回收接班：升级训练室和刷新时不能把满岗工人送到第二间，完工后保持当前格',()=>{
+  for(const progress of [.2,.91]){
+    const context=upgradingTrainingScene(),{s,v,p,record,destination,room}=context;
+    destination.upgradeAt=null;s.residents[5].roomId=destination.id;p.training=progress;
+    record.roles[0].at=v.serverTime;s.rooms.push({...room,id:92,col:3});
+    const inspect=()=>{
+      const plan=context.run();
+      assert.ok(plan.reserved.includes(p.id));assert.equal(plan.trainingDestinations.length,0);
+      assert.ok(!plan.actions.some(action=>action.from===destination.id||action.id===p.id),String(progress));
+      const update=plan.adoptions.find(entry=>entry.id===p.id);
+      if(update)record.roles=[update];
+      assert.ok(api.valid(record));
+      return record.roles[0];
+    };
+    inspect();room.upgradeAt=v.serverTime+hour;
+    const upgrade=inspect();assert.equal(upgrade.upgradeUntil,room.upgradeAt);
+    v.serverTime+=60000;assert.equal(inspect().until,upgrade.until);
+    v.serverTime=room.upgradeAt+1;s.lastSettledAt=v.serverTime;room.upgradeAt=null;room.level++;
+    const resumed=inspect();assert.equal(resumed.coveredScrap,destination.id);assert.ok(resumed.until<=upgrade.until);
+    p.stats.end++;p.training=0;s.residents[5].roomId=null;
+    assert.equal(context.run().actions.find(action=>action.id===p.id)?.room,destination.id);
+  }
+});
+
+test('回收接班：缺少训练进度不等于有可用训练位、有效加成或可靠结算时间',()=>{
+  for(const reason of ['capacity','perk','settlement']){
+    const context=upgradingTrainingScene(),{s,v,p,record,room,destination}=context;
+    destination.upgradeAt=null;s.residents[5].roomId=destination.id;delete p.training;record.roles[0].at=v.serverTime;
+    if(reason==='capacity')s.residents.unshift(...[51,52].map(id=>({...structuredClone(p),id,name:'在训'+id,roomId:room.id,training:.5})));
+    if(reason==='perk')s.legacy.perks.training=-1;
+    if(reason==='settlement')s.lastSettledAt=v.serverTime+600000;
+    const plan=context.run();assert.ok(plan.actions.some(action=>action.id===p.id&&action.role==='training-release'),reason);
+    assert.ok(!plan.notes.some(note=>note.includes('原回收岗已满员生产')),reason);
+  }
+});
+
+test('回收接班：供给、健康、固定期限或实际生产失效时不为接班延长在训',()=>{
+  for(const reason of ['disabled','off','deadline','window','supply','health','suspended','queued','training','bad-progress','overdue']){
+    const context=upgradingTrainingScene(),{s,v,p,record,room,cfg,destination}=context;
+    destination.upgradeAt=null;s.residents[5].roomId=destination.id;p.training=0;record.roles[0].at=v.serverTime;
+    if(reason==='disabled')cfg.training=false;
+    if(reason==='off')cfg.development=false;
+    if(reason==='deadline')v.serverTime=record.roles[0].until;
+    if(reason==='window')v.serverTime=record.roles[0].windowEnd;
+    if(reason==='supply')s.resources.water=0;
+    if(reason==='health')p.hp=78;
+    if(reason==='suspended')destination.sleeping=true;
+    if(reason==='queued')destination.upgradeQueuedAt=v.serverTime+600000;
+    if(reason==='training')room.unpowered=true;
+    if(reason==='bad-progress')p.training=-1;
+    if(reason==='overdue')record.roles[0].until=v.serverTime+20*hour;
+    assert.ok(context.run().actions.some(action=>action.id===p.id&&action.role==='training-release'),reason);
+  }
+});
+
 test('废土堵塞：90%进度不能越过训练开关、固定期限、供给和房间状态',()=>{
   for(const condition of ['training-off','development-off','expired','window-ended','supply-low','training-inactive']){
     const context=upgradingTrainingScene(),{v,s,p,record,cfg,room,destination}=context;

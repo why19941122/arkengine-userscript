@@ -1,6 +1,13 @@
 import { farmMarkup } from './arkengine-farm.fixture.mjs';
 import {createShelterResourceSimulation} from './arkengine-shelter-resource-simulation.mjs';
 
+export const recordedAllocation=(steps,supplyFloor={power:5.4,food:9.6,water:9.6})=>`
+  const steps=${JSON.stringify(steps)}.map(([id,room])=>({id,room}));
+  const targets=[...new Map(steps.map(move=>[move.id,move])).values()];
+  const people=targets.map(({id})=>({id,room:sm.view.state.residents.find(person=>person.id===id).roomId}));
+  localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({vaultNo:77,nextAt:0,note:'已登记的整体分配',planPolicy:1,
+    swap:{id:'recorded-allocation',at:clock,kind:'allocation',people,targets,moves:steps,step:0,futureSupply:false,supplyFloor:${JSON.stringify(supplyFloor)}}}));`;
+
 // Delay only GET reconciliation after a claim; its POST still returns the actual
 // success snapshot. Tests release the read after installing the intended state.
 export const holdShelterClaimReads=`sm.holdClaimReads=true;const priorClaimFetch=window.fetch,claimReadWaiters=[];
@@ -45,6 +52,10 @@ window.fetch=async (url,options)=>{
    sm.receipts[receiptKey]={rewarded,scrap:rewarded?v.helpScrap:0,targetScrap:25,reason,text:'检修了电站'};
    return new Response(JSON.stringify(sm.receipts[receiptKey]));
  }
+  if(url==='/api/ark-world'){
+   (sm.industryReads??=[]).push(options?.method||'GET');
+   return new Response(JSON.stringify({...sm.industry,serverTime:clock}),{status:sm.industryStatus||200});
+  }
   if(url==='/api/shelter/caravan'){
    if(options?.method!=='POST')return new Response(JSON.stringify(sm.caravan));
    const body=JSON.parse(options.body);sm.calls.push({type:'caravan',...body});
@@ -53,6 +64,9 @@ window.fetch=async (url,options)=>{
    const offer=sm.caravan.offers.find(o=>o.slot===body.slot);
    if(!offer||offer.delivered)throw Error('重复交付');
    offer.delivered=true;sm.view.state.resources.scrap-=offer.scrap;sm.view.state.resources.parts-=offer.parts;
+   if(body.rewardMode==='supplies'){
+     sm.view.state.resources.scrap+=Math.floor(offer.scrap/5);sm.view.state.resources.parts+=Math.floor(offer.parts/5);
+   }
    sm.view.state.daily.counters.caravan++;sm.receipts[receiptKey]={tokens:offer.reward,...(sm.caravanFallback?{fallback:sm.caravanFallback}:{})};
    return new Response(JSON.stringify(sm.receipts[receiptKey]));
   }
@@ -66,7 +80,7 @@ window.fetch=async (url,options)=>{
    const envelope=JSON.parse(options.body),a={...envelope.action,idempotencyKey:envelope.idempotencyKey};sm.calls.push(a);
    if(a.type==='assign')(sm.assignmentOrigins??=[]).push({...a,from:sm.view.state.residents.find(p=>p.id===a.residentId)?.roomId});
    if(sm.receipts[envelope.idempotencyKey])return new Response(JSON.stringify(sm.receipts[envelope.idempotencyKey]));
-   if(sm.mode==='unknown'||sm.xpUnknown&&a.type==='use_dismissal_xp'||sm.assignUnknown&&a.type==='assign'||sm.equipUnknown&&a.type==='equip'||sm.inspectionUnknown&&a.type==='safety_inspection')return new Promise(()=>{});
+   if(sm.mode==='unknown'||sm.recallUnknown&&a.type==='explore_recall'||sm.xpUnknown&&a.type==='use_dismissal_xp'||sm.assignUnknown&&a.type==='assign'||sm.equipUnknown&&a.type==='equip'||sm.inspectionUnknown&&a.type==='safety_inspection')return new Promise(()=>{});
    if(sm.mode==='error'||sm.mode==='partial'&&a.type==='claim_season'&&a.tier>1)return new Response('{}',{status:503});
    settleShelterResources();const s=sm.view.state;
    if(a.type==='collect_all'||a.type==='collect'){
@@ -74,7 +88,8 @@ window.fetch=async (url,options)=>{
        const result=shelterResources.collect(sm.view,a.type==='collect_all'?null:a.roomId);
        Object.assign(s,result.view.state);sm.resourceLedger??=[];sm.resourceLedger.push(result.ledger);
      }else{
-     const types={scrap:['scrap',30],power:['power',30],diner:['food',25],water:['water',25],medbay:['stimpak',2],workshop:['parts',3]};
+     const types={scrap:['scrap',30],power:['power',30],diner:['food',25],water:['water',25],medbay:['stimpak',2],workshop:['parts',3],
+       smelter:['parts',4],hydroponics:['food',30],fusion_reactor:['power',60]};
      for(const room of s.rooms.filter(r=>a.type==='collect_all'||r.id===a.roomId)){
        const def=types[room.type];if(!def)continue;
        const batch=def[1]*room.width*[0,1,1.5,2.1][room.level],amount=Math.floor(room.stored/batch+1e-9)*batch;
@@ -138,17 +153,19 @@ window.fetch=async (url,options)=>{
      for(const other of s.residents)if(other[a.slot+'Id']===item.id)other[a.slot+'Id']=null;
      p[a.slot+'Id']=item.id;
    } else if(a.type==='build'){
-     const base={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,radio:800,armory:600,tailor:600}[a.room];
+     const base=fixtureRoomPrices[a.room];
      if(!base||(a.room==='training'?!['str','per','end','cha','int','agi','lck'].includes(a.trainStat):a.trainStat!==null)||s.rooms.some(r=>r.floor===a.floor&&r.col<=a.col&&r.col+r.width>a.col))throw Error('错误建造');
      const cost=Math.ceil(base*(1+.2*s.rooms.filter(r=>r.type===a.room).reduce((n,r)=>n+r.width,0)));
      if(s.resources.scrap<cost)throw Error('建造资金不足');s.resources.scrap-=cost;
-     s.rooms.push({id:Math.max(...s.rooms.map(r=>r.id))+1,type:a.room,trainStat:a.trainStat,floor:a.floor,col:a.col,width:1,level:1,stored:0,builtAt:clock+600000,upgradeAt:null,incident:null,unpowered:false});
+     const merge=sm.mergeStorage&&a.room==='storage'&&s.rooms.find(room=>room.type==='storage'&&room.floor===a.floor&&room.col+room.width===a.col&&room.level===1&&!room.separate);
+     if(merge)merge.width++;
+     else s.rooms.push({id:Math.max(...s.rooms.map(r=>r.id))+1,type:a.room,trainStat:a.trainStat,floor:a.floor,col:a.col,width:1,level:1,stored:0,builtAt:clock+(s.builderHired?480000:600000),upgradeAt:null,incident:null,unpowered:false});
    } else if(a.type==='upgrade'){
-     const r=s.rooms.find(r=>r.id===a.roomId),base={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,armory:600,tailor:600}[r?.type];
+     const r=s.rooms.find(r=>r.id===a.roomId),base=fixtureRoomPrices[r?.type];
      if(!r||!base||r.level>=3||r.upgradeAt!==null)throw Error('错误升级');
      const scrap=Math.ceil(base*r.width*(r.level===1?2.5:6)),parts=r.level===1?0:15*r.width;
      if(s.resources.scrap<scrap||s.resources.parts<parts)throw Error('升级资金不足');
-     s.resources.scrap-=scrap;s.resources.parts-=parts;r.upgradeAt=clock+r.width*(r.level===1?1:3)*3600000;
+     s.resources.scrap-=scrap;s.resources.parts-=parts;r.upgradeAt=clock+r.width*(r.level===1?1:3)*3600000*(s.builderHired ? .8 : 1);
    } else if(a.type==='craft'){
      const r=s.rooms.find(r=>r.id===a.roomId);
      const scrap=80*(a.tier+1)**2,parts=4*a.tier;
@@ -214,7 +231,7 @@ window.fixtureConfirm=async(title,description)=>{
 };
 window.shelterAct=async a=>{
  if(sm.ui20261121&&a.type==='upgrade'){
-   const room=sm.view.state.rooms.find(room=>room.id===a.roomId),base={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,armory:600,tailor:600}[room.type];
+   const room=sm.view.state.rooms.find(room=>room.id===a.roomId),base=fixtureRoomPrices[room.type];
    const scrap=Math.ceil(base*room.width*(room.level===1?2.5:6)),parts=room.level===1?0:15*room.width;
    if(!await fixtureConfirm('确认升级房间？','将扣除 '+scrap.toLocaleString('en-US')+' 废料和 '+parts+' 零件，施工期间暂停生产。'))return false;
  }
@@ -240,12 +257,18 @@ window.shelterAct=async a=>{
      if(owner&&owner.id!==p.id&&!await fixtureConfirm('转交 '+residentName(owner)+' 的装备？','原持有者会卸下这件装备，当前居民换下的装备放入仓库。'))return false;
    }
  }
+ if(sm.constructionWrong&&['build','upgrade','craft'].includes(a.type))a={...a,roomId:999};
  if(sm.busy)throw Error('重复避难所请求');sm.busy=true;renderShelter();
  try{const r=await shelterTransport('/api/shelter/action',{method:'POST',body:JSON.stringify({action:a,idempotencyKey:crypto.randomUUID()})});return r.ok;}
  catch{return false;}finally{sm.busy=false;if(location.pathname==='/shelter')renderShelter();}
 };
 window.closeResident=()=>{document.querySelector('[data-staff-dialog]')?.remove();game.removeAttribute('inert');game.removeAttribute('aria-hidden');};
-const shelterLabels={door:'大门',power:'发电站',diner:'餐厅',water:'净水站',scrap:'废料回收站',quarters:'宿舍',storage:'仓库',medbay:'医务室',workshop:'工坊',training:'训练室',radio:'电台',armory:'武器工坊',tailor:'服装工坊'};
+const fixtureRoomPrices={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,radio:800,armory:600,tailor:600,
+  freight_hub:550,battery_bank:500,smelter:700,cooling_tower:650,hydroponics:750,air_scrubber:800,radar_station:650,
+  fusion_reactor:1100,munitions_plant:950,mod_bench:900,drone_bay:1000,surface_turret:950,awakening_pod:1500};
+const shelterLabels={door:'大门',power:'发电站',diner:'餐厅',water:'净水站',scrap:'废料回收站',quarters:'宿舍',storage:'仓库',medbay:'医务室',workshop:'工坊',training:'训练室',radio:'电台',armory:'武器工坊',tailor:'服装工坊',
+  freight_hub:'跨界货运站',battery_bank:'蓄电阵列',smelter:'精密冶炼炉',cooling_tower:'地热冷却塔',hydroponics:'水培温室',air_scrubber:'空气净化穹顶',
+  radar_station:'深空雷达站',fusion_reactor:'核聚变堆',munitions_plant:'弹药与军械厂',mod_bench:'装备改装台',drone_bay:'无人机港',surface_turret:'地表哨塔',awakening_pod:'基因觉醒舱'};
 window.openConstruction=(kind,target)=>{
  const s=sm.view.state,r=kind==='upgrade'?s.rooms.find(r=>r.id===target):null;
  const d=document.createElement('div');d.setAttribute('role',kind==='dig'?'alertdialog':'dialog');d.dataset.constructionDialog=kind;
@@ -253,11 +276,12 @@ window.openConstruction=(kind,target)=>{
  const title=kind==='build'?'在第 '+target.floor+' 层建造':kind==='dig'?(sm.ui20261109?'往下挖第 ':'向下挖到第 ')+(s.depth+1)+' 层？':shelterLabels[r.type]+training+(r.width>1?' ×'+r.width:'')+' · '+r.level+' 级';
  d.innerHTML='<h2>'+title+'</h2><button aria-label="关闭">关闭</button>';
  const close=()=>{d.remove();game.removeAttribute('inert');game.removeAttribute('aria-hidden');};d.querySelector('button').onclick=close;
- const actionButton=(root,text,action)=>{const b=document.createElement('button');b.textContent=text;b.onclick=async()=>{if(await shelterAct(sm.constructionWrong?{...action,roomId:999}:action))close();};root.append(b);};
+ const actionButton=(root,text,action)=>{const b=document.createElement('button');b.textContent=text;b.onclick=async()=>{if(await shelterAct(action))close();};root.append(b);};
  if(kind==='build'){
    const ul=document.createElement('ul');d.append(ul);
-   for(const [type,base] of Object.entries({power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,radio:800,armory:600,tailor:600})){
+   for(const [type,base] of Object.entries(fixtureRoomPrices)){
      const row=document.createElement('li');row.innerHTML='<p>'+shelterLabels[type]+'</p>';ul.append(row);
+     if(sm.mergeStorage&&type==='storage')row.firstChild.append(' 会和左边合并');
      const cost=Math.ceil(base*(1+.2*s.rooms.filter(r=>r.type===type).reduce((n,r)=>n+r.width,0)));
      const action={type:'build',room:type,...target,trainStat:type==='training'?'str':null};
      if(type==='training'){
@@ -267,13 +291,15 @@ window.openConstruction=(kind,target)=>{
          b.onclick=()=>{action.trainStat=stat;for(const child of group.children)child.setAttribute('aria-checked',String(child===b));};
        }
      }
-     actionButton(row,(cost+(sm.wrongConstructionPrice||0))+' 废料',action);
+     actionButton(row,(cost+(sm.wrongConstructionPrice||0)).toLocaleString('en-US')+' 废料',action);
    }
  }else if(kind==='upgrade'){
    if(r.incident&&!sm.hideRescue){const rescue=document.createElement('button');rescue.textContent='一键救援（最多 3 人）';rescue.onclick=()=>shelterAct({type:'rescue_incident',roomId:r.id});d.append(rescue);}
    if(['armory','tailor'].includes(r.type)&&!r.craft)for(let tier=0;tier<=Math.min(6,r.level*2);tier++)actionButton(d,tier+' 档 · '+(80*(tier+1)**2).toLocaleString('en-US')+' 废料'+(tier?(sm.ui20261208?' · ':' ')+4*tier+' 零件':'')+(sm.ui20261208?' · 约 31分3秒':''),{type:'craft',roomId:r.id,tier});
-   const base={power:100,diner:100,water:100,scrap:80,quarters:120,storage:80,medbay:300,workshop:500,training:400,armory:600,tailor:600}[r.type],parts=r.level===1?0:15*r.width;
-   actionButton(d,'升到 '+(r.level+1)+' 级 · '+(Math.ceil(base*r.width*(r.level===1?2.5:6))+(sm.wrongConstructionPrice||0))+' 废料'+(parts?' '+parts+' 零件':'')+' · 1小时0分',{type:'upgrade',roomId:r.id});
+   const base=fixtureRoomPrices[r.type],parts=r.level===1?0:15*r.width;
+   const management=sm.collapsedManagement?document.createElement('details'):d;
+   if(management!==d){management.innerHTML='<summary>管理</summary>';d.append(management);}
+   actionButton(management,'升到 '+(r.level+1)+' 级 · '+(Math.ceil(base*r.width*(r.level===1?2.5:6))+(sm.wrongConstructionPrice||0)).toLocaleString('en-US')+' 废料'+(parts?' '+parts+' 零件':'')+' · 1小时0分',{type:'upgrade',roomId:r.id});
  }else{
    const cost=Math.ceil(120*(s.depth+1)**1.4),p=document.createElement(sm.ui20261109?'div':'p');
    p.dataset.constructionDescription='';p.textContent='花 '+cost.toLocaleString('en-US')+' 废料，把电梯井延伸一层。';d.append(p);
@@ -354,7 +380,7 @@ window.renderShelter=()=>{
      const room=document.createElement('div');room.dataset.room=r.id;room.setAttribute('role','button');room.setAttribute('aria-label','废料回收站 可收取 1 批');
      if(r.incident)room.append(shelterLabels[r.type]||'房间');
      if(shelterLabels[r.type])room.onclick=e=>{if(!e.target.closest('button'))openConstruction('upgrade',r.id);};
-     const label={scrap:'废料',power:'电力',diner:'食物',water:'净水',medbay:'治疗针',workshop:'零件'}[r.type];
+     const label={scrap:'废料',power:'电力',diner:'食物',water:'净水',medbay:'治疗针',workshop:'零件',smelter:'零件',hydroponics:'食物',fusion_reactor:'电力'}[r.type];
      if(label&&r.stored>0){const b=button(room,'◆',{type:'collect',roomId:r.id});b.setAttribute('aria-label','收取'+label);}content.append(room);
    }
    const build=button(content,'建造',{type:'建造'});build.onclick=()=>{sm.buildMode=!sm.buildMode;renderShelter();};
@@ -459,12 +485,24 @@ window.renderShelter=()=>{
    button(content,'解锁通行证',{type:'buy_season_premium'});button(content,'领取通行证档（1）',{type:'claim_season',tier:1,premium:true});
  } else if(sm.tab==='商队'){
    const root=document.createElement('section');root.innerHTML='<h2>今日商队</h2><ul></ul>';
+   if(sm.supplyMode){
+     const field=document.createElement('fieldset');field.innerHTML='<legend>本次订单奖励</legend>';
+     for(const mode of ['supplies','tokens']){
+       const label=document.createElement('label'),input=document.createElement('input');
+       input.type='radio';input.name='caravan-reward';input.checked=sm.supplyMode===mode;
+       label.append(input,mode==='supplies'?'装备/补给':'代币（不足时补给）');field.append(label);
+     }
+     root.insertBefore(field,root.lastChild);
+   }
    for(const offer of sm.caravan.offers){
      const li=document.createElement('li');li.textContent='★ 交付 '+offer.scrap+' 废料'+(offer.parts?' + '+offer.parts+' 零件':'')+' 报酬最多 '+offer.reward+' 代币';
+     if(sm.supplyMode&&offer.supplies)li.textContent='★'.repeat(offer.difficulty)+' 交付 '+offer.scrap.toLocaleString('en-US')+' 废料 + '+offer.parts+' 零件返还 '+
+       Math.floor(offer.scrap/5)+' 废料、'+Math.floor(offer.parts/5)+' 零件 + 1 件至少 '+offer.supplies.itemTier+' 档装备 + '+(sm.displaySoda??offer.supplies.boundSoda)+' 瓶绑定汽水。不支付代币。';
      const b=document.createElement('button');b.textContent=offer.delivered?'已交付':'交付';b.disabled=offer.delivered;li.append(b);root.lastChild.append(li);
      b.onclick=async()=>{sm.beforeCaravan?.();
        if(sm.delayCaravanSend)await new Promise(resolve=>{sm.releaseCaravanSend=resolve;});
-       const send=()=>fetch('/api/shelter/caravan',{method:'POST',body:JSON.stringify({slot:offer.slot,idempotencyKey:crypto.randomUUID()})});
+       const send=()=>fetch('/api/shelter/caravan',{method:'POST',body:JSON.stringify({slot:offer.slot,idempotencyKey:crypto.randomUUID(),
+         ...(sm.supplyMode?{rewardMode:sm.requestMode??sm.supplyMode}:{})})});
        const requests=[send()];if(sm.caravanDuplicate)requests.push(send());
        await Promise.allSettled(requests);renderShelter();};
    }content.append(root);

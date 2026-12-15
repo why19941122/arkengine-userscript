@@ -14,7 +14,7 @@ function setup(v=populationGrowthView()){
   const context={structuredClone,objectState:x=>x!==null&&typeof x==='object'&&!Array.isArray(x),
     shelterResources:{power:'电力',food:'食物',water:'净水',scrap:'废料',parts:'零件',stimpak:'治疗针'},
     shelterStaffMode:'population',shelterStaffHold:'',shelterOptimize:false,shelterGear:false,shelterPopulationTarget:30,shelterLevelTarget:6,
-    shelterConstruction:{build:true,upgrade:true,dig:true,scrapLimit:10000,partsLimit:100,scrapReserve:0,partsReserve:0},
+    shelterConstruction:{build:true,upgrade:true,dig:false,budgetMode:'daily',scrapLimit:10000,partsLimit:100,scrapReserve:0,partsReserve:0},
     shelterState:{campaign:{roles:[],trips:[],attempts:[],heals:[],trainingRest:[]}},shelterPending:null,shelterRead:null,shelterCaravanNote:'',
     shelterConstructionNote:'',shelterStaffNote:'',shelterPopulationNote:'',shelterSocialNote:'',Date,
     crypto:{randomUUID:()=>String(v.serverTime)},log:{add:()=>{}},workshopAutomatic:()=>true};
@@ -97,10 +97,12 @@ function restingJobsSetup(){
 }
 
 test('休息就业：满层时健康闲置成人也需新岗位，旧站升级不能替代扩层',()=>{
-  const {v,plan}=restingJobsSetup(),before=JSON.stringify(v),{p}=plan();
-  assert.equal(p.next.project?.kind,'dig',JSON.stringify(p.next));
-  assert.equal(p.next.project.purpose.type,'scrap');assert.ok(p.next.project.employment);
-  assert.equal(p.next.status,'ready');assert.equal(JSON.stringify(v),before);
+  const {v,plan,context}=restingJobsSetup(),before=JSON.stringify(v),{p}=plan();
+  const expansion=p.candidates.find(project=>project.kind==='dig'&&project.employment);
+  assert.equal(expansion.purpose.type,'scrap');assert.equal(p.candidates[0],expansion);
+  context.shelterConstruction.dig=true;
+  const {next}=plan().p;assert.equal(next.project.kind,'dig');assert.equal(next.project.floor,expansion.floor);
+  assert.equal(next.status,'ready');assert.equal(JSON.stringify(v),before);
 });
 
 test('休息就业：人员管理关闭、暂停、受伤、姓名缺失或已有工程预留时不提高岗位建设优先级',()=>{
@@ -124,9 +126,15 @@ test('休息就业：人员管理关闭、暂停、受伤、姓名缺失或已�
   }
 });
 
+function prepareParents(view,ids){
+  for(const person of view.state.residents.filter(person=>ids.includes(person.id)))
+    for(const stat of Object.keys(person.stats))person.stats[stat]=Math.max(10,person.stats[stat]);
+}
 function familySetup(){
   const scene=setup(familyGrowthView());scene.context.shelterOptimize=true;
   scene.context.shelterState.families=[{a:6,b:7,room:5}];
+  scene.context.shelterCampaign.parentPreparation=false;
+  prepareParents(scene.v,[6,7]);
   scene.context.Date=class extends Date{static now(){return scene.v.serverTime;}};
   return scene;
 }
@@ -145,7 +153,8 @@ function familyTrainingSeatSetup(){
 test('家庭训练预留：取消长期占位后复用现有空岗接替父母，无需额外建房',()=>{
   const {v,context,plan,api}=familyTrainingSeatSetup(),before=JSON.stringify([v,context.shelterState]),{c,p}=plan();
   assert.equal(c.trainingDestinations.length,0);
-  assert.equal(c.populationFamilySupply,null);assert.equal(p.next.project,undefined);
+  assert.equal(c.populationFamilySupply,null);assert.ok(!p.candidates.some(project=>project.type==='water'));
+  assert.equal(p.next.project?.kind,'upgrade');assert.equal(p.next.project.type,'diner');
   const staff=api.staff(api.model(v));assert.equal(staff?.room,108,'use the real vacancy before construction');
   assert.ok(v.state.residents.filter(p=>[11,12].includes(p.id)).every(p=>p.roomId===8&&p.training===.5));
   assert.equal(JSON.stringify([v,context.shelterState]),before,'preview does not start a swap or change training');
@@ -229,7 +238,9 @@ test('家庭扩产并行：同类水站施工、名额用满、供给不足或�
 test('家庭扩产：可接替的其他原家庭或成年子女优先，不替困难家庭提前消费',()=>{
   for(const kind of ['family','adultChild']){
     const {v,context,plan}=familySetup();
-    if(kind==='family')context.shelterState.families.push({a:9,b:10,room:6});
+    if(kind==='family'){
+      prepareParents(v,[9,10]);context.shelterState.families.push({a:9,b:10,room:6});
+    }
     else {
       // 两名父母都在一格1级水站时，任一人腾位就断供；必须有真实的安全交接余量。
       v.state.rooms.find(r=>r.id===3).level=2;
@@ -375,10 +386,11 @@ test('人口扩产：已预约满床且供给就绪时，必要扩容先于旧�
   for(const p of v.state.residents)if([2,3].includes(p.roomId)){p.stats.agi=12;p.stats.per=12;}
   v.state.resources.scrap=2200;v.state.resources.parts=0;
   context.shelterState.campaign.materials={vaultNo:77,id:4,type:'scrap',level:3,targetLevel:6,finalTarget:6};
-  const before=JSON.stringify(context.shelterState),{p}=plan();
+  const before=structuredClone(context.shelterState.campaign),stock=structuredClone(v.state.resources),{p}=plan();
   assert.equal(p.next.project?.type,'quarters',JSON.stringify(p.next));
   assert.equal(p.next.status,'ready');assert.ok(p.next.project.priority<25);
-  assert.equal(JSON.stringify(context.shelterState),before,'priority change does not erase the old material record or spend money');
+  assert.deepEqual(context.shelterState.campaign,before);assert.deepEqual(v.state.resources,stock);
+  assert.deepEqual(Array.from(context.shelterState.families,family=>[family.a,family.b]),[[17,18],[19,20]]);
 });
 
 test('人口扩产：生产模式及已到人口目标不额外预留，已有预约仅再准备一个可执行名额',()=>{

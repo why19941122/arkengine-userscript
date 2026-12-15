@@ -18,8 +18,16 @@ export async function shelterConstructionTests({t,setupShelter,reloadShelter,eva
     for(let i=9;i<=16;i++)s.residents.push({...structuredClone(s.residents[0]),id:i,name:'儿童'+i,roomId:5,adultAt:clock+3600000});
     s.residents.filter(p=>p.adultAt===0).forEach(p=>{p.stats.agi=20;p.stats.per=20;p.stats.str=20;});`;
   const digLogs=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`;
-  await t.test('v170下挖：有空楼层且无人闲置仍按库存开工，完工后接续下一层',async()=>{
-    await setupShelter(scene+config({build:false,upgrade:false,scrapLimit:1,scrapReserve:999999})+`
+  await t.test('大世界下挖：旧布局不能越过手动保留量或工业投料',async()=>{
+    for(const options of [{scrapReserve:999999},{scrapReserve:100,steelTarget:5}]){
+      await setupShelter(scene+config({build:false,upgrade:false,scrapLimit:1,...options})+`
+        sm.ui20261109=true;s.resources.scrap=2500;`);
+      await drive(done,'old layout respects reserved stock');
+      assert.deepEqual(await evaluate(calls),[]);assert.equal(await evaluate('sm.view.state.resources.scrap'),2500);
+    }
+  });
+  await t.test('大世界下挖：扣完预留仍够时不受日额度和空岗限制，完工后接续下一层',async()=>{
+    await setupShelter(scene+config({build:false,upgrade:false,scrapLimit:1,scrapReserve:100,steelTarget:1})+`
       sm.ui20261109=true;s.resources.scrap=2500;`);
     await drive(`sm.calls.filter(c=>c.type==='dig').length===1&&!${pending}`,'dig with vacant floors and no free resident');
     const firstCost=Math.ceil(120*4**1.4),secondCost=Math.ceil(120*5**1.4);
@@ -160,9 +168,9 @@ export async function shelterConstructionTests({t,setupShelter,reloadShelter,eva
     assert.equal(await evaluate(`${state}.caravan.pending.cost.scrap`),600);
   });
   await t.test('实际库存预算浏览器：自定义日限额和临开工改回限额仍阻止发送',async()=>{
-    await setupShelter(digScene+config({budgetMode:'daily',scrapLimit:10000,partsLimit:100})+spent);
+    await setupShelter(currentUpgrade+config({budgetMode:'daily',scrapLimit:10000,partsLimit:100})+spent);
     await drive(done,'explicit daily budget remains');assert.deepEqual(await evaluate(calls),[]);
-    await setupShelter(digScene+stockBudget+spent);
+    await setupShelter(currentUpgrade+stockBudget+spent);
     await drive(`!!document.querySelector('[data-construction-dialog]')`,'actual-stock quote before policy change');
     await evaluate(`const c=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));c.budgetMode='daily';
       localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(c));`);
@@ -177,7 +185,7 @@ export async function shelterConstructionTests({t,setupShelter,reloadShelter,eva
     for(const stock of [true,false]){
       await evaluate(`${panel}.getElementById('shelter-stock-budget').checked=${stock};${panel}.getElementById('shelter-development-save').click();`);
       assert.deepEqual(await evaluate(saved),{build:true,upgrade:true,dig:true,budgetMode:stock?'stock':'daily',
-        scrapLimit:5000,partsLimit:50,scrapReserve:200,partsReserve:5});
+        scrapLimit:5000,partsLimit:50,scrapReserve:200,partsReserve:5,worldGrowth:true,worldStaff:true,worldClaims:true});
       await reloadShelter();
       assert.equal(await evaluate(`${panel}.getElementById('shelter-stock-budget').checked`),stock);
       assert.equal(await evaluate(`${saved}.budgetMode`),stock?'stock':'daily');
@@ -227,9 +235,18 @@ export async function shelterConstructionTests({t,setupShelter,reloadShelter,eva
   await t.test('下挖弹窗更新：确认前余额下降或人工接手，不发送下挖',async()=>{
     for(const manual of [false,true]){
       await setupShelter(digScene);await drive(`!!document.querySelector('[data-construction-dialog]')`,'dig before cancellation');
-      if(manual)await trustedStaffKey();else await evaluate('sm.view.state.resources.scrap=0;');
-      await pulse(manual?61000:1000);await drive(done,'dig cancelled before submission');
-      assert.deepEqual(await evaluate(calls),[]);assert.equal(await evaluate(pending),null);
+      if(manual){
+        await evaluate(`document.querySelector('[data-construction-dialog] button').focus()`);
+        await trustedStaffKey();
+      }else await evaluate('sm.view.state.resources.scrap=0;');
+      await pulse(manual?61000:1000);
+      if(manual){
+        assert.ok(await evaluate(`!!document.querySelector('[data-construction-dialog]')`));
+        assert.deepEqual(await evaluate(calls),[]);
+        await evaluate(`[...document.querySelectorAll('[data-construction-dialog] button')].find(button=>button.textContent==='取消').click()`);
+      }
+      await drive(done,'dig cancelled before submission');
+      assert.deepEqual(await evaluate(calls),[],manual?'人工接手':'余额不足');assert.equal(await evaluate(pending),null);
     }
   });
   await t.test('下挖弹窗更新：延后渲染的新标题仍绑定本轮，确认后不重复消费',async()=>{
@@ -336,7 +353,7 @@ export async function shelterConstructionTests({t,setupShelter,reloadShelter,eva
     assert.equal(await evaluate(`${state}.constructionLedger[0].scrap`),96);
   });
   await t.test('自动建设：无可用空间且人口扩容确有需要才下挖，确认Promise绑定一次消费',async()=>{
-    await setupShelter(digScene);
+    await setupShelter(digScene+`localStorage.setItem('arkengine:auto-shelter:diagnostics:v1','true');`);
     await drive(done,'dig capacity expansion');const list=await evaluate(calls);assert.equal(list.length,1,JSON.stringify(await evaluate(`({state:${state},pending:${pending}})`)));assert.equal(list[0].type,'dig');
     assert.equal(await evaluate(`${pending}`),null);assert.equal(await evaluate(`${state}.constructionLedger[0].scrap`),Math.ceil(120*2**1.4));
     const events=await evaluate(digLogs),request=events.find(e=>e.type==='shelter-dig-request');
@@ -353,7 +370,7 @@ export async function shelterConstructionTests({t,setupShelter,reloadShelter,eva
     assert.ok(!JSON.stringify({timing,request}).includes(list[0].idempotencyKey));
   });
   await t.test('下挖时点浏览器：原回执跨刷新保留，后续期限和完工读取独立记录且不重复消费',async()=>{
-    await setupShelter(digScene+`const originalData=shelterData;window.shelterData=()=>{
+    await setupShelter(digScene+`localStorage.setItem('arkengine:auto-shelter:diagnostics:v1','true');const originalData=shelterData;window.shelterData=()=>{
       const data=originalData();if(sm.calls.at(-1)?.type==='dig'&&!sm.digOriginal){
         sm.digOriginal={serverAt:data.serverTime,doneAt:data.state.digging.doneAt};
         sm.snapshotAt=data.serverTime+600000;s.digging.doneAt-=900000;sm.deferRead=true;
@@ -377,11 +394,13 @@ export async function shelterConstructionTests({t,setupShelter,reloadShelter,eva
     // 用明确的完工状态验证后续观察，不靠占位工期推进真实规则。
     await pulse(1000);
     await evaluate(`sm.view.state.depth=2;sm.view.state.digging=null;sm.snapshotAt+=3600000;sm.view.state.lastSettledAt=sm.snapshotAt;
+      clock=Math.max(clock,${state}.nextAt);
       ${config({build:false,upgrade:false,dig:false})}
       history.replaceState({},'','/shelter'+${JSON.stringify(search)});renderShelter();`);
     await reloadShelter();await drive(done,'observe completed dig');events=await evaluate(digLogs);
     const latest=events.filter(e=>e.type==='shelter-check').at(-1).data.digObservation;
     assert.ok(latest,JSON.stringify(events.filter(e=>e.type==='shelter-check').slice(-3)));
+    assert.equal(latest.serverAt,await evaluate('sm.snapshotAt'));
     assert.equal(latest.status,'idle');assert.equal(latest.depth,2);assert.equal(latest.digging,null);
     assert.equal(events.filter(e=>e.type==='shelter-confirmed'&&e.data.kind==='dig').length,1);
     assert.equal((await evaluate(calls)).length,1);assert.equal(await evaluate(`${state}.constructionLedger.length`),1);

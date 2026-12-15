@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ark Engine 自动奇遇、秘境、远征与农场
 // @namespace    local.arkengine.auto-encounter
-// @version      1.17.196
+// @version      1.19.1
 // @updateURL    https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.meta.js
 // @downloadURL  https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js
 // @description  单页挂机：奇遇、秘境、远征、农场、避难所与股市按预约统一调度，保留原请求与七日本地日志。
@@ -33,6 +33,13 @@
     try { return localStorage.getItem(key) === 'false'; }
     catch { return false; } // 站点存储暂时不可读时继续遵守本页已有的开关。
   };
+  function sharedEnabledAfterEvent(event,current) {
+    try {
+      const saved=localStorage.getItem(event.key);
+      if(saved!==null)return saved==='true';
+    } catch {}
+    return current&&event.newValue!=='false';
+  }
   const accountListeners = [];
   let memoryAccountStop = '';
   const accountStopReason = () => {
@@ -63,10 +70,10 @@
   });
   let animationSaved = false;
   let animationDescriptor;
-  function syncDialogAnimations() {
+  function syncDialogAnimations(allowed=true) {
     let wanted = false;
     try {
-      wanted = /^\/(?:activities\/expedition|farm|shelter|stock|cultivate(?:\/dungeon)?)\/?$/.test(location.pathname) &&
+      wanted = allowed && /^\/(?:activities\/expedition|farm|shelter|stock|cultivate(?:\/dungeon)?)\/?$/.test(location.pathname) &&
         localStorage.getItem('arkengine:auto-expedition:enabled:v1') !== 'false';
       wanted &&= !accountStopReason();
       if (wanted && !animationSaved) {
@@ -475,8 +482,8 @@
       observeSessionPage();
       for (const item of wakeups) {
         const current = item.onPage();
+        if(current&&mutation)item.beforeMutation();
         if ((current && item.enabled() && (mutation || deadline || Date.now()-item.lastAt>=item.cadence())) || item.wasOnPage !== current) {
-          if (mutation) item.beforeMutation();
           item.lastAt=Date.now();
           item.schedule();
         }
@@ -1011,15 +1018,39 @@
       }
       return null;
     }
-    function sellPlan(m,s,owned,now) {
+    function stalledQuote(stock,position,lot,now) {
+      if(!stock||stock.stale!==true||stock.suspended||stock.modelName!==lot.modelName||lot.manual||
+          !position||position.shares!==lot.shares||position.costBasisTokens!==lot.cost)return null;
+      const previous=lot.stalled,unlock=position.holdUntil??null;
+      const sameQuote=previous&&previous.price===stock.priceCents&&previous.unlock===unlock&&
+        previous.since<=previous.at&&previous.at<=now&&now-previous.at<=6*3600000;
+      return {price:stock.priceCents,unlock,since:sameQuote?previous.since:now,at:now};
+    }
+    function stalledAllowance(m,ledger,config) {
+      if(!config?.trade||config.observeOnly||!positive(config.stalledLossLimit)||ledger.stalledLossUnknown||
+          ledger.userId!==m.view.userId||ledger.pending||ledger.hold||ledger.entries.some(entry=>entry.result==='reserved'))return 0;
+      return Math.max(0,config.stalledLossLimit-(ledger.stalledLossUsed??0));
+    }
+    function sellPlan(m,s,owned,now,allowance=0) {
       const o=owned[String(s.id)],p=m.view.positions.find(p=>sameStockId(p.stockId,s.id)),r=m.rules;
       if(!m.view.enabled || !o || o.manual || !p || p.shares!==o.shares || p.costBasisTokens!==o.cost || !o.cost ||
           s.suspended || p.holdUntil && time(p.holdUntil)>now)return null;
       const net=quote(s.priceCents,p.shares,r.sellFeePct,false),t=trend(m.view,s,now);
       if(net===null)return null;
       const stalledProfit=s.stale===true&&s.modelName===o.modelName&&net>o.cost&&net/o.cost<1.08;
-      if(!(stalledProfit || net/o.cost>=1.08 || net/o.cost<=.94 || t?.direction==='down'))return null;
+      const regular=stalledProfit||net/o.cost>=1.08||net/o.cost<=.94||t?.direction==='down';
+      if(!regular){
+        if(!positive(allowance)||net>=o.cost||net<=0||o.cost-net>allowance)return null;
+        const evidence=stalledQuote(s,p,o,now),day=86400000;
+        const heldSince=p.holdUntil?time(p.holdUntil):evidence?.since;
+        if(!evidence||!whole(heldSince)||now-evidence.since<day||now-heldSince<30*day)return null;
+      }
       const shares=saleSharesFor(s.priceCents,r.sellFeePct,Math.min(r.maxTradeTokens,r.reserveTokens),p.shares);
+      if(!regular){
+        if(shares!==p.shares)return {blocked:true,status:'liquidity',reason:'长期停滞旧仓额度不足以整仓退出，不拆单'};
+        return {action:'sell',stockId:s.id,modelName:s.modelName,shares,debit:0,exitPolicy:'stalled-loss',
+          estimatedLoss:o.cost-net,reason:`长期停滞旧仓整仓退出，扣费后预计亏损 ${o.cost-net}，剩余授权 ${allowance}`};
+      }
       if(stalledProfit&&shares!==p.shares)return {blocked:true,status:'liquidity',reason:`${s.modelName}停滞报价有净收益，但当前额度不足以整仓兑现，不拆单追微利`};
       if(shares<=0)return null;
       const proceeds=quote(s.priceCents,shares,r.sellFeePct,false);
@@ -1030,12 +1061,12 @@
         ...(stalledProfit?{exitPolicy:'stalled-profit'}:{}),
         reason:stalledProfit?'停滞旧仓可整仓兑现扣费后净收益':net/o.cost<=.94?'净亏损达到6%':t?.direction==='down'?'行情转弱':'净收益达到8%'};
     }
-    function exitPlans(m,ledger,now) {
-      const rows=[];
+    function exitPlans(m,ledger,now,config) {
+      const rows=[],allowance=stalledAllowance(m,ledger,config);
       for(const s of m.view.stocks){
-        const choice=sellPlan(m,s,ledger.owned,now);if(!choice?.action)continue;
+        const choice=sellPlan(m,s,ledger.owned,now,allowance);if(!choice?.action)continue;
         const cost=ledger.owned[String(s.id)].cost,estimatedNet=quote(s.priceCents,ledger.owned[String(s.id)].shares,m.rules.sellFeePct,false);
-        const priority=estimatedNet/cost<=.94?0:trend(m.view,s,now)?.direction==='down'?1:2;
+        const priority=estimatedNet/cost<=.94?0:trend(m.view,s,now)?.direction==='down'?1:choice.exitPolicy==='stalled-loss'?3:2;
         rows.push({choice,priority,netReturnPct:(estimatedNet-cost)/cost*100,estimatedNet,cost});
       }
       // Risk exits precede profit-taking; within each group the worst fee-adjusted return goes first.
@@ -1056,8 +1087,9 @@
       }
       return next;
     }
-    function positionReport(m,ledger,now) {
+    function positionReport(m,ledger,now,config) {
       if(!m)return [];
+      const allowance=stalledAllowance(m,ledger,config);
       return Object.entries(ledger.owned).filter(([,o])=>!o.manual&&o.shares>0).map(([id,o])=>{
         const p=m.view.positions.find(p=>String(p.stockId)===id),s=m.view.stocks.find(s=>String(s.id)===id);
         const row={stockId:id,modelName:o.modelName,shares:o.shares,cost:o.cost,estimatedNet:null,unrealized:null,
@@ -1071,13 +1103,19 @@
         if(!m.view.enabled)return result('closed','市场未开放');
         if(p.holdUntil&&time(p.holdUntil)>now)return result('locked','尚在持有期，到期后重新评估退出条件');
         if(!o.cost)return result('unconfirmed','原持仓成本为零，等待核对');
-        const sale=sellPlan(m,s,ledger.owned,now);
+        const sale=sellPlan(m,s,ledger.owned,now,allowance);
         if(sale?.blocked)return result(sale.status??'rounding',sale.reason);
         if(sale?.action){
           row.sellShares=sale.shares;row.estimatedSaleNet=quote(s.priceCents,sale.shares,m.rules.sellFeePct,false);
           return result('sell',`${sale.reason}，本次计划卖 ${sale.shares} 股${sale.shares<o.shares?'（按净到账额度分批，同额保留余股）':''}`);
         }
         const net=row.estimatedNet/o.cost,t=trend(m.view,s,now);
+        if(s.stale&&net>.94&&net<1&&config?.stalledLossLimit&&config.trade&&!config.observeOnly){
+          const evidence=stalledQuote(s,p,o,now),needed=o.cost-row.estimatedNet;
+          const due=evidence?Math.max(evidence.since+86400000,(p.holdUntil?time(p.holdUntil):evidence.since)+30*86400000):null;
+          return result('holding',allowance<needed?`长期停滞退出需要 ${needed} 代币限亏额度，可用 ${allowance}`:
+            due>now?`报价保持停滞时，约 ${Math.ceil((due-now)/3600000)} 小时后再评估限亏退出`:'长期停滞旧仓暂不满足整仓退出条件');
+        }
         return net>=1.08||net<=.94||t?.direction==='down'?result('liquidity','已触发退出条件，单笔额度、系统储备或金额范围暂不支持卖出'):
           result('holding',s.stale?`行情停滞，整仓净到账高于成本 ${o.cost} 才兑现盈利；降至 ${Number(BigInt(o.cost)*94n/100n)} 或以下触发6%止损`:
             '尚未触发净收益8%、净亏损6%或行情转弱的退出条件');
@@ -1087,7 +1125,7 @@
       if(!m.view.enabled||config.newBuy!==false||config.predict||!config.trade||config.observeOnly||ledger.userId!==m.view.userId||
           ledger.pending||ledger.hold||ledger.periodRequest||ledger.accountingWait||ledger.rejectionCooldownUntil>now||
           ledger.entries.some(entry=>entry.result==='reserved'||entry.action==='predict'&&entry.result==='success'&&!entry.settlement))return null;
-      const positions=positionReport(m,ledger,now);
+      const positions=positionReport(m,ledger,now,config);
       if(!positions.length){
         if(Object.keys(ledger.owned).length||m.view.positions.some(position=>position.shares>0))return null;
         return {signature:'empty',repeats:0,at:now,delay:3600000};
@@ -1205,7 +1243,7 @@
         const trade=choose(m,{...config,predict:false},ledger,now);if(trade)return trade;
       }
       // No averaging down or mixing with manual positions. Each model has at most one script lot.
-      if(config.trade){const sale=exitPlans(m,ledger,now)[0];if(sale)return sale.choice;}
+      if(config.trade){const sale=exitPlans(m,ledger,now,config)[0];if(sale)return sale.choice;}
       if(riskReason(m,config,ledger,now))return null;
       const history=stockHistory(v);
       const trends=v.stocks.map(s=>({s,t:trend(v,s,now,history)})).filter(x=>x.t).sort((a,b)=>Math.abs(b.t.change)-Math.abs(a.t.change)||String(a.s.id).localeCompare(String(b.s.id)));
@@ -1361,8 +1399,9 @@
       return {at:now,selected,market:marketSummary(m,now),riskReason:risk||null,
         policy:{trade:config.trade,predict:config.predict,newBuy:config.newBuy!==false,observeOnly:Boolean(config.observeOnly),autoBudget:Boolean(config.autoBudget),
           netEfficiency:Boolean(config.netEfficiency),buyFeePct:r.buyFeePct,sellFeePct:r.sellFeePct,buyThresholdPct:threshold,
-          quoteBufferPct:10,maxScriptPositions:3,saleCooldownMs:3600000,exitOrder:'stop-loss,weak-trend,take-profit; ascending net return'},
-        exitQueue:config.trade?exitPlans(m,ledger,now).map(({choice,priority,netReturnPct,estimatedNet,cost},i)=>
+          quoteBufferPct:10,maxScriptPositions:3,saleCooldownMs:3600000,exitOrder:'stop-loss,weak-trend,take-profit; ascending net return',
+          ...(config.stalledLossLimit?{stalledLossLimit:config.stalledLossLimit,stalledAllowance:stalledAllowance(m,ledger,config)}:{})},
+        exitQueue:config.trade?exitPlans(m,ledger,now,config).map(({choice,priority,netReturnPct,estimatedNet,cost},i)=>
           ({...choice,rank:i+1,priority,netReturnPct,estimatedNet,cost})):[],
         budget:{balance:m.balance,reserve:config.reserve,heldCost:held,website,riskExposure:finite(exposure),riskExposureKnown:Number.isFinite(exposure),
           spent24h:spent,predicted24h:predicted,stake:config.stake,predictionLimit:config.predictionLimit,
@@ -1385,6 +1424,7 @@
       const singleLimit=config.perStockLimit;
       config=funding(m,config);
       const a=p.choice;
+      if(a.exitPolicy==='stalled-loss')return '长期停滞限亏卖单回执未确认，保留原单，不自动重发';
       if(p.manualTouched)return '原交易期间持仓被手动操作，保留原请求供手动核对';
       if(!m.view.enabled)return '股市暂未开放，保留原请求等待恢复';
       if(a.action!=='predict') {
@@ -1476,10 +1516,10 @@
       const exposure=config.riskLimit==null?0:riskExposure(m,ledger),riskFree=config.riskLimit==null?Infinity:config.riskLimit-exposure;
       if(!Number.isFinite(exposure))return '总风险本金暂无法核对：持仓成本不完整，停止新增投入，等待成本更新';
       if(riskFree<=0)return '总风险本金已到上限（含持仓成本和未结算预测），停止新增投入';
-      const blocked=config.trade&&m.view.stocks.map(s=>sellPlan(m,s,ledger.owned,now)).find(s=>s?.blocked);
+      const blocked=config.trade&&m.view.stocks.map(s=>sellPlan(m,s,ledger.owned,now,stalledAllowance(m,ledger,config))).find(s=>s?.blocked);
       if(blocked)return blocked.reason;
       if(config.newBuy===false&&!config.predict){
-        const positions=positionReport(m,ledger,now);
+        const positions=positionReport(m,ledger,now,config);
         return '新买入等待扣费后对照验证；预测关闭；'+(positions.length?
           positions.map(p=>`${p.modelName}：${p.unrealized==null?'估值待核对':`扣费后浮动 ${p.unrealized}`}，${p.reason}`).join('；'):'暂无脚本管理的持仓');
       }
@@ -1621,7 +1661,7 @@
       if(!bet||bet.roundId!==a.roundId||bet.direction!==a.direction||bet.betTokens!==a.betTokens)return null;
       return {betId:bet.id,...(bet.settled===true&&whole(bet.payoutTokens)?{payout:bet.payoutTokens}:{})};
     }
-    return {whole,positive,id,sameStockId,time,quote,sharesFor,saleAmount,saleSharesFor,model,uniqueBet,trend,marketSummary,entryTime,spend,websiteLimits,funding,accountBudget,account,accountRuntime,beginPeriod,historyTotals,performance,riskExposure,riskReason,sellPlan,exitPlans,unlockRecheck,positionReport,idleRecheck,observationParts,marketShape,choose,decisionDiagnostics,diagnosticParts,recoveryWait,waitReason,input,same,receipt,saleProceeds,saleReward,saleReceiptShape,incomeInput,incomeBefore,incomeProof};
+    return {whole,positive,id,sameStockId,time,quote,sharesFor,saleAmount,saleSharesFor,model,uniqueBet,trend,marketSummary,entryTime,spend,websiteLimits,funding,accountBudget,account,accountRuntime,beginPeriod,historyTotals,performance,riskExposure,riskReason,stalledQuote,sellPlan,exitPlans,unlockRecheck,positionReport,idleRecheck,observationParts,marketShape,choose,decisionDiagnostics,diagnosticParts,recoveryWait,waitReason,input,same,receipt,saleProceeds,saleReward,saleReceiptShape,incomeInput,incomeBefore,incomeProof};
   })();
   // STOCK_CORE_END
 
@@ -1739,12 +1779,19 @@
     }
     return result;
   }
-  const SCRIPT_VERSION = '1.17.196';
+  const SCRIPT_VERSION = '1.19.1';
   function setPanelProperty(element,key,value) {
     if(element[key]!==value)element[key]=value;
   }
   function setPanelText(element,text) {
     if(element.textContent!==text)element.textContent=text;
+  }
+  function renderWorldPreview(element,report) {
+    let text;
+    try { text=report(); }
+    catch { text='数据不完整，暂不估算。'; }
+    setPanelText(element,`大世界 · 只读估算 ${new Date().toLocaleTimeString('zh-CN')}\n${text}`);
+    return text;
   }
   function mountPanelControls(shadow,group) {
     const box=shadow.querySelector('.box'),title=box.querySelector('strong'),fullTitle=title.textContent;
@@ -1925,7 +1972,7 @@
       for(const r of d.readings){const x=r?.reading;
         if(!r||!Number.isSafeInteger(r.at)||r.at<previous||r.at<event.at||r.at-event.at>3600000||
           typeof r.observationId!=='string'||!r.observationId||ids.has(r.observationId)||!x||
-          !Number.isSafeInteger(x.generation)||x.generation<1||!['scan','pre-submit','reconcile'].includes(x.phase)||
+          !Number.isSafeInteger(x.generation)||x.generation<1||!['scan','background','pre-submit','reconcile'].includes(x.phase)||
           !['marketAt','balanceAt','freshnessAt'].every(k=>Number.isSafeInteger(x[k])&&x[k]>=0&&x[k]<=r.at)||
           x.freshnessAt!==Math.min(x.marketAt,x.balanceAt))throw Error('Invalid packed reading metadata');
         previous=r.at;ids.add(r.observationId);
@@ -2292,7 +2339,7 @@
   }
   const logStore = createLogStore();
 
-  let logSummaryHint=null,logSummaryDay=null;
+  let logSummaryHint=null,logIncomeDetails=null,logSummaryDay=null;
   function logIncomeText(groups,day) {
     const totals=name=>groups[name]?.day===day?groups[name].totals:{};
     const expedition=totals('expedition'),cultivate=totals('cultivate');
@@ -2302,17 +2349,44 @@
     const pendingStock=['股市卖出待核对','股市卖出成本待核对','股市买入待核对'].some(key=>amount(expedition,key)>0);
     const otherTokens=amount(expedition,'代币')-amount(expedition,'股市返还')-amount(expedition,'避难所商队代币');
     return ['今日收益',
-      `避难所：汽水 ${format(amount(expedition,'避难所汽水'))}${amount(expedition,'汽水拍卖支出')?` · 拍卖支出 ${format(amount(expedition,'汽水拍卖支出'))} 代币`:''}`,
+      `避难所：汽水 ${format(amount(expedition,'避难所汽水'))}${amount(expedition,'汽水拍卖支出')?` · 拍卖支出 ${format(amount(expedition,'汽水拍卖支出'))} 代币`:''}${amount(expedition,'避难所金额待核对')?'（部分待核对）':''}`,
       `修仙：钻石 ${format(amount(cultivate,'钻石'))} · 代币 ${format(amount(cultivate,'代币'))}${amount(cultivate,'秘境金额待核对')?'（部分待核对）':''}`,
       `股市：已实现盈亏 ${stockNet>0?'+':''}${format(stockNet)} 代币${pendingStock?'（部分待核对）':''}`,
       `远征/农场：钻石 ${format(amount(expedition,'钻石'))} · 代币 ${format(otherTokens)}`,
       ...Object.values(groups).some(value=>value.failed)?['日志存储失败，统计可能不全；原记录保留。']:[]].join('\n');
   }
+  function logIncomeBreakdown(groups,day) {
+    const totals=name=>groups[name]?.day===day?groups[name].totals:null;
+    const expedition=totals('expedition'),cultivate=totals('cultivate');
+    const rows=[];
+    const line=(title,values,fields)=>{
+      const parts=[];
+      for(const [key,label] of fields){
+        const value=values?.[key];
+        if(Number.isFinite(value))parts.push(`${label} ${Number(value.toFixed(6))}`);
+      }
+      if(parts.length)rows.push(`${title}：${parts.join(' · ')}`);
+    };
+    line('避难所实收',expedition,['废料','零件','治疗针','电力','食物','净水','商队代币','商队装备'].map(key=>['避难所'+key,key]));
+    line('修仙实收',cultivate,[['修为','修为'],['灵力','灵力'],['秘境扫荡通关','扫荡通关']]);
+    line('代币来源（已含在摘要）',expedition,[['远征代币','远征及里程碑'],['农场卖出代币','农场手动卖出']]);
+    line('交易明细',expedition,[['股市已实现盈亏','股票已核对实现盈亏'],['股市预测净盈亏','预测结算净盈亏']]);
+    line('代币流动',expedition,[['股市买入支出','买入支出'],['股市卖出到账','卖出到账'],['股市下注支出','下注支出'],['股市返还','股市返还合计']]);
+    line('金额待核对（笔）',expedition,[['避难所金额待核对','避难所'],['股市买入待核对','买入'],['股市卖出待核对','卖出'],['股市卖出成本待核对','卖出成本']]);
+    line('金额待核对（笔）',cultivate,[['秘境金额待核对','秘境']]);
+    if(!rows.length)rows.push('暂无其他已记录明细。');
+    rows.push('按北京时间当日回执统计，不含预测产出。资源实收未扣消耗，代币返还含本金，均非净利润。');
+    return rows.join('\n');
+  }
   function renderLogIncome() {
     if(!logSummaryHint)return;
     logSummaryDay=Math.floor((Date.now()+8*3600000)/86400000);
-    setPanelText(logSummaryHint,logIncomeText(Object.fromEntries(
-      Object.entries(diagnosticLogs).map(([name,logger])=>[name,logger.summary()])),logDay()));
+    const groups=Object.fromEntries(Object.entries(diagnosticLogs).map(([name,logger])=>[name,logger.summary()])),day=logDay();
+    setPanelText(logSummaryHint,logIncomeText(groups,day));
+    setPanelText(logIncomeDetails,logIncomeBreakdown(groups,day));
+  }
+  function refreshIncomeDay() {
+    if(logSummaryDay!==Math.floor((Date.now()+8*3600000)/86400000))try{renderLogIncome();}catch{}
   }
   function createLog(group) {
     const pageId = crypto.randomUUID();
@@ -2380,7 +2454,8 @@
       let sampled = false;
       if (normalLog(event)) {
         const routine=routineLog(event);
-        const key = routine?JSON.stringify([type,event.detail,event.page,event.visibility,data.event,data.scope,data.state,data.enabled,data.ownsLock]):
+        const key = routine?JSON.stringify([type,event.detail,event.page,event.visibility,data.event,data.scope,data.state,data.enabled,data.ownsLock,
+          type==='expedition-blocked'?[data.missing,data.button?.visible,data.button?.disabled,data.button?.blockers]:null]):
           type === 'request-result' ? `${type}:${data.path}:${data.method}:${data.status}` :
           `${type}:${event.detail.replace(/\d+(?:\.\d+)?/g, '#')}`;
         const previous = samples.get(key);
@@ -2411,8 +2486,10 @@
       receiptWriteFailed = false;
       saveReceipt({ kind, at: Date.now(), before: receiptTexts(), changed: false, receiptId: crypto.randomUUID() });
     }
-    function receipts() {
-      if (!pending || receiptWriting || receiptWriteFailed) return;
+    function receipts(expectedKind) {
+      if (!pending || receiptWriting || receiptWriteFailed || expectedKind&&expectedKind!==pending.kind) return;
+      if(pending.kind==='farm-sale'&&(!/^\/farm\/?$/.test(location.pathname)||!Number.isFinite(pending.at)||
+        Date.now()<pending.at||Date.now()-pending.at>120000))return;
       const texts = receiptTexts();
       const matches = texts.filter(s => RECEIPTS[pending.kind]?.test(s));
       if (!pending.changed && !matches.some(s => pending.before.includes(s))) saveReceipt({ ...pending, changed: true });
@@ -2424,7 +2501,10 @@
       if (!pending.receiptId) saveReceipt({ ...pending, receiptId: crypto.randomUUID() });
       const original = pending;
       receiptWriting = true;
-      add(kind, receipt, { reward: receiptReward(receipt) }, kind !== 'dungeon-node-reward', original.receiptId).then(saved => {
+      const reward=receiptReward(receipt);
+      if(Number.isFinite(reward.代币)&&['expedition','farm-sale'].includes(original.kind))
+        reward[original.kind==='expedition'?'远征代币':'农场卖出代币']=reward.代币;
+      add(kind, receipt, { reward }, kind !== 'dungeon-node-reward', original.receiptId).then(saved => {
         receiptWriting = false;
         if (pending !== original) return;
         if (saved) saveReceipt(null);
@@ -2487,8 +2567,13 @@
     }
     function mount(shadow) {
       const box = shadow.querySelector('.box');
-      logSummaryHint=document.createElement('p');logSummaryHint.className='hint';logSummaryHint.id='log-summary';logSummaryHint.style.whiteSpace='pre-line';
-      box.querySelector('#toggle').after(logSummaryHint);
+      const income=document.createElement('details');income.className='hint';income.id='log-summary';income.style.whiteSpace='pre-line';
+      logSummaryHint=document.createElement('summary');logSummaryHint.style.cursor='pointer';logSummaryHint.title='展开查看实收资源、支出和待核对项';
+      logIncomeDetails=document.createElement('p');logIncomeDetails.id='log-income-details';
+      income.append(logSummaryHint,logIncomeDetails);box.querySelector('#toggle').after(income);
+      window.addEventListener('focus',refreshIncomeDay);
+      window.addEventListener('pageshow',refreshIncomeDay);
+      document.addEventListener('visibilitychange',refreshIncomeDay);
       const details = document.createElement('details'); details.id = 'local-log';
       details.innerHTML = '<summary style="cursor:pointer">查看最近日志</summary><p class="hint">导出含全部玩法、七日记录及覆盖缺口。</p><pre style="white-space:pre-wrap;max-height:180px;overflow:auto;font:11px/1.5 system-ui"></pre>';
       const exportButton=document.createElement('button');exportButton.type='button';exportButton.id='log-export';exportButton.textContent='导出日志';
@@ -2604,7 +2689,8 @@
         try{
           const input=args[0],url=new URL(typeof input==='string'?input:input instanceof URL?input.href:input?.url,document.baseURI);
           if(url.origin===location.origin&&url.pathname==='/api/shelter/action'&&String(args[1]?.method??input?.method??'GET').toUpperCase()==='POST'&&
-              typeof args[1]?.body==='string'&&awaitingShelterConfirmation.matches(JSON.parse(args[1].body)))shelterCapture=awaitingShelterConfirmation;
+              (awaitingShelterConfirmation.confirming||typeof args[1]?.body==='string'&&awaitingShelterConfirmation.matches(JSON.parse(args[1].body))))
+            shelterCapture=awaitingShelterConfirmation;
         }catch{ /* The explicit click capture still rejects malformed automatic requests. */ }
       }
       // 免费赛季原生按钮逐档await；后续请求仍属于同一批次，普通读取不加入捕获。
@@ -2641,7 +2727,7 @@
       }
       // 自动点击只接受能同步核对的原生JSON请求，地址、方法或正文变化时在发送前停止。
       // 人工Request正文仅从副本被动观察，不消费原流，也不延迟网站请求。
-      let stockBound = false;
+      let stockBound = false,stockPost=false;
       let observedStockBody = null;
       let observedStockNative;
       if (stockCapture || observeStockPost) {
@@ -2649,11 +2735,11 @@
           const input = args[0], raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
           const url = new URL(raw, document.baseURI);
           const method=String(args[1]?.method??(input instanceof Request?input.method:'GET')).toUpperCase();
-          const matches=url.origin===location.origin&&url.pathname==='/api/stock'&&method==='POST';
+          stockPost=url.origin===location.origin&&url.pathname==='/api/stock'&&method==='POST';
           if(stockCapture) {
-            if(!matches||typeof args[1]?.body!=='string')throw Error('股市请求格式无法同步核对');
+            if(!stockPost||typeof args[1]?.body!=='string')throw Error('股市请求格式无法同步核对');
             stockCapture.bind(JSON.parse(args[1].body));stockBound=true;
-          }else if(matches) {
+          }else if(stockPost) {
             if(typeof args[1]?.body==='string') {
               stockCapture=observeStockPost?.(JSON.parse(args[1].body));stockBound=Boolean(stockCapture);
             }else if(input instanceof Request&&args[1]?.body==null) {
@@ -2720,7 +2806,12 @@
           dungeonReceipt=observeDungeonPost(JSON.parse(args[1].body));
         }
       } catch { /* 只观察能与已保存原请求完全匹配的 JSON，不改变网页请求。 */ }
-      const promise = Reflect.apply(originalFetch, this, args);
+      let promise;
+      try{promise=Reflect.apply(originalFetch,this,args);}
+      catch(error){
+        if(stockBound)stockCapture.result(null,null,true);
+        throw error;
+      }
       if(auctionObservation)promise.then(response=>{
         const json=response.json;
         try{response.json=function(...input){
@@ -2733,7 +2824,6 @@
       },()=>auctionObservation(null,null)).catch(()=>auctionObservation(null,null));
       if(dungeonReceipt)promise.then(r=>r.clone().json().then(body=>dungeonReceipt(r.status,body))).catch(()=>{});
       if(stockIncomeRead)promise.then(r=>r.clone().json().then(body=>observeStockIncome?.view(stockIncomeRead,r.status,body))).catch(()=>{});
-      if(stockIncomeRequest&&!stockBound)promise.then(r=>r.clone().json().then(body=>observeStockIncome?.result(stockIncomeContext,stockIncomeRequest,r.status,body))).catch(()=>{});
       if(incomeRead||manualIncomeBody||auxIncomeBody){
         const response=promise.then(r=>r.clone().json().then(body=>({status:r.status,body}))).catch(()=>null);
         if(incomeRead)response.then(r=>{if(r)observeShelterIncome?.view(r.status,r.body,incomeRead);}).catch(()=>{});
@@ -2748,18 +2838,20 @@
         ()=>caravanCapture.result(null,null)).catch(()=>caravanCapture.result(null,null));
       if(helpBound)promise.then(response=>response.clone().json().then(body=>helpCapture.result(response.status,body)),
         ()=>helpCapture.result(null,null)).catch(()=>helpCapture.result(null,null));
-      if (stockBound) promise.then(response => response.clone().json().then(body => stockCapture.result(response.status,body)),
-        () => stockCapture.result(null,null)).catch(() => stockCapture.result(null,null));
-      if(observedStockBody) {
+      if(stockPost) {
+        const finished=observeStockPost.track(at);
         // Clone the response as soon as it arrives; the site's own reader may consume it next.
         const receipt=promise.then(response=>response.clone().json().then(body=>({status:response.status,body})),()=>null).catch(()=>null);
-        observedStockBody.then(body=>{
-          const observer=body&&observeStockPost?.(body,observedStockNative);
+        const request=observedStockBody?observedStockBody.then(body=>{
+          const observer=body&&observeStockPost(body,observedStockNative);
           if(body&&stockIncomeContext)void observeStockIncome?.post(stockIncomeContext,body,Boolean(observer));
           else if(stockIncomeContext)void observeStockIncome?.unknown(stockIncomeContext);
-          return receipt.then(result=>observer?observer.result(result?.status??null,result?.body??null):
-            body&&stockIncomeContext&&observeStockIncome?.result(stockIncomeContext,body,result?.status??null,result?.body??null));
-        }).catch(()=>{ /* 被动观察失败不能改变网站收到的结果 */ });
+          return {observer,body};
+        }):{observer:stockCapture,body:stockIncomeRequest};
+        Promise.all([request,receipt]).then(([{observer,body},result])=>{
+          if(observer)observer.result(result?.status??null,result?.body??null);
+          else if(body&&stockIncomeContext&&result)void observeStockIncome?.result(stockIncomeContext,body,result.status,result.body);
+        }).catch(()=>{}).finally(finished);
       }
       try {
         const input = args[0];
@@ -3066,7 +3158,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const remaining = pendingClick.dueAt - Date.now();
     if (remaining > 0) {
       const action = /^(dungeon|notice|travel):/.test(kind) ? message :
-        kind === 'seek' ? '寻找奇遇' : kind === 'choose' ? '选择最高奖励' : '确认原奇遇结果';
+        kind === 'seek' ? '寻找奇遇' : kind === 'choose' ? `选择最高奖励：${textOf(button.querySelector('span.block.text-caption')).slice(0,80)}` : '确认原奇遇结果';
       say(`随机等待 ${(Math.ceil(remaining / 100) / 10).toFixed(1)} 秒后${action}`);
       return false;
     }
@@ -3085,6 +3177,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     beforeClick?.();
     button.click();
     afterClick?.();
+    if(kind==='choose'||kind==='dungeon:choose')log.receipts();
     return true;
   }
 
@@ -3216,7 +3309,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     const exhausted=limitButton||Boolean(count&&count.used===count.limit);
     if (!encounterAction && encounterSchedule.nextAt > Date.now() && !exhausted) {
-      if (!visitDungeon(buttons)) returnToExpedition();
+      if (!visitDungeon(buttons)) {
+        if (statusText!==encounterSchedule.note) say(encounterSchedule.note);
+        returnToExpedition();
+      }
       return;
     }
     const cooldown = buttons.find(el => /^奇遇冷却\s/.test(textOf(el)));
@@ -3242,10 +3338,16 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       const match = textOf(cooldown).match(/^奇遇冷却\s+(\d+):(\d{2})(?::(\d{2}))?$/);
       const seconds = match && +match[2] < 60 && (match[3] === undefined || +match[3] < 60) ?
         match[3] === undefined ? +match[1] * 60 + +match[2] : +match[1] * 3600 + +match[2] * 60 + +match[3] : null;
-      if (!exhausted) planEncounter(Date.now() + Math.max(360000, seconds === null ? 0 : (seconds + 2) * 1000), '奇遇已预约，六分钟后或网页冷却结束后核对');
+      if (!exhausted) {
+        const now=Date.now(),until=now+(seconds+2)*1000;
+        const nextAt=Number.isSafeInteger(until)&&until<8640000000000000-28800000?Math.max(now+360000,until):now+360000;
+        const time=new Date(nextAt+28800000).toISOString().slice(11,19);
+        planEncounter(nextAt,`奇遇已预约，北京时间 ${time} 复查，届时仍按网页冷却核对`);
+      }
     }
     if (visitDungeon(buttons)) return;
     if (cooldown || exhausted) {
+      say(encounterSchedule.note);
       returnToExpedition();
       return;
     }
@@ -3521,10 +3623,13 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       saveDungeonPlan({ ...dungeonPlan, lastError: error });
       log.add('dungeon-result-pending', '原秘境结果尚未确认', { action: dungeonPlan.action, error, quota: dungeonQuota() });
     }
-    if (Date.now() - dungeonPlan.at < RETRY_MS) { say('等待原秘境结果，不重复入场或选择'); return; }
     const entry = dungeonPlan.phase === 'submitted' && dungeonPlan.action === 'enter' && (!dungeon.run || dungeon.run.step === 0);
     const settledAfterRead = dungeonPlan.action === 'sweep' && dungeonPlan.receipt?.status === 200 &&
       dungeonPlan.receipt.at > dungeonPlan.at;
+    const partial=dungeonPlan.action==='sweep'&&dungeonPlan.phase==='submitted'&&dungeonPlan.receipt?.status===200&&
+      dungeonPlan.receipt.partial&&(!dungeonPlan.refreshed||settledAfterRead);
+    const reviewAt=partial?Math.max(dungeonPlan.at,dungeonPlan.receipt.at)+5000:dungeonPlan.at+RETRY_MS;
+    if (Date.now()<reviewAt) { say('等待原秘境结果，不重复入场或选择'); return; }
     if ((!dungeonPlan.refreshed || settledAfterRead || (entry && !dungeonPlan.entryReviewAttempted)) && usable(refresh)) {
       recordClick(refresh, 'dungeon:refresh', 'original', '刷新并核对原秘境结果', () => {
         saveDungeonPlan({ ...dungeonPlan, refreshed: true, at: Date.now(),
@@ -3827,7 +3932,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   window.addEventListener('storage', event => {
     if (![PREF, DUNGEON_STATE, DUNGEON_PREF, ENCOUNTER_SCHEDULE].includes(event.key)) return;
     if (event.key === PREF) {
-      enabled = event.newValue !== 'false';
+      enabled = sharedEnabledAfterEvent(event,enabled);
+      if (enabled && event.newValue === 'false') cancelPendingClick();
       toggle.textContent = enabled ? '暂停奇遇与秘境' : '开启奇遇与秘境';
       if (!enabled) { cancelPendingClick(); say(accountStopReason()||'已暂停'); }
     }
@@ -3871,7 +3977,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         !dungeon.run && dungeon.exhaustedDay === dungeonDay() ? nextDailyReset() : dungeon.nextAt : Infinity;
       return Math.max(hallRetryAt,Math.min(encounterSchedule.nextAt, dungeonAt));
     },
-    nextWakeAt() {return pendingClick?.dueAt??this.dueAt();}
+    nextWakeAt() {return pendingClick?.dueAt??(enabled&&onPage()&&nextActionAt>Date.now()?nextActionAt:this.dueAt());}
   };
 }
 
@@ -3948,7 +4054,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if(!poll())throw abortError();
       return value;
     };
-    const session={signal:controller.signal,startedAt,abort:()=>abort('cancelled'),get cancelReason(){return cancelReason;},poll,
+    const session={signal:controller.signal,startedAt,deadline:startedAt+timeoutMs,abort:()=>abort('cancelled'),get cancelReason(){return cancelReason;},poll,
       fetch:(path,options={})=>wait(()=>fetch(path,{...options,signal:controller.signal})),
       json:response=>wait(()=>response.json()),
       close(){if(closed)return;closed=true;controller.abort();clearTimeout(timer);
@@ -4106,6 +4212,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         border-radius: 6px; box-shadow: 0 4px 18px #0005; }
       p { margin: 6px 0; overflow-wrap: anywhere; }
       .hint, a { color: #acbde1; font-size: 12px; }
+      .world-preview { white-space: pre-line; line-height: 1.55; border-left: 2px solid #45c9b0; padding-left: 8px; }
+      .world-orders { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; }
+      .world-orders label { display: flex; justify-content: space-between; align-items: center; }
+      .world-orders input { box-sizing: border-box; width: 60px; min-height: 32px; }
       button { min-height: 32px; padding: 4px 14px; cursor: pointer;
         color: #102625; background: #62cebd; border: 0; border-radius: 3px; }
       button:focus-visible { outline: 2px solid white; outline-offset: 3px; }
@@ -4121,7 +4231,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       <strong>方舟挂机助手</strong>
       <p id="status" role="status" aria-live="polite"></p>
       <button type="button" id="toggle"></button>
-      <label class="staff-option"><input type="checkbox" id="auction-enabled" checked>汽水拍卖优先 · 单价 &lt;40万 · 每轮1瓶</label>
+      <label class="staff-option"><input type="checkbox" id="auction-enabled" checked>汽水拍卖优先 · 单价 &lt;40万 · 每轮至多1瓶，遵守网页日限额</label>
       <button type="button" id="auction-review" hidden>核对旧拍卖订单</button>
       <details class="panel-subsection" data-panel-section="settings"><summary>设置与运行详情</summary>
       <details class="panel-section" data-panel-section="cultivate">
@@ -4145,17 +4255,42 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         <option value="auto">自动：当前收益最高的单一作物</option>
       </select>
       <p class="hint" id="farm-selection">指定作物缺种时用代币补满空地；自动选种只用免费种源。</p>
+      <p class="hint world-preview" id="farm-world">大世界 · 只读对照，等下一次农场行情。</p>
       <div class="panel-actions"><button type="button" id="farm-toggle"></button>
       <button type="button" id="farm-check">检查农场</button>
       </div></div></details>
       <details class="panel-section" data-panel-section="shelter">
       <summary>方舟避难所</summary><div class="panel-section-body">
       <p class="hint" id="shelter-status"></p>
+      <p class="hint world-preview" id="shelter-world">大世界 · 只读分析，等下一次避难所检查。</p>
+      <p class="hint world-preview" id="shelter-growth">检查后显示等级分、施工位和下一步。</p>
+      <details class="panel-subsection" data-panel-section="shelter-research" id="shelter-research-details" hidden><summary>科技优先级与首格预算（只读）</summary>
+      <p class="hint world-preview" id="shelter-research-report">等待核对科技与库存。</p></details>
+      <details class="panel-subsection" data-panel-section="shelter-lifecycle"><summary>居民成长与传承（只读）</summary>
+      <p class="hint world-preview" id="shelter-lifecycle-report">检查后显示岗位、家庭、训练、传承和退休建议。</p></details>
+      <details class="panel-subsection" id="shelter-outlook-details"><summary>全所建筑与 7 / 30 天库存（只读）</summary>
+      <p class="hint world-preview" id="shelter-outlook-plan">检查后展开，按原班组和现有仓容试算。</p></details>
+      <details class="panel-subsection" id="shelter-world-details"><summary>大世界建设规划（只读）</summary>
+      <p class="hint world-preview" id="shelter-world-plan">等下一次避难所检查。展开只作比较，不会授权施工。</p></details>
+      <details class="panel-subsection" id="shelter-layout-details"><summary>跨层布局与建设顺序（只读）</summary>
+      <p class="hint world-preview" id="shelter-layout-plan">等下一次避难所检查，不移动或拆分房间。</p></details>
+      <details class="panel-subsection" id="shelter-order-details"><summary>工坊与周单缺口（只读）</summary>
+      <p class="hint">填扣除已交付和背包后尚缺的成品份数。汽水填愿意使用的瓶数，留空表示未知。仅本页试算，不保存、不交单。</p>
+      <div class="world-orders">
+      <label>口粮<input id="shelter-order-food" type="number" min="0" max="9999" value="0"></label>
+      <label>合金钢<input id="shelter-order-steel" type="number" min="0" max="9999" value="0"></label>
+      <label>药剂<input id="shelter-order-meds" type="number" min="0" max="9999" value="0"></label>
+      <label>核心<input id="shelter-order-cores" type="number" min="0" max="9999" value="0"></label>
+      <label>特饮<input id="shelter-order-drink" type="number" min="0" max="9999" value="0"></label>
+      <label>农机<input id="shelter-order-machines" type="number" min="0" max="9999" value="0"></label>
+      <label>汽水<input id="shelter-order-soda" type="number" min="0" max="9999" placeholder="未知"></label>
+      </div><p class="hint world-preview" id="shelter-order-plan"></p></details>
       <div class="panel-actions"><button type="button" id="shelter-toggle"></button>
       <button type="button" id="shelter-check">检查避难所</button>
       </div>
       <button type="button" id="shelter-cancel-old-assignment" hidden>解除已取消的旧调岗等待</button>
       <details class="panel-subsection" data-panel-section="shelter-plan"><summary>当前计划与运行提醒</summary>
+      <label class="staff-option"><input type="checkbox" id="shelter-diagnostics"> 记录详细诊断（普通布局，含居民、房间和工程明细；排查后可关闭）</label>
       <p class="hint" id="shelter-construction-status"></p>
       <p class="hint" id="shelter-advice">首次检查后显示生产和生育建议。</p>
       <p class="hint" id="shelter-campaign-status" style="white-space:pre-line"></p>
@@ -4193,7 +4328,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-training"> 居民训练：生产培养与父母训练</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-parentPreparation" checked disabled> 父母预培养：按人口预备 2–10 对，救援或外出可增补至12对，全10后保留配偶</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-medical"> 医务室值班、伤员用针及废料救回（按实际库存，保留安全储备）</label>
-      <label class="staff-option"><input type="checkbox" id="shelter-campaign-defense"> 房间一键救援（每批最多3人，目标在场101名成人，游戏自动归岗）</label>
+      <label class="staff-option"><input type="checkbox" id="shelter-campaign-defense"> 房间一键救援（每批最多3人，目标在场101名成人，游戏自动归岗）<span id="shelter-defense-legacy" hidden>旧设置仅普通布局生效；勾选并保存才同时开启大世界救援。</span></label>
       <label class="staff-option">出发后至少留守健康成人 <input id="shelter-campaign-guardResidents" type="number" min="0" max="200" step="1"> 人</label>
       <label class="staff-option">留守力量与武器指标至少占全体成人 <input id="shelter-campaign-guardPowerPercent" type="number" min="0" max="100" step="1"> %</label>
       <p class="hint">开启防守且人口含待产达到15后检查；策略默认2人、50%，可调整，不是必胜保证。以血量至少70%的在家成人留守，外出者仍计入全体指标，返程未领取不算到家；平时照常生产。</p>
@@ -4201,10 +4336,15 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-craftDaily"> 每日制作：为已有制作房补员做0档，完工返岗，共用建设额度</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-surplusGear"> 余料造六档装备：先备工程零件，再补装备材料；废料达九成仓制作，完工无下一单就返岗，不花汽水</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-caravanDaily"> 每日商队：有目标时交付最低成本订单，保留建设本金</label>
+      <label class="staff-option"><input type="checkbox" id="shelter-campaign-caravanReserve"> 大世界：预留今日三星补给单全额材料，订单不明时暂停新工程</label>
+      <label class="staff-option"><input type="checkbox" id="shelter-campaign-caravanSoda"> 允许自动交付上述三星单换绑定汽水（需先开启预留，遵守建设预算）</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-help"> 每日互助：选择有废料奖励的避难所</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-radio" disabled> 主动广播已关闭，历史值班自动释放</label>
       <label class="staff-option"><input type="checkbox" id="shelter-campaign-combatGear"> 自动装备：出发前配装、留守武器及制作服装</label>
-      <label class="staff-option"><input type="checkbox" id="shelter-campaign-sodaEfficiency"> 汽水效率优先：按资格时长召回，显示已知领取统计</label>
+      <label class="staff-option"><input type="checkbox" id="shelter-campaign-sodaEfficiency"> 汽水效率优先：按资格时长召回，按北京时间统计已确认掉落</label>
+      <label class="staff-option"><input type="checkbox" id="shelter-campaign-sodaOvernight"> 大世界汽水效率：达额后按剩余时间安排长途，健康归队等北京时间次日零点领</label>
+      <label class="staff-option"><input type="checkbox" id="shelter-campaign-sodaAdaptive"> 大世界汽水效率：按本所近期伤亡和可比掉落调整区域，不越过区域上限</label>
+      <p class="hint">普通探险在领取时判定一次，返程另占一半时间。不买门票、不加速。跨日和选区需开启普通探险及汽水效率；个人或全服达额后仍可获取装备和经验。</p>
       <label class="staff-option">探险区域上限（0＝网页最高已解锁区域）<input id="shelter-campaign-tier" type="number" min="0" max="100" step="1"></label>
       <label class="staff-option">自定外出小时（未开启汽水效率时）<input id="shelter-campaign-hours" type="number" min="6" max="24" step="1"></label>
       <label class="staff-option">每次携带治疗针 <input id="shelter-campaign-stimpaks" type="number" min="0" max="10" step="1"></label>
@@ -4219,7 +4359,22 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       <details class="panel-subsection" data-panel-section="shelter-development"><summary>发展规划与建设</summary>
       <label class="staff-option"><input type="checkbox" id="shelter-build"> 按规划自动建造</label>
       <label class="staff-option"><input type="checkbox" id="shelter-upgrade"> 按规划自动升级</label>
-      <label class="staff-option"><input type="checkbox" id="shelter-dig"> 持续下挖（现有废料够一层就挖）</label>
+      <label class="staff-option"><input type="checkbox" id="shelter-dig"> 持续下挖（扣除预留后够一层才挖）</label>
+      <label class="staff-option"><input type="checkbox" id="shelter-world-claims"> 大世界受限领取（仅逐房收取和已完成的免费奖励）</label>
+      <label class="staff-option"><input type="checkbox" id="shelter-world-growth"> 大世界持续发展（会花废料和零件）</label>
+      <label class="staff-option"><input type="checkbox" id="shelter-world-staff"> 允许大世界补岗（需持续发展和人员管理）</label>
+      <label class="staff-option"><input type="checkbox" id="shelter-world-life"> 长期发展：按需补建配套与住房，利用现有训练室，统筹生产与练级</label>
+      <label class="staff-option"><input type="checkbox" id="shelter-world-family"> 满属性家庭：允许新配对、满员预备和空位生育（需长期发展及人口发展模式）</label>
+      <p class="hint">两项需单独开启。调岗需允许补岗；居民训练开启后，大世界按七项基础属性全 10 培养，不新建或升级训练室。生产集中与探险轮换需优化生产。配对前请暂停电台招募。不会自动退休、遣散、购买课程或花传承点。</p>
+      <label class="staff-option">优先建首格<select id="shelter-world-priority"><option value="">按需建设</option></select></label>
+      <label class="staff-option"><input type="checkbox" id="shelter-world-research"> 科技优先级（只读，不自动研发）</label>
+      <p class="hint">大世界三项默认开启，取消勾选后请保存。建造、升级、下挖分别授权；只补岗可全关。指定首格会等科技、人手和预算，保供、抗灾和散热优先。普通探险另按「探险、任务与养成」设置执行。</p>
+      <label class="staff-option"><input type="checkbox" id="shelter-world-industry"> 按需备料（大世界持续发展，三星优先）</label>
+      <label class="staff-option">合金钢份数（0–10）<input id="shelter-steel-target" type="number" min="0" max="10" step="1" style="width:65px"></label>
+      <label class="staff-option">防灾核心份数（0–6）<input id="shelter-core-target" type="number" min="0" max="6" step="1" style="width:65px"></label>
+      <label class="staff-option">自动农机模块份数（0–6）<input id="shelter-machine-target" type="number" min="0" max="6" step="1" style="width:65px"></label>
+      <p class="hint">默认按固定份数预留。按需备料时，以上为背包目标，合金钢与优先首格的科技需求取较大值。只备当天能做的份数，不自动制造或花汽水。</p>
+      <p class="hint">大世界持续发展也遵守自定义下挖日额。手动消费和游戏自行投料不受限。</p>
       <label class="staff-option"><input type="checkbox" id="shelter-stock-budget"> 按实际库存建设（扣除保留量与未决原单）</label>
       <label class="staff-option">自定义24小时废料上限（仅取消上项时有效）<input id="shelter-scrap-limit" type="number" min="0" step="1" style="width:90px"></label>
       <label class="staff-option">自定义24小时零件上限（仅取消上项时有效）<input id="shelter-parts-limit" type="number" min="0" step="1" style="width:90px"></label>
@@ -4227,7 +4382,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       <label class="staff-option">保留零件 <input id="shelter-parts-reserve" type="number" min="0" step="1" style="width:90px"></label>
       <button type="button" id="shelter-development-save">保存建设设置</button>
       <p class="hint">默认按实际库存建设，保留100废料；旧默认10000/100日限额不再限制发展，已有自定义日限额和零额度保留。每次最多开工一项；已付款不重复扣减库存，未决原单持续预留，预计收入不作可支付余额。供电、停产和人员条件仍逐项核对。</p>
-      <p class="hint">持续下挖单独按现有废料支付，不受上述保留量、日限额、人口和空位限制；完成一层后继续核对下一层。正在下挖、原单待确认或人工暂停时等待，不花汽水加速。20层后的深层野兽仍按游戏规则出现。</p>
+      <p class="hint">普通调度下挖不受日额度限制；大世界持续发展只在追级需要且预算允许时下挖。均保护废料、工业备料和未决费用，不花汽水加速。20层后的深层野兽仍按游戏规则出现。</p>
       </details></details>
       </div></details>
       <details id="stock-settings" class="panel-section" data-panel-section="stock"><summary>模型股市</summary><div class="panel-section-body">
@@ -4249,6 +4404,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         <button type="button" class="preset-button" id="stock-preset">应用推荐并开启股市</button>
         <label class="staff-option"><input type="checkbox" id="stock-trade"> 管理脚本旧仓并按条件卖出</label>
         <label class="staff-option"><input type="checkbox" id="stock-observe"> 仅观察信号：不新增或续发交易，保留原请求待核对</label>
+        <label class="staff-option"><input type="checkbox" id="stock-stalled-enable"> 允许长期停滞旧仓整仓限亏退出（默认关闭）</label>
+        <label class="staff-option">此规则累计可亏代币 <input id="stock-stalled-limit" type="number" min="1" step="1" style="width:90px"></label>
+        <p class="hint" id="stock-stalled-status"></p>
+        <p class="hint">仅脚本仓，解锁满30天且停滞报价连续24小时未变；没有解锁时间则需连续观察30天。全部旧仓共用额度，按手续费后报价判断，市价成交可能超出估算。原6%止损等独立生效，不受此额度限制。</p>
         <label class="staff-option"><input type="checkbox" id="stock-predict" disabled> 涨跌预测暂停</label>
         <label class="staff-option"><input type="checkbox" id="stock-net-efficiency"> 股票按双边手续费后的信号排序</label>
         <label class="staff-option"><input type="checkbox" id="stock-auto-budget"> 自动资金：预留20%资产且至少1000代币，其余受网站限额约束</label>
@@ -4264,7 +4423,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         <label class="staff-option">预测24小时下注上限 <input id="stock-prediction-limit" type="number" min="0" step="1" style="width:90px"></label>
         <label class="staff-option">预测每注固定代币 <input id="stock-stake" type="number" min="0" step="1" style="width:90px"></label>
         <label class="staff-option">账号保留代币 <input id="stock-reserve" type="number" min="0" step="1" style="width:90px"></label>
-        <p class="hint">旧仓通常5分钟复查；停滞且无变化时逐步延长至15、30分钟，空仓每小时核对。持仓解锁和原单核对优先；新买入与预测保持暂停。</p>
+        <p class="hint">定时后台查价，只有待卖或核对原单才自动进入股市。停滞时按5、15、30、60、120分钟复查，空仓每小时核对。手动检查仍会进入股市；新买入与预测保持暂停。</p>
         <p class="hint">交易按市价成交，无最高成交价保证；预留10%报价余量仍可能超出预估。上限只统计脚本支出，卖出及预测返还不补回24小时额度。手动持仓和历史仓由你处理。</p>
         <div class="panel-actions"><button type="button" id="stock-save">保存股市设置</button>
         </div></details></div></details>
@@ -4278,7 +4437,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   const cultivation = createCultivationAutomation({ host, shadow,
     automationEnabled: () => enabled && !auctionExclusive && !sharedGroupPaused(PREF),
     ownsLock: () => active && enabled && !auctionExclusive && !pageFrozen && !sharedGroupPaused(PREF), schedule,
-    finishVisit: () => finishScheduledVisit('cultivate'),
+    finishVisit: () => finishScheduledVisit('cultivate',shelterStandby),
     navigate: path => offer(`cultivate:travel:${path}`, path === '/cultivate/dungeon' ? '切换到秘境' :
       path === '/cultivate' ? '返回主殿核对奇遇' : '返回远征，等待下次预约', () => startNavigation(path, travelLink(path))), report: say });
   const farmStatus = shadow.getElementById('farm-status');
@@ -4337,6 +4496,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   const STOCK_LEDGER = 'arkengine:auto-stock:ledger:v1';
   const stockDefault = {trade:false,predict:false,tradeLimit:0,predictionLimit:0,stake:0,reserve:0};
   const validStockConfig = v => objectState(v) && typeof v.trade==='boolean' && typeof v.predict==='boolean' &&
+    (v.stalledLossLimit===undefined||stockCore.positive(v.stalledLossLimit)&&v.stalledLossLimit<=1e12)&&
     (v.observeOnly===undefined||typeof v.observeOnly==='boolean')&&
     (v.netEfficiency===undefined||typeof v.netEfficiency==='boolean') &&
     (v.autoBudget===undefined||typeof v.autoBudget==='boolean') &&
@@ -4362,6 +4522,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       BigInt(v.accounting.record.openingEquity)===BigInt(v.accounting.record.initialCash)+
         v.periodArchive.openingQuotes.reduce((n,q)=>n+BigInt(q.quoted),0n))&&
     (v.accountingWait===undefined||typeof v.accountingWait==='string')&&
+    (v.stalledLossUsed===undefined||stockCore.whole(v.stalledLossUsed))&&
+    (v.stalledLossUnknown===undefined||typeof v.stalledLossUnknown==='boolean')&&
     (v.rejectionCooldownUntil===undefined||stockCore.whole(v.rejectionCooldownUntil))&&
     (v.idleCheck==null||objectState(v.idleCheck)&&typeof v.idleCheck.signature==='string'&&
       stockCore.whole(v.idleCheck.repeats)&&v.idleCheck.repeats<=4&&stockCore.whole(v.idleCheck.at)&&
@@ -4371,6 +4533,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     stockCore.whole(v.nextAt) && typeof v.note==='string' && typeof v.hold==='boolean' && objectState(v.owned) &&
     (v.holdReason==null || typeof v.holdReason==='string') &&
     Object.values(v.owned).every(o=>objectState(o) && stockCore.whole(o.shares) && stockCore.whole(o.cost) &&
+      (o.stalled===undefined||objectState(o.stalled)&&stockCore.positive(o.stalled.price)&&stockCore.whole(o.stalled.since)&&
+        stockCore.whole(o.stalled.at)&&o.stalled.since<=o.stalled.at&&(o.stalled.unlock===null||Number.isFinite(stockCore.time(o.stalled.unlock))))&&
       typeof o.modelName==='string' && typeof o.manual==='boolean') && Array.isArray(v.entries) && v.entries.length<=2000 &&
     v.entries.every(e=>objectState(e) && typeof e.id==='string' && stockCore.whole(e.at) && stockCore.whole(e.debit) &&
       (e.confirmedAt===undefined || stockCore.whole(e.confirmedAt)&&e.confirmedAt>=e.at) &&
@@ -4380,6 +4544,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         stockCore.id(e.betId) && stockCore.whole(e.settlement.payout) && stockCore.whole(e.settlement.at))) &&
     (v.pending===null || objectState(v.pending) && typeof v.pending.id==='string' && stockCore.whole(v.pending.at) &&
       Number.isInteger(v.pending.retries) && v.pending.retries>=0 && v.pending.retries<=2 &&
+      (v.pending.sendError===undefined||v.pending.sendError===true)&&
       objectState(v.pending.input) && stockCore.same(v.pending.input,stockCore.input(v.pending.choice,v.userId)) &&
       (v.pending.confirmedAt===undefined || stockCore.whole(v.pending.confirmedAt)&&v.pending.confirmedAt>=v.pending.at) &&
       (v.pending.reserveFloor===undefined || stockCore.whole(v.pending.reserveFloor)&&v.pending.reserveFloor<=1e12) &&
@@ -4592,6 +4757,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   let stockFault='',stockRead=null,stockController=null,stockGeneration=0,stockReadAt=0,stockReadStarted=0;
   let stockEntryAt=0,stockLeave=false,stockActions=0,stockManualUntil=0,stockUiWait=null;
   const STOCK_READ_TIMEOUT=30000,STOCK_VISIT_TIMEOUT=90000;
+  const STOCK_SEND_ERROR='股市发送异常，结果未知，保留记录，请手动核对原交易';
   let stockReadFailures=0;
   let stockCheckRequested=false,stockCheckMessage='';
   let stockFundingNote='等待读取余额和网站限额';
@@ -4605,10 +4771,13 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   const stockHoldReason = () => stockLedger.hold ? stockLedger.holdReason || stockLedger.note : null;
   // Legacy capacity stops may resume reads; other holds and pending requests keep their existing protections.
   const stockCapacityWait = () => !stockLedger.pending && stockHoldReason()==='股市账本达到容量上限，请导出日志后核对';
-  function stockRecoverRejectedHold() {
+  function stockRejectedHoldDue() {
     const oldNote='交易被网站拒绝，未执行';
-    if(!enabled||!stockEnabled()||stockFault||stateFault('stock')||!stockLedger.hold||stockLedger.pending||
-      stockHoldReason()!==oldNote||stockLedger.note!==oldNote||stockLedger.entries.at(-1)?.result!=='rejected'||stockNative().length)return false;
+    return stockLedger.hold&&!stockLedger.pending&&stockHoldReason()===oldNote&&stockLedger.note===oldNote&&
+      stockLedger.entries.at(-1)?.result==='rejected'&&!stockNative().length;
+  }
+  function stockRecoverRejectedHold() {
+    if(!enabled||!stockEnabled()||stockFault||stateFault('stock')||!stockRejectedHoldDue())return false;
     const until=Math.max(Date.now(),stockLedger.nextAt,stockLedger.rejectionCooldownUntil??0);
     stockPersist({...stockLedger,hold:false,holdReason:null,rejectionCooldownUntil:until,nextAt:until,
       note:'旧交易已明确拒绝且未执行，解除该拒绝造成的永久等待，按冷却重新核对'});
@@ -4713,7 +4882,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const text=stateFault('stock') || stockFault || `股市${stockEnabled()?'':'已暂停'}：${l.note}${reason&&reason!==l.note?`；停止原因：${reason}`:''}。24小时买入 ${buy}/${c.autoBudget?'自动额度':c.tradeLimit}；预测 ${predict}/${c.predictionLimit}${l.pending?'；有原交易待核对':''}`;
     const el=shadow.getElementById('stock-status');if(el.textContent!==text)el.textContent=text;
     const valuation=stockRead&&now-stockRead.at<=10000?
-      {...stockCore.performance(stockRead.model,l,now,totals),positions:stockCore.positionReport(stockRead.model,l,now),at:stockRead.at}:l.valuation;
+      {...stockCore.performance(stockRead.model,l,now,totals),positions:stockCore.positionReport(stockRead.model,l,now,c),at:stockRead.at}:l.valuation;
     let performanceText=`脚本交易：已记录买入成本 ${totals.buyCost}；已知卖出净额 ${totals.knownProceeds}；已知已实现盈亏 ${totals.realized}`+
       `${totals.unknownSales?`；另有 ${totals.unknownSales} 笔卖出到账/成本未知，累计盈亏不完整${l.period?'（起点前部分已封存）':''}`:''}。预测已结算净额 ${totals.predictionNet}。`+
       (valuation?`\n最近核对 ${new Date(valuation.at).toLocaleTimeString('zh-CN')}：脚本持仓成本 ${valuation.heldCost}，按报价扣费估算浮盈亏 ${valuation.unrealized}${valuation.unknownPositions?`（另有${valuation.unknownPositions}只无法估值）`:''}。估值不代表可实际成交。`:'\n持仓估值等待下次完整检查。');
@@ -4738,6 +4907,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     setPanelText(shadow.getElementById('stock-preset-summary'),`应用后：管理旧仓并按退出条件卖出，新买入等待收益验证，预测暂停。保留原资金设置与更严格的独立限制，总风险本金上限 ${next.riskLimit}；不清已用预算、持仓或原交易。`);
     setPanelText(shadow.getElementById('stock-config-summary'),`当前：${c.observeOnly?'仅观察，不交易；':c.trade?'管理旧仓并按条件卖出；':''}新买入等待收益验证，预测暂停。${c.autoBudget?`自动资金；${stockFundingNote}`:amounts(c)}。${!enabled?'总开关已暂停，开启本模块后仍需启动总开关。':''}`);
     setPanelProperty(shadow.getElementById('stock-pause'),'disabled',!stockEnabled());
+    setPanelText(shadow.getElementById('stock-stalled-status'),l.stalledLossUnknown?'限亏卖出到账未核实，停止后续限亏退出。':
+      `已累计使用 ${l.stalledLossUsed??0} 代币；${c.stalledLossLimit?`上限 ${c.stalledLossLimit}，剩余 ${Math.max(0,c.stalledLossLimit-(l.stalledLossUsed??0))}`:'未授权限亏退出'}。保存额度或切换周期不清零。`);
     let check=stockCheckMessage;
     if(stockCheckRequested){
       if(accountStopReason()||stateFault('stock')||stockFault)check=accountStopReason()||stateFault('stock')||stockFault;
@@ -4745,6 +4916,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       else if(!stockEnabled())check='股市已暂停；应用推荐配置或在高级设置开启后再检查。';
       else if(l.hold&&!l.pending?.result&&!stockCapacityWait()&&!stockCanConfirmHere())check=`检查受阻：${reason}；请先核对原交易，检查按钮不会解除保护。`;
       else if(!active)check='检查已预约；等待本页取得远征组运行权。';
+      else if(stockDeferredForDefense())check='检查已预约；避难所事件仍在处理，解除后重新核价。';
       else if(stockController)check='正在读取行情、持仓与余额…';
       else if(inStock()&&Date.now()<stockManualUntil)check='检查已预约；正在手动操作，等待一分钟后继续。';
       else check='检查已预约；等待当前操作完成后优先检查股市。';
@@ -4765,6 +4937,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     shadow.getElementById('stock-net-efficiency').checked=Boolean(stockConfig.netEfficiency);
     shadow.getElementById('stock-auto-budget').checked=Boolean(stockConfig.autoBudget);
     shadow.getElementById('stock-observe').checked=Boolean(stockConfig.observeOnly);
+    shadow.getElementById('stock-stalled-enable').checked=Boolean(stockConfig.stalledLossLimit);
+    shadow.getElementById('stock-stalled-limit').value=stockConfig.stalledLossLimit??'';
     for(const [key,id] of [['tradeLimit','stock-trade-limit'],['predictionLimit','stock-prediction-limit'],['stake','stock-stake'],['reserve','stock-reserve']])shadow.getElementById(id).value=String(stockConfig[key]);
     for(const [key,id] of stockOptionalFields)shadow.getElementById(id).value=stockConfig[key]??'';
   }
@@ -4802,6 +4976,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       }
       for(const [key,id] of stockOptionalFields){const raw=shadow.getElementById(id).value.trim();if(raw)c[key]=/^\d+$/.test(raw)?Number(raw):NaN;}
       if(shadow.getElementById('stock-observe').checked)c.observeOnly=true;
+      if(shadow.getElementById('stock-stalled-enable').checked){
+        const limit=shadow.getElementById('stock-stalled-limit').value.trim();
+        if(!/^\d+$/.test(limit)||!stockCore.positive(Number(limit))||Number(limit)>1e12){say('请明确填写长期停滞旧仓可累计亏损的正整数代币额度');return;}
+        c.stalledLossLimit=Number(limit);
+      }
       if(!validStockConfig(c) || c.predict && (!c.stake || c.stake>c.predictionLimit)) {say('请填写有效整数额度；预测每注必须大于0且不超过预测上限');return;}
       saveStockSettings(c);
     }catch(error){if(!stockRetryChange(error)){stockFault='股市设置保存失败，停止股市操作';say(stockFault);}}
@@ -4899,24 +5078,24 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     const unlockRecheck=!blocked&&!exitContinuation&&stockRead&&now-stockRead.at<=10000?
       stockCore.unlockRecheck(stockRead.model,stockLedger,now):null;
-    const idleCheck=!blocked&&!exitContinuation&&!unlockRecheck&&stockRead&&now-stockRead.at<=10000&&!stockUiWait&&!stockNative().length?
+    const idleCheck=!blocked&&stockActions<3&&!exitContinuation&&!unlockRecheck&&stockRead&&now-stockRead.at<=10000&&!stockUiWait&&!stockNative().length?
       stockCore.idleRecheck(stockRead.model,stockLivePolicy(stockConfig),stockLedger,now):null;
     const retryAfterMs=exitContinuation?5000:unlockRecheck?unlockRecheck.at-now:idleCheck?.delay??300000;
     if(unlockRecheck)note=note.replace(/五分钟后(?:继续|再检查|重新检查)/g,'稍后复查')+
       `；${unlockRecheck.modelName}持有期即将结束，已预约解锁后重新核对`;
     if(idleCheck&&retryAfterMs>300000)note+=`；${idleCheck.signature==='empty'?'无待管理持仓':'停滞旧仓无变化'}，${retryAfterMs/60000}分钟后复查`;
     stockPersist({...stockLedger,nextAt:now+retryAfterMs,note,idleCheck,hold:hold || stockLedger.hold,
-      ...(stockRead?{valuation:{...stockCore.performance(stockRead.model,stockLedger,Date.now()),positions:stockCore.positionReport(stockRead.model,stockLedger,Date.now()),at:stockRead.at}}:{}),
+      ...(stockRead?{valuation:{...stockCore.performance(stockRead.model,stockLedger,Date.now()),positions:stockCore.positionReport(stockRead.model,stockLedger,Date.now(),stockConfig),at:stockRead.at}}:{}),
       holdReason:hold?note:stockHoldReason()});
     stockDecisionLog();
     log.add(hold?'stock-held':'stock-check',note,{diagnosticId:stockRead?.diagnosticId??null,observationId:stockRead?.observationId??null,
       pending:Boolean(stockLedger.pending),held:stockLedger.hold,holdReason:stockHoldReason(),retryAfterMs,exitContinuation,unlockRecheck,
       idleRecheck:idleCheck?{repeats:idleCheck.repeats,delay:idleCheck.delay}:null,
       buys24h:stockCore.spend(stockLedger.entries,'buy',Date.now()),predictions24h:stockCore.spend(stockLedger.entries,'predict',Date.now()),
-      ...(stockRead?{market:stockCore.marketSummary(stockRead.model,Date.now()),positions:stockCore.positionReport(stockRead.model,stockLedger,Date.now()),
+      ...(stockRead?{market:stockCore.marketSummary(stockRead.model,Date.now()),positions:stockCore.positionReport(stockRead.model,stockLedger,Date.now(),stockConfig),
         performance:stockCore.performance(stockRead.model,stockLedger,Date.now())}:{}),
       ...(stockUiWait?{ui:stockUiWait.diagnostic}:{})});
-    stockLeave=true;cancelStockRead();
+    stockLeave=inStock();cancelStockRead();
     if(stockCheckRequested){stockCheckRequested=false;stockCheckMessage=`检查结果：${note}`;}
   }
   function stockRetryChange(error) {
@@ -4927,33 +5106,80 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     catch{return false;}
   }
   function stockBack() {
-    finishScheduledVisit('stock');
+    if(stockWaitingForReceipt())return;
+    if(Date.now()<stockManualUntil){say('等待人工操作结束后再离开');return;}
+    finishScheduledVisit('stock',(now,nextAt)=>{
+      if(shelterStandby(now,nextAt))return true;
+      offer('stock:standby','股市检查完成，返回远征',()=>startNavigation('/activities/expedition',travelLink('/activities/expedition')));
+      return true;
+    });
+  }
+  function stockWaitingForReceipt() {
+    if(!stockSending.size)return false;
+    const oldest=stockSending.values().next().value,elapsedMs=Date.now()-oldest.at;
+    if(elapsedMs>=STOCK_VISIT_TIMEOUT){
+      const note='股市原交易超过 90 秒未返回，请核对网络和原交易；保留记录，不切页、不重发';
+      if(!oldest.reported){
+        oldest.reported=true;
+        log.add('stock-response-wait',note,{elapsedMs,waiting:stockSending.size,rescueWaiting:Boolean(shelterWatchRaid)});
+      }
+      say(note);
+    }else say('股市原交易仍在发送，等待回执，不重复提交');
+    return true;
+  }
+  function stockDeferredForDefense() {
+    return shelterEnabled&&shelterDefenseEnabled(shelterCampaign)&&shelterState.defenseWaitKey&&!stockLedger.pending?.result;
+  }
+  function stockBackgroundCheck() {
+    if(!navigator.onLine||Date.now()<stockManualUntil||shelterWatchRaid)return false;
+    if(stockController)return Date.now()-stockReadStarted<2000;
+    if(!stockRead?.background||Date.now()-stockRead.at>10000){
+      if(Date.now()<stockReadAt)return false;
+      readStock(true);return true;
+    }
+    const sale=stockReview(stockRead.model);
+    if(!sale)return false;
+    offer('stock:visit',`检查股市待卖旧仓 ${sale.modelName}，进页重新核价`,()=>{
+      cancelStockRead();startNavigation('/stock',travelLink('/stock'));
+    });return true;
   }
   function maybeVisitStock(running) {
     if(stockReload(true)){cancelStockRead();cancelQueued();}
     if(stockRecoverRejectedHold()){cancelStockRead();cancelQueued();}
     // A paused feature keeps its original journal for reconciliation, without blocking unrelated work.
-    if(!stockEnabled() || stockFault || stateFault('stock') || stockLedger.hold && !stockLedger.pending?.result && !stockCapacityWait() && !stockCanConfirmHere() || stockLedger.nextAt>Date.now() ||
+    if(!stockEnabled() || stockFault || stateFault('stock') || stockSending.size || stockDeferredForDefense() ||
+      stockLedger.hold && !stockLedger.pending?.result && !stockCapacityWait() && !stockCanConfirmHere() || stockLedger.nextAt>Date.now() ||
       !stockLedger.pending&&stockLedger.rejectionCooldownUntil>Date.now()||
       farmEnabled&&farmPlan || shelterEnabled&&shelterPending&&!shelterReadOnlyWait())return false;
     rememberExpeditionTime(running);
     if(farmState.expeditionAt>Date.now() && farmState.expeditionAt-Date.now()<15000)return false;
+    if(!stockCheckRequested&&!stockLedger.pending){
+      try{return stockBackgroundCheck();}
+      catch(error){
+        if(!stockRetryChange(error)){
+          stockFault='股市后台检查异常，保留原记录并停止股市操作';cancelStockRead();log.add('stock-error',stockFault);
+        }
+        return false;
+      }
+    }
     offer('stock:visit','检查股市行情、持仓与预测',()=>{
       startNavigation('/stock',travelLink('/stock'));
     });return true;
   }
-  function readStock() {
+  function readStock(background=false) {
     if(stockController || Date.now()<stockReadAt)return;
     const generation=++stockGeneration;
-    const current=()=>generation===stockGeneration&&enabled&&active&&!pageFrozen&&inStock()&&!accountStopReason();
+    const current=()=>generation===stockGeneration&&enabled&&active&&!pageFrozen&&!accountStopReason()&&
+      (background?onPage()&&!inStock()&&stockEnabled()&&!shelterWatchRaid:inStock());
     const controller=createReadSession(STOCK_READ_TIMEOUT,current);stockController=controller;stockReadStarted=Date.now();
-    const started=Date.now(),phase=stockLedger.pending?'reconcile':queued?.key.startsWith('stock:submit:')?'pre-submit':'scan';
+    controller.background=background;
+    const started=Date.now(),phase=background?'background':stockLedger.pending?'reconcile':queued?.key.startsWith('stock:submit:')?'pre-submit':'scan';
     const read=async path=>{
       const response=await controller.fetch(path,{cache:'no-store'});
       if(!response.ok || response.redirected)throw Object.assign(Error('股市状态读取失败'),{status:response.status,path,retryable:!response.redirected&&response.status>=500});
       return {data:await controller.json(response),at:Date.now()};};
     Promise.all([read('/api/stock'),read('/api/me/balance')]).then(async ([market,funds])=>{
-      if(generation!==stockGeneration || !enabled || !active || !inStock() || accountStopReason())return;
+      if(!current())return;
       // 快接口先返回后等待慢接口时会变旧；仅补读较旧的一份，不重新等待同一个慢接口。
       if(Math.abs(market.at-funds.at)>1500){
         const path=market.at<funds.at?'/api/stock':'/api/me/balance';
@@ -4961,8 +5187,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           {phase,path,marketAgeMs:Date.now()-market.at,balanceAgeMs:Date.now()-funds.at});
         if(path==='/api/stock')market=await read(path);else funds=await read(path);
       }
-      if(generation!==stockGeneration || !enabled || !active || !inStock() || accountStopReason())return;
-      if(stockReload() || stateFault('stock')){cancelStockRead();cancelQueued();schedule();return;}
+      if(!current())return;
+      if(stockReload() || stateFault('stock')){cancelStockRead();if(!background)cancelQueued();schedule();return;}
       const view=market.data,balance=funds.data;
       const m=stockCore.model(view,balance);if(!m)throw Error('股市字段不完整');
       if(stockLedger.userId!==null && stockLedger.userId!==view.userId){stockFinish('股市账号已变化，保留原账本，请核对账号',true);return;}
@@ -4971,11 +5197,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       stockFundingNote=funding.fundingUnknown?'资产不可核对，暂不投入':`最近核对：24小时买入上限 ${funding.tradeLimit}、持仓上限 ${funding.positionLimit}、保留代币 ${funding.reserve}`;
       // 较慢接口不能给先返回的行情/余额续期；提交仍按两份资料中较旧的时间检查。
       const freshnessAt=Math.min(market.at,funds.at);
-      stockRead={at:freshnessAt,model:m,...stockObservationLog(m,{generation,phase,
+      stockRead={at:freshnessAt,model:m,background,...stockObservationLog(m,{generation,phase,
         marketAt:market.at,balanceAt:funds.at,freshnessAt})};
       stockReadFailures=0;
     }).catch(error=>{
-      if(generation!==stockGeneration || !enabled || !inStock() || accountStopReason())return;
+      if(!current())return;
       if(error?.code==='stock-state-changed'){
         if(!stockRetryChange(error))stockFault='股市记录无法保存';
         return;
@@ -4987,8 +5213,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         reason:error?.status?`HTTP ${error.status}`:error?.name==='AbortError'?'timeout':error?.name==='TypeError'?'network':'invalid-data',
         ...(error?.path?{path:error.path}:{})});
       try{
-        if(retryable&&stockReadFailures<2&&Date.now()-stockEntryAt<STOCK_VISIT_TIMEOUT-STOCK_READ_TIMEOUT-2000){
-          stockRead=null;cancelQueued();say('股市读取暂未完成，稍后重新核对行情和余额');
+        if(retryable&&stockReadFailures<2&&(background||Date.now()-stockEntryAt<STOCK_VISIT_TIMEOUT-STOCK_READ_TIMEOUT-2000)){
+          stockRead=null;
+          if(!background){cancelQueued();say('股市读取暂未完成，稍后重新核对行情和余额');}
         }else stockFinish('股市行情或余额未能完整读取，五分钟后再检查');
       }
       catch(error){if(!stockRetryChange(error))stockFault='股市记录无法保存';}
@@ -5010,8 +5237,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   }
   function stockCanConfirmHere() {
     const p=stockLedger.pending;
-    return Boolean(p?.key&&p.retries<2&&stockOwnNative(p));
+    return Boolean(p?.key&&!p.sendError&&p.retries<2&&stockOwnNative(p));
   }
+  const stockSending=new Set();
   function stockCapture(p) {
     return {
       bind(body) {
@@ -5024,23 +5252,30 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         const bound={...current,key:idempotencyKey};if(!stockOwnNative(bound))throw Error('原生记录不一致');
         stockPersist({...stockLedger,pending:bound});
       },
-      fail(){stockFault='股市原请求绑定失败，保留记录，请核对原交易';schedule();},
-      result(status,body) {
+      fail(){
+        stockFault='股市原请求绑定失败，保留记录，请核对原交易';
+        setPanelText(shadow.getElementById('stock-status'),stockFault);schedule();
+      },
+      result(status,body,sendError=false) {
         try {
           stockReload();const current=stockLedger.pending;if(!current || current.id!==p.id)return;
           const result=stockCore.receipt(current,status,body);
           const resolved=current.result || result;
+          const manualConfirmation=current.sendError&&!current.result&&result;
           const proceeds=current.proceeds??stockCore.saleProceeds(current,status,body);
           const confirmedAt=resolved==='success'?current.confirmedAt??Math.max(current.at,
             current.result==='success'&&stockCore.whole(current.responseAt)?current.responseAt:Date.now()):null;
           stockPersist({...stockLedger,
+            ...(manualConfirmation?{nextAt:0}:{}),
+            ...(sendError&&!resolved&&!stockLedger.hold?{hold:true,holdReason:STOCK_SEND_ERROR,note:STOCK_SEND_ERROR}:{}),
             entries:confirmedAt!==null?stockLedger.entries.map(e=>e.id===current.id?{...e,confirmedAt}:e):stockLedger.entries,
-            pending:{...current,result:resolved,...(current.input.action==='sell'?{proceeds}:{}),
+            pending:{...current,result:resolved,...(sendError&&!resolved?{sendError:true}:{}),...(current.input.action==='sell'?{proceeds}:{}),
               ...(confirmedAt!==null?{confirmedAt}:{}),responseAt:Date.now(),httpStatus:status}});
           // The receipt supersedes reads started before it. Release their slot
           // and reject late bodies/finalizers before reconciling fresh state.
+          if(manualConfirmation&&inStock())stockLeave=false;
           cancelStockRead();stockReadAt=Date.now()+1000;
-          log.add('stock-response',result==='success'?'股市原交易回执已核对':result==='rejected'?'股市原交易明确未执行':'股市交易结果仍未知',
+          log.add('stock-response',result==='success'?'股市原交易回执已核对':result==='rejected'?'股市原交易明确未执行':sendError?STOCK_SEND_ERROR:'股市交易结果仍未知',
             {action:current.input.action,status,confirmed:Boolean(result),...(confirmedAt!==null?{confirmedAt}:{}),
               ...(result==='success'&&current.input.action==='sell'?{proceeds,receiptShape:stockCore.saleReceiptShape(current,status,body)}:{})});schedule();
         }catch{stockFault='无法保存股市响应，原交易保留';schedule();}
@@ -5071,6 +5306,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   };
   // Native successful requests can clear sessionStorage before an asynchronous body copy finishes.
   observeStockPost.snapshot=stockNative;
+  observeStockPost.track=at=>{
+    const transfer={at};stockSending.add(transfer);
+    return ()=>{stockSending.delete(transfer);schedule();};
+  };
   function stockRoundSignature(round) {
     const fmt=s=>new Date(s).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
     return `${fmt(round.lockAt)}～${fmt(round.closeAt)}|${(round.oddsBp/100).toFixed(2)}x`.normalize('NFKC');
@@ -5158,12 +5397,20 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       // 自动额度随资产变化；成交后额度降低只限制新单，不把已确认成交误判成超价。
       const over=p.result==='success' && a.action==='buy' && (entry.debit>a.debit || !stockConfig.autoBudget&&stockCore.spend(entries,'buy',Date.now())>stockConfig.tradeLimit);
       const resolvedWait=['success','rejected'].includes(p.result)&&!p.manualTouched&&
-        (stockHoldReason()==='本页没有匹配的原交易，请回原标签页核对；不新建交易'||
+        (p.sendError&&stockHoldReason()===STOCK_SEND_ERROR||stockHoldReason()==='本页没有匹配的原交易，请回原标签页核对；不新建交易'||
           a.action!=='predict'&&stockHoldReason()==='交易已执行，但持仓成本或数量尚未对应，保留原记录'||
           stockHoldReason()==='原交易已核对两次仍未知，保留记录，请手动确认原交易');
       const reason=over?'实际买入超过预留金额，已停止后续自动交易':stockLedger.hold&&!resolvedWait?stockHoldReason():null;
       const accounting=stockLedger.accounting&&stockCore.accountRuntime.reconcile(stockLedger.accounting,m,p,entry,Date.now());
-      stockPersist({...stockLedger,owned,entries,...(accounting?{accounting}:{}),pending:null,hold:Boolean(reason),holdReason:reason,
+      const lossUpdate={};
+      if(a.exitPolicy==='stalled-loss'&&p.result==='success'){
+        entry.exitPolicy=a.exitPolicy;
+        if(stockCore.whole(entry.proceeds)&&stockCore.whole(entry.releasedCost)){
+          const total=(stockLedger.stalledLossUsed??0)+Math.max(0,entry.releasedCost-entry.proceeds);
+          if(stockCore.whole(total))lossUpdate.stalledLossUsed=total;else lossUpdate.stalledLossUnknown=true;
+        }else lossUpdate.stalledLossUnknown=true;
+      }
+      stockPersist({...stockLedger,...lossUpdate,owned,entries,...(accounting?{accounting}:{}),pending:null,hold:Boolean(reason),holdReason:reason,
         ...(p.result==='rejected'?{rejectionCooldownUntil:Date.now()+300000}:{}),
         note:reason||(p.result==='rejected'?'交易被网站拒绝，未执行；五分钟后重新核对':`${a.action==='buy'?'买入':a.action==='sell'?'卖出':'预测下注'}已确认`)});
       if(p.result==='success')stockRecordIncome(p,{
@@ -5182,6 +5429,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       return true;
     }
     if(!p.key) {if(Date.now()-p.at>10000)stockFinish('尚未捕获属于脚本的原交易编号，保留记录，请核对',true);else say('等待原网页提交股市交易');return true;}
+    if(p.sendError){stockFinish(STOCK_SEND_ERROR,true);return true;}
     if(!stockActionEnabled(p.input.action)){stockFinish('原交易所属功能已暂停，保留原请求供手动核对');return true;}
     if(!stockOwnNative(p)) {stockFinish('本页没有匹配的原交易，请回原标签页核对；不新建交易',true);return true;}
     const fundingWait=stockCore.recoveryWait(m,stockConfig,stockLedger,p,Date.now());
@@ -5189,6 +5437,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const wait=p.retries?120000:30000;
     if(Date.now()-(p.lastRetryAt || p.at)<wait){say('等待股市原交易结果，不重复下单');return true;}
     if(p.retries>=2){stockFinish('原交易已核对两次仍未知，保留记录，请手动确认原交易',true);return true;}
+    if(shelterWatchController||shelterWatchRaid){say('等待避难所巡检完成，暂不确认股市原交易');return true;}
     const button=locator.pick([...document.querySelectorAll('button')].filter(b=>textOf(b)==='确认原交易'));
     if(!usable(button)) {stockFinish('原交易确认按钮尚不可用，保留记录，稍后核对');return true;}
     const key=`stock:recover:${p.id}:${p.retries}`;
@@ -5206,6 +5455,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   }
   function stockStep() {
     if(stockReload(true)){cancelStockRead();cancelQueued();}
+    if(stockRead?.background||stockController?.background)cancelStockRead();
+    if(stockWaitingForReceipt())return;
     if(!stockEntryAt&&stockLedger.nextAt>Date.now()&&!stockLedger.pending){stockBack();return;}
     if(!stockEnabled() && !stockEntryAt){say('股市自动操作未开启，可在面板配置额度与开关');return;}
     if(!stockEntryAt){stockEntryAt=Date.now();stockActions=0;stockReadFailures=0;stockLeave=false;stockUiWait=null;}
@@ -5214,6 +5465,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const dialogs=[...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].filter(visible);
     if(dialogs.length){handleNotice(dialogs,'股市弹窗等待你处理');return;}
     if(Date.now()<stockManualUntil){say('股市正在手动操作，自动操作等待一分钟');return;}
+    if(stockDeferredForDefense()){stockBack();return;}
     if(stockRecoverRejectedHold()){cancelStockRead();cancelQueued();}
     if(!stockLedger.pending&&stockLedger.rejectionCooldownUntil>Date.now()){stockBack();return;}
     if(!navigator.onLine){stockFinish('网络离线，保留股市记录，稍后检查');return;}
@@ -5229,12 +5481,22 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(!stockRead || Date.now()-stockRead.at>10000){readStock();return;}
     const m=stockRead.model;
     if(stockReconcile(m))return;
+    const choice=stockReview(m);
+    if(choice)stockExecute(m,choice);
+  }
+  function stockReview(m) {
     if(stockNative().length){stockFinish('存在手动股市原请求，请先在网页核对',true);return;}
     // 手动改变持仓后停止管理该模型，避免出售人工买入的股票。
     const owned={...stockLedger.owned},capacityWait=stockCapacityWait();let changed=capacityWait;
     for(const [id,o] of Object.entries(owned)) {
       const p=m.view.positions.find(p=>String(p.stockId)===id);
-      if(!o.manual && (p?.shares!==o.shares || p?.costBasisTokens!==o.cost)) {owned[id]={...o,manual:true};changed=true;}
+      if(!o.manual && (p?.shares!==o.shares || p?.costBasisTokens!==o.cost)) {owned[id]={...o,manual:true};changed=true;continue;}
+      if(!o.manual){
+        const stock=m.view.stocks.find(candidate=>String(candidate.id)===id);
+        const stalled=m.view.enabled&&stockCore.stalledQuote(stock,p,o,stockRead.at);
+        if(stalled&&stalled.at!==o.stalled?.at){owned[id]={...o,stalled};changed=true;}
+        else if(!stalled&&o.stalled){owned[id]={...o};delete owned[id].stalled;changed=true;}
+      }
     }
     const settlements=[];
     // A requested period archives the original rows before normal retention can compact them into totals.
@@ -5263,7 +5525,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(stockLedger.entries.length>=2000){stockFinish('股市账本暂满，暂停新交易，五分钟后核对结算与到期记录');return;}
     if(stockActions>=3){
       const last=stockLedger.entries.at(-1),sale=stockConfig.trade&&!stockConfig.observeOnly&&!stockLedger.hold&&!stockLedger.pending&&
-        last?.action==='sell'&&last.result==='success'&&last.confirmedAt>=stockEntryAt?stockCore.exitPlans(m,stockLedger,Date.now())[0]?.choice:null;
+        last?.action==='sell'&&last.result==='success'&&last.confirmedAt>=stockEntryAt?stockCore.exitPlans(m,stockLedger,Date.now(),stockConfig)[0]?.choice:null;
       const control=sale?stockControls(sale,m):{},button=sale?buttonIn(control.input?.parentElement?.parentElement,/^卖 \d+$/):null;
       // A previous partial order may leave an oversized quantity in the input. The next visit refills and rechecks it.
       const continuation=sale&&usable(control.input)&&visible(button)&&(Number(control.input.value)!==sale.shares||usable(button))?sale:null;
@@ -5276,6 +5538,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         `仅观察：${stockCore.waitReason(m,stockConfig,stockLedger,Date.now())}`);return;
     }
     if(!a){stockFinish(period.wait||stockAccountWait()||stockCore.waitReason(m,accountConfig,stockLedger,Date.now()));return;}
+    return a;
+  }
+  function stockExecute(m,a) {
+    if(shelterWatchController||shelterWatchRaid){say('等待避难所巡检完成，暂不提交股市卖单');return;}
     const control=stockControls(a,m),quantity=a.action==='predict'?a.betTokens:a.shares;
     if(!usable(control.input)){stockWaitForControl(a,control);return;}
     if(Number(control.input.value)!==quantity) {
@@ -5314,6 +5580,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   const SHELTER_STAFF = 'arkengine:auto-shelter:staff:v1';
   const SHELTER_GEAR = 'arkengine:auto-shelter:gear:v1';
   const SHELTER_OPTIMIZE = 'arkengine:auto-shelter:optimize:v1';
+  const SHELTER_DIAGNOSTICS = 'arkengine:auto-shelter:diagnostics:v1';
   const SHELTER_POPULATION = 'arkengine:auto-shelter:population:v1';
   const SHELTER_POPULATION_CONTINUOUS = 'arkengine:auto-shelter:population-continuous:v1';
   const SHELTER_LEVEL_TARGET = 'arkengine:auto-shelter:level-target:v1';
@@ -5321,11 +5588,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   const SHELTER_CONSTRUCTION = 'arkengine:auto-shelter:construction:v1';
   const SHELTER_CAMPAIGN = 'arkengine:auto-shelter:campaign:v1';
   const campaignFlags=['explore','quests','training','medical','radio','combatGear','defense','dailyGoals','help','craftDaily','surplusGear','caravanDaily','parentPreparation'];
+  const campaignOptions=['sodaEfficiency','sodaOvernight','sodaAdaptive','caravanReserve','caravanSoda'];
   const campaignNumbers={tier:[0,100],hours:[6,24],stimpaks:[0,10],reserve:[0,100],chance:[50,99],attempts:[1,3],trainTarget:[2,10],guardResidents:[0,200],guardPowerPercent:[0,100]};
   const campaignDefaults={explore:false,quests:false,training:false,medical:false,radio:false,combatGear:false,parentPreparation:true,
     tier:0,hours:6,stimpaks:2,reserve:2,chance:70,attempts:1,trainTarget:6,guardResidents:2,guardPowerPercent:50};
   const validCampaignConfig=v=>objectState(v)&&campaignFlags.every(k=>typeof v[k]==='boolean'||['defense','dailyGoals','help','craftDaily','surplusGear','caravanDaily','parentPreparation'].includes(k)&&v[k]===undefined)&&
-    (v.sodaEfficiency===undefined||typeof v.sodaEfficiency==='boolean')&&
+    campaignOptions.every(key=>v[key]===undefined||typeof v[key]==='boolean')&&
     Object.entries(campaignNumbers).every(([k,[min,max]])=>['guardResidents','guardPowerPercent'].includes(k)&&v[k]===undefined||Number.isInteger(v[k])&&v[k]>=min&&v[k]<=max);
   let shelterCampaign=loadState(localStorage,SHELTER_CAMPAIGN,campaignDefaults,'shelter',validCampaignConfig);
   shelterCampaign={...shelterCampaign,radio:false,parentPreparation:true};
@@ -5335,11 +5603,20 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   const workshopAutomatic=()=>shelterStaffMode!=='off';
   const campaignActive=()=>campaignFlags.some(k=>k!=='parentPreparation'&&shelterCampaign[k])||workshopAutomatic()||
     shelterStaffMode!=='off'&&!shelterStaffHold||shelterState.campaign?.roles?.some(r=>['parent','production','current'].includes(r.purpose));
+  const shelterIndustryFields=[['steel-target','steelTarget',10],['core-target','coreTarget',6],['machine-target','machineTarget',6]];
   const validConstructionConfig=v=>objectState(v)&&['build','upgrade','dig'].every(k=>typeof v[k]==='boolean')&&
+    ['worldClaims','worldGrowth','worldStaff','worldLife','worldFamily','worldIndustry','worldResearch'].every(key=>v[key]===undefined||typeof v[key]==='boolean')&&
+    (v.worldPriority===undefined||typeof v.worldPriority==='string'&&Object.hasOwn(shelterWorldRules(),v.worldPriority))&&
+    shelterIndustryFields.every(([,key,max])=>v[key]===undefined||Number.isInteger(v[key])&&v[key]>=0&&v[key]<=max)&&
     (v.budgetMode===undefined||['stock','daily'].includes(v.budgetMode))&&
     ['scrapLimit','partsLimit','scrapReserve','partsReserve'].every(k=>Number.isSafeInteger(v[k])&&v[k]>=0);
-  let shelterConstruction=loadState(localStorage,SHELTER_CONSTRUCTION,
-    {build:false,upgrade:false,dig:false,scrapLimit:0,partsLimit:0,scrapReserve:0,partsReserve:0},'shelter',validConstructionConfig);
+  function shelterConstructionSettings(storage) {
+    const saved=loadState(storage,SHELTER_CONSTRUCTION,
+      {build:false,upgrade:false,dig:false,scrapLimit:0,partsLimit:0,scrapReserve:0,partsReserve:0},'shelter',validConstructionConfig);
+    const defaults=!['worldClaims','worldGrowth','worldStaff','worldPriority'].some(key=>Object.hasOwn(saved,key));
+    return {...saved,worldGrowth:saved.worldGrowth??defaults,worldStaff:saved.worldStaff??defaults,worldClaims:saved.worldClaims??defaults};
+  }
+  let shelterConstruction=shelterConstructionSettings(localStorage);
   const constructionKind=kind=>['build','upgrade','dig'].includes(kind);
   let shelterBuildWork=null,shelterConstructionDone=false,shelterConstructionHeld=false,shelterConstructionNote='',shelterConstructionForm='';
   function populationTarget(storage=localStorage) {
@@ -5374,11 +5651,16 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   let shelterEnabled = localStorage.getItem(SHELTER_PREF) === 'true';
   let shelterStopFault='';
   const validShelterState = v => objectState(v) && Number.isFinite(v.nextAt) && typeof v.note === 'string' &&
+    (v.worldDuties===undefined||validShelterDuties(v.worldDuties))&&
+    (v.worldSwap===undefined||validShelterWorldSwap(v.worldSwap)&&v.worldSwap.step>0&&v.worldSwap.vaultNo===v.vaultNo)&&
+    (v.worldPeakEndsAt===undefined||Number.isSafeInteger(v.worldPeakEndsAt)&&v.worldPeakEndsAt>0)&&
+    (v.worldLastPeakEndsAt===undefined||Number.isSafeInteger(v.worldLastPeakEndsAt)&&v.worldLastPeakEndsAt>0)&&
     (v.checkRetryAt===undefined||Number.isSafeInteger(v.checkRetryAt)&&v.checkRetryAt>0) &&
     (v.hiddenUpgradeRetryAt===undefined||Number.isFinite(v.hiddenUpgradeRetryAt)&&v.hiddenUpgradeRetryAt>=0)&&
     (v.defenseWaitKey===undefined||typeof v.defenseWaitKey==='string')&&
     (v.rescueStops===undefined||Array.isArray(v.rescueStops)&&v.rescueStops.every(stop=>objectState(stop)&&Number.isSafeInteger(stop.room)&&
       stop.room>0&&['raiders','fire','rats','leak','beast'].includes(stop.kind)&&typeof stop.roster==='string'&&
+      (stop.observedAt===undefined||Number.isFinite(stop.observedAt))&&
       (stop.rejected===undefined||typeof stop.rejected==='boolean')))&&
     (v.pendingReadOnly === undefined || typeof v.pendingReadOnly === 'string' && v.pendingReadOnly.length > 0) &&
     (v.vaultNo === undefined || Number.isSafeInteger(v.vaultNo) && v.vaultNo > 0) &&
@@ -5387,6 +5669,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     (v.social===undefined||validShelterSocial(v.social))&&
     (v.caravan===undefined||validShelterCaravan(v.caravan))&&
     (v.sodaReceipts===undefined||validShelterSodaReceipts(v.sodaReceipts))&&
+    (v.scoutHistory===undefined||validShelterScoutHistory(v.scoutHistory))&&
     (v.constructionLedger===undefined||Array.isArray(v.constructionLedger)&&v.constructionLedger.every(e=>objectState(e)&&
       typeof e.id==='string'&&Number.isFinite(e.at)&&['scrap','parts'].every(k=>Number.isSafeInteger(e[k])&&e[k]>=0)));
   let shelterState = loadState(localStorage, SHELTER_STATE, { nextAt: 0, note: '等待首次检查' }, 'shelter',validShelterState);
@@ -5426,7 +5709,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       Number.isSafeInteger(v.before.construction.cells)&&v.before.construction.cells>=0&&
       JSON.stringify(v.targets)===JSON.stringify(shelterConstructionTargets(v.before.construction.project))&&
       (v.kind==='dig'?Number.isSafeInteger(v.targets[0])&&v.targets[0]>=2:
-        ['power','diner','water','scrap','quarters','storage','medbay','workshop','training','radio','armory','tailor'].includes(v.before.construction.project.type)&&
+        (['power','diner','water','scrap','quarters','storage','medbay','workshop','training','radio','armory','tailor'].includes(v.before.construction.project.type)||
+          v.before.construction.project.worldGrowth===true&&Object.hasOwn(shelterWorldRules(),v.before.construction.project.type))&&
         (v.before.construction.project.type!=='training'||['str','per','end','cha','int','agi','lck'].includes(v.before.construction.project.trainStat))&&
         (v.kind==='build'?Number.isSafeInteger(v.targets[1])&&v.targets[1]>=1&&Number.isSafeInteger(v.targets[2])&&v.targets[2]>=2&&v.targets[2]<8:
           Number.isSafeInteger(v.targets[0])&&v.targets[0]>0&&[2,3].includes(v.before.construction.project.level)))&&
@@ -5436,6 +5720,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       (v.before.room === null || Number.isSafeInteger(v.before.room))) &&
     (v.kind !== 'equip' || (v.targets.length === 2 || v.targets.length===3&&v.targets[2]==='weapon') && v.targets.slice(0,2).every(x => Number.isSafeInteger(x) && x > 0) &&
       (v.before.outfit === null || Number.isSafeInteger(v.before.outfit))) &&
+    (v.before.worldDuty===undefined||v.kind==='assign'&&validShelterDuties([v.before.worldDuty])&&v.before.worldDuty.origin===v.before.room&&
+      v.before.worldDuty.id===v.targets[0]&&v.before.worldDuty.room===v.targets[1]&&v.before.worldDuty.vaultNo===v.vaultNo)&&
+    (v.before.worldSwap===undefined||shelterWorldSwapMatches(v))&&
     (!(campaignKind(v.kind)||v.before.campaign)||validCampaignPending(v))&&
     (v.kind !== 'explore' || v.targets.length===2&&v.targets.every(x=>Number.isSafeInteger(x)&&x>0)&&
       objectState(v.before.explorer)&&v.before.explorer.id===v.targets[0]&&v.before.explorer.residentId===v.targets[1]&&
@@ -5468,15 +5755,23 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   const shelterDailyDeferred = new Set();
   let shelterBatchReloading = false;
   const shelterFields=Object.fromEntries([...shadow.querySelectorAll('[id^="shelter-"]')].map(element=>[element.id.slice(8),element]));
+  let worldFarmStock=null,worldShelterStock=null,worldDecisionCache=null;
+  shelterFields['order-details'].ontoggle=renderWorldOrders;
+  shelterFields['order-details'].oninput=renderWorldOrders;
   const shelterResources = { power: '电力', food: '食物', water: '净水', scrap: '废料', parts: '零件', stimpak: '治疗针' };
-  // 2026-11-03 公开前端：属性、基础小时产出、每批数量；等级倍率 1 / 1.5 / 2.1。
   const shelterRooms = { power: ['str','power',12,30], diner: ['agi','food',8,25], water: ['per','water',8,25],
     scrap: ['end','scrap',8,30], medbay: ['int','stimpak',.5,2], workshop: ['int','parts',.6,3],
+    smelter:['str','parts',1,4,'精密冶炼炉'],hydroponics:['per','food',10,30,'水培温室'],fusion_reactor:['int','power',28,60,'核聚变堆'],
+    freight_hub:['cha',null,0,0,'跨界货运站'],battery_bank:['int',null,0,0,'蓄电阵列'],cooling_tower:['end',null,0,0,'地热冷却塔'],
+    air_scrubber:['int',null,0,0,'空气净化穹顶'],radar_station:['per',null,0,0,'深空雷达站'],drone_bay:['agi',null,0,0,'无人机港'],
+    munitions_plant:['str',null,0,0,'弹药与军械厂'],mod_bench:['int',null,0,0,'装备改装台'],
+    surface_turret:['str',null,0,0,'地表哨塔'],awakening_pod:['int',null,0,0,'基因觉醒舱'],
     door: [], elevator: [], quarters: [], storage: [], training: [], armory: [], tailor: [], radio: [], sorter: ['lck',null,8,30] };
   // Public 2026-11-03 room definitions: label, base scrap price, unlock level.
   const shelterBuildRules = {power:['发电站',100,1],diner:['餐厅',100,1],water:['净水站',100,1],scrap:['废料回收站',80,1],
     quarters:['宿舍',120,1],storage:['仓库',80,2],medbay:['医务室',300,3],training:['训练室',400,4],
     workshop:['工坊',500,5],armory:['武器工坊',600,6],tailor:['服装工坊',600,6],radio:['电台',800,8]};
+  for(const type of Object.keys(shelterWorldRules()))shelterFields['world-priority'].add(new Option(shelterRooms[type][4],type));
   const achievementIds = Object.fromEntries([
     ['向下十层','depth-10'],['小小社区','pop-20'],['勤快管家','collect-10k'],['废土常客','explore-10'],
     ['消防队','incident-20'],['新生命','birth-1'],['第一件作品','craft-1'],['老手','resident-10'],
@@ -5497,7 +5792,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     shelterEnabled=storage.getItem(SHELTER_PREF)==='true';
     shelterState=loadState(storage,SHELTER_STATE,shelterState,'shelter',validShelterState);
     shelterPending=loadState(storage,SHELTER_PENDING,null,'shelter',validShelterPending);
-    shelterConstruction=loadState(storage,SHELTER_CONSTRUCTION,shelterConstruction,'shelter',validConstructionConfig);
+    shelterConstruction=shelterConstructionSettings(storage);
     shelterCampaign=loadState(storage,SHELTER_CAMPAIGN,shelterCampaign,'shelter',validCampaignConfig);
     shelterCampaign={...shelterCampaign,radio:false,parentPreparation:true};
     if(stateFault('shelter')||shelterStopFault)shelterEnabled=false;
@@ -5583,7 +5878,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     shelterWatchController?.abort(); shelterWatchController=null; shelterWatchRaid=null;
   }
   function shelterEmergency() {
-    return shelterEnabled&&shelterDefenseEnabled(shelterCampaign)&&shelterRead&&Date.now()-shelterRead.at<=10000&&
+    return shelterEnabled&&shelterRead&&shelterDefenseEnabled(shelterCampaign,shelterRead.model)&&Date.now()-shelterRead.at<=10000&&
       shelterRead.model.state.rooms.some(r=>r.incident?.kind==='raiders'||shelterLocalIncident(r));
   }
   function shelterObserveRaid(m,source) {
@@ -5612,14 +5907,16 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         person.hp<.9*(shelterHealth(person)?.max??0)).map(person=>person.id).sort((left,right)=>left-right),m.state.resources.stimpak]);
   }
   function shelterWatch() {
-    if(inShelter()){cancelShelterWatch();return false;}
+    const parked=()=>inShelter()&&(!shelterEntryAt||shelterLeave)&&shelterState.nextAt>Date.now()&&
+      !shelterPending&&!shelterController&&!shelterWorkConfirm&&!continueShelterAction;
+    if(inShelter()&&!parked()){cancelShelterWatch();return false;}
     if(shelterReload(true)){cancelShelterRead();cancelQueued();}
     if(!shelterEnabled||!shelterDefenseEnabled(shelterCampaign)||stateFault('shelter')||!navigator.onLine){
       cancelShelterWatch();return false;
     }
     if(!shelterWatchController&&Date.now()>=shelterWatchAt){
       const startedAt=Date.now();shelterWatchAt=Date.now()+30000;
-      const current=()=>shelterWatchController===controller&&enabled&&active&&!pageFrozen&&onPage()&&!inShelter()&&
+      const current=()=>shelterWatchController===controller&&enabled&&active&&!pageFrozen&&onPage()&&(!inShelter()||parked())&&
         localStorage.getItem(PREF)!=='false'&&localStorage.getItem(SHELTER_PREF)==='true'&&!accountStopReason();
       const controller=createReadSession(12000,current);shelterWatchController=controller;
       controller.fetch('/api/shelter',{cache:'no-store',credentials:'same-origin'})
@@ -5635,19 +5932,28 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
             pauseAccount('避难所巡检账号已切换，请核对原记录');return;
           }
           shelterWatchFailures=0;
+          if(shelterConstruction.worldGrowth&&Array.isArray(m.view.env?.unlockedTechs))m.worldPreview=true;
+          if(!shelterDefenseEnabled(shelterCampaign,m)){
+            shelterWatchRaid=null;shelterRaidTrace=null;
+            if(m.worldPreview)renderShelterWorld(m);
+            return;
+          }
           const raids=m.state.rooms.filter(r=>r.incident?.kind==='raiders'||shelterLocalIncident(r));
           const waitKey=shelterDefenseWaitKey(m),changed=Boolean(shelterState.defenseWaitKey&&waitKey!==shelterState.defenseWaitKey);
-          const recovery=!raids.length&&!shelterPending?shelterDefensePlan(m,shelterCampaign,
-            {...shelterState.campaign,families:shelterState.families,
+          const independentPending=!m.worldPreview&&!continueShelterAction&&shelterCanIsolateDefense(shelterPending,m,startedAt)?shelterPending.id:null;
+          const allowReturn=!shelterPending||independentPending&&!shelterPending.emergency&&!shelterStaffHold&&!shelterCampaignHeld;
+          const recovery=!m.worldPreview&&!raids.length&&allowReturn&&shelterState.campaign?.defense?.length?shelterDefensePlan(m,shelterCampaign,
+            {...shelterState.campaign,pending:shelterPending,families:shelterState.families,
               familyReserved:[...(shelterState.pair?[shelterState.pair.a,shelterState.pair.b]:[]),
-                ...(shelterState.swap?.people||[]).map(p=>p.id)]}).actions:[];
+                ...(shelterState.swap?.people||[]).map(p=>p.id)]}).actions.filter(action=>!shelterPending||
+                  shelterIndependentDefense(shelterPending,action,m,shelterCampaign,startedAt)):[];
           if((changed||recovery.length||raids.length&&(shelterPending||waitKey!==shelterState.defenseWaitKey))&&!m.view.switches.frozen&&!m.view.nameRequired){
             shelterObserveRaid(m,'patrol');
             // 原单已返回且当前快照可按原规则确认时，允许提前进入核对；巡检本身不清单或记账。
             const confirmedPending=shelterReadOnlyWait()&&shelterPending.result&&!continueShelterAction&&shelterConfirmed(m)?shelterPending.id:null;
-            const independentPending=!continueShelterAction&&shelterCanIsolateDefense(shelterPending,m,startedAt)?shelterPending.id:null;
             shelterWatchRaid={at:Date.now(),rooms:raids.length?raids.map(r=>r.id):[...new Set(recovery.map(c=>c.room))],confirmedPending,independentPending};cancelQueued();
           }else {shelterWatchRaid=null;shelterObserveRaid(m,'patrol');}
+          if(m.worldPreview&&!raids.length)renderShelterWorld(m);
         }).catch(error=>{
           if(current()){
             shelterWatchFailures++;shelterWatchAt=Date.now()+Math.min(300000,30000*2**Math.min(shelterWatchFailures,4));
@@ -5663,7 +5969,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const stockReturned=stockPending?.key&&Number.isFinite(stockPending.responseAt)&&
       stockPending.responseAt>=Math.max(stockPending.at,stockPending.lastRetryAt||0)&&
       (!stockRequests.length||stockOwnNative(stockPending,stockRequests));
-    if(plan||claimBlocksVisits()||farmEnabled&&farmPlan||nativePending().length||
+    if(stockSending.size||plan||claimBlocksVisits()||farmEnabled&&farmPlan||nativePending().length||
       cultivation.onPage()&&(cultivation.pending()||document.querySelector('#cultivation-encounter'))||
       (stockPending||stockRequests.length)&&!stockReturned||
       shelterPending&&shelterWatchRaid.confirmedPending!==shelterPending.id&&shelterWatchRaid.independentPending!==shelterPending.id||
@@ -5672,6 +5978,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const dialogs=[...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].filter(visible);
     if(dialogs.length||Date.now()<stockManualUntil||Date.now()<shelterExploreManualUntil){
       cancelQueued();say('已发现事件或复岗任务，等待人工操作结束后进入避难所');return true;
+    }
+    if(parked()){
+      saveShelter({...shelterState,nextAt:0,note:'驻留巡检发现事件或复岗任务，立即重新核对'});
+      cancelShelterWatch();cancelShelterRead();cancelQueued();shelterEntryAt=0;shelterLeave=false;
+      schedule(true);return true;
     }
     offer('shelter:emergency-visit','巡检发现事件或复岗任务，进入避难所核对并处理',()=>{
       if(shelterPending){
@@ -5686,7 +5997,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   }
   const shelterPresetPopulation=()=>200;
   const shelterPresetBudget=()=>localStorage.getItem(SHELTER_CONSTRUCTION)===null?
-      {budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0}:shelterConstruction;
+      {...shelterConstruction,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0}:shelterConstruction;
   function shelterRecommended() {
     const construction=shelterPresetBudget(),stock=shelterUsesStockBudget(construction),allow=stock||construction.scrapLimit>0;
     return {population:shelterPresetPopulation(),
@@ -5701,6 +6012,38 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     let until=Infinity;
     if(!stock)for(const entry of state.constructionLedger||[]){const expiry=entry.at+86400000;if(expiry>now)until=Math.min(until,expiry);}
     shelterBudgetView={state,pending,stock,cost,from:now,until};return cost;
+  }
+  function shelterFillConstruction() {
+    const configText=JSON.stringify(shelterConstruction);
+    if(shelterConstructionForm===configText)return;
+    shelterFields['stock-budget'].checked=shelterUsesStockBudget(shelterConstruction);
+    shelterFields['world-claims'].checked=shelterConstruction.worldClaims===true;
+    shelterFields['world-growth'].checked=shelterConstruction.worldGrowth===true;
+    shelterFields['world-staff'].checked=shelterConstruction.worldStaff===true;
+    shelterFields['world-life'].checked=shelterConstruction.worldLife===true;
+    shelterFields['world-family'].checked=shelterConstruction.worldFamily===true;
+    shelterFields['world-industry'].checked=shelterConstruction.worldIndustry===true;
+    shelterFields['world-research'].checked=shelterConstruction.worldResearch===true;
+    shelterFields['research-details'].hidden=!shelterFields['world-research'].checked;
+    setPanelText(shelterFields['research-report'],'等待核对科技与库存。');
+    shelterFields['world-priority'].value=shelterConstruction.worldPriority??'';
+    for(const [id,key] of shelterIndustryFields)shelterFields[id].value=shelterConstruction[key]??0;
+    for(const kind of ['build','upgrade','dig'])shelterFields[kind].checked=shelterConstruction[kind];
+    for(const [id,key] of [['scrap-limit','scrapLimit'],['parts-limit','partsLimit'],['scrap-reserve','scrapReserve'],['parts-reserve','partsReserve']])
+      shelterFields[id].value=shelterConstruction[key];
+    shelterConstructionForm=configText;
+  }
+  function shelterFillCampaign() {
+    const configText=JSON.stringify(shelterCampaign);
+    if(shelterCampaignForm===configText)return;
+    for(const key of campaignFlags)shelterFields[`campaign-${key}`].checked=key==='parentPreparation'?shelterCampaign[key]!==false:Boolean(shelterCampaign[key]);
+    const legacy=shelterCampaign.defense===undefined&&shelterDefenseEnabled(shelterCampaign);
+    shelterFields['campaign-defense'].indeterminate=legacy;
+    shelterFields['defense-legacy'].hidden=!legacy;
+    for(const key of campaignOptions)shelterFields[`campaign-${key}`].checked=Boolean(shelterCampaign[key]);
+    shelterFields['campaign-caravanSoda'].disabled=!shelterCampaign.caravanReserve;
+    for(const key of Object.keys(campaignNumbers))shelterFields[`campaign-${key}`].value=shelterCampaign[key]??campaignDefaults[key];
+    shelterCampaignForm=configText;
   }
   function shelterHint() {
     if (stateFault('shelter')||shelterStopFault) shelterEnabled = false;
@@ -5732,30 +6075,19 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     setPanelText(shelterFields.development,shelterState.development || '检查避难所后比较建造、升级和扩容。建议不会自动花费资源。');
     const trace=shelterState.developmentTrace;
     if(trace!==shelterShownTrace){setPanelText(shelterFields['development-trace'],shelterDevelopmentTraceText(trace));shelterShownTrace=trace;}
-    const configText=JSON.stringify(shelterConstruction);
-    if(shelterConstructionForm!==configText){
-      shelterFields['stock-budget'].checked=shelterUsesStockBudget(shelterConstruction);
-      for(const kind of ['build','upgrade','dig'])shelterFields[kind].checked=shelterConstruction[kind];
-      for(const [id,key] of [['scrap-limit','scrapLimit'],['parts-limit','partsLimit'],['scrap-reserve','scrapReserve'],['parts-reserve','partsReserve']])
-        shelterFields[id].value=shelterConstruction[key];
-      shelterConstructionForm=configText;
-    }
+    shelterFillConstruction();
     const stock=shelterUsesStockBudget(shelterConstruction),cost=shelterPanelCost(stock,Date.now());
     setPanelText(shelterFields['construction-status'],
       `${['build','upgrade','dig'].some(k=>shelterConstruction[k])?'按已开启项目执行':'自动建设未开启'}；${stock?
         `按实际库存，未决预留 ${cost.scrap} 废料 / ${cost.parts} 零件，另保留 ${shelterConstruction.scrapReserve} / ${shelterConstruction.partsReserve}`:
         `自定义24小时已用或预留 ${cost.scrap}/${shelterConstruction.scrapLimit} 废料、${cost.parts}/${shelterConstruction.partsLimit} 零件`}。${shelterConstructionNote||shelterState.constructionNote||''}`);
     setPanelText(shelterFields.operations,shelterState.operations || '检查后显示停产、供应、施工和废土返程情况。');
-    if(shelterCampaignForm!==JSON.stringify(shelterCampaign)){
-      for(const k of campaignFlags)shelterFields[`campaign-${k}`].checked=k==='defense'?shelterDefenseEnabled(shelterCampaign):k==='parentPreparation'?shelterCampaign[k]!==false:shelterCampaign[k];
-      shelterFields['campaign-sodaEfficiency'].checked=Boolean(shelterCampaign.sodaEfficiency);
-      for(const k of Object.keys(campaignNumbers))shelterFields[`campaign-${k}`].value=shelterCampaign[k]??campaignDefaults[k];
-      shelterCampaignForm=JSON.stringify(shelterCampaign);
-    }
+    shelterFillCampaign();
     setPanelText(shelterFields['campaign-status'],shelterCampaignNote||shelterState.campaignNote||'保存设置后，检查时显示统一人员预留和阻塞原因。');
     setPanelProperty(shelterFields.staff,'value',shelterStaffMode);
     setPanelProperty(shelterFields.gear,'checked',shelterGear);
     setPanelProperty(shelterFields.optimize,'checked',shelterOptimize);
+    setPanelProperty(shelterFields.diagnostics,'checked',localStorage.getItem(SHELTER_DIAGNOSTICS)==='true');
     setPanelProperty(shelterFields['explore-claim'],'checked',shelterExploreClaim);
     setPanelText(shelterFields['explore-status'],shelterExploreClaim||shelterCampaign.explore?
       shelterExploreNote||shelterState.exploreNote||'库存足够时领取已归来的探险；出发、召回和周任务按养成模块开关执行。':'探险自动领取未开启。');
@@ -5852,6 +6184,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     write(SHELTER_PREF,'true');shelterEnabled=true;
     shelterLeave=false;shelterUiWait=null;shelterCollection=null;
     shelterCampaignForm='';shelterConstructionForm='';shelterCampaignNote='';shelterConstructionNote='';
+    shelterFillCampaign();
     schedule();
   });
   shelterControl('toggle','click', () => {
@@ -5859,6 +6192,14 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     cancelShelterAuxReads();
     cancelShelterRead(); cancelQueued(); shelterLeave = false; shelterUiWait = null; shelterCollection = null;
     saveShelter({ ...shelterState, nextAt: 0, checkRetryAt:undefined,note: shelterEnabled ? '等待检查' : '人工暂停' }); schedule();
+  });
+  shelterFields.diagnostics.addEventListener('change',event=>{
+    const input=event.target,value=String(input.checked);
+    try{
+      localStorage.setItem(SHELTER_DIAGNOSTICS,value);
+      if(localStorage.getItem(SHELTER_DIAGNOSTICS)!==value)throw Error('设置未保存');
+      say(input.checked?'下次普通布局检查起记录详细诊断，不改变操作授权':'已关闭详细诊断，保留原有日志');
+    }catch{input.checked=!input.checked;say('详细诊断设置未保存，请检查本地存储');}
   });
   shelterControl('check','click', () => {
     if (!shelterEnabled) { say('请先开启避难所'); return; }
@@ -5892,7 +6233,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     const expiredMaxed=p.targets[1]===null&&Date.now()-p.at>=300000&&resident.roomId===p.before.room&&original?.type==='training'&&
       ['str','per','end','cha','int','agi','lck'].includes(original.trainStat)&&resident.stats?.[original.trainStat]>=10;
-    const retainedTraining=resident.roomId===p.before.room&&!expiredMaxed?shelterCurrentTrainingFinish(m,resident,original):null;
+    const retainedTraining=resident.roomId===p.before.room&&!expiredMaxed&&shelterTrainingValue(resident,original?.trainStat)>0?
+      shelterCurrentTrainingFinish(m,resident,original):null;
     if(resident.roomId===p.before.room&&!expiredMaxed&&!retainedTraining)return null;
     return {resident:resident.id,from:p.before.room,currentRoom:resident.roomId,snapshotAt:m.now,
       ...(retainedTraining?{retainedTraining}:{}),
@@ -5940,22 +6282,52 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     shelterExploreNote='';shelterExploreSkipped.clear();cancelShelterRead();cancelQueued();
     saveShelter({...shelterState,exploreNote:'',nextAt:0,note:'探险归来领取设置已更新'});schedule();
   });
+  shelterFields['campaign-caravanReserve'].addEventListener('change',()=>{
+    const auto=shelterFields['campaign-caravanSoda'];
+    auto.disabled=!shelterFields['campaign-caravanReserve'].checked;
+    if(auto.disabled)auto.checked=false;
+  });
   shelterControl('campaign-save','click',()=>{
+    if(shelterCampaignForm!==JSON.stringify(shelterCampaign)){
+      shelterFillCampaign();say('探险设置已变化，请按当前设置重新核对');return;
+    }
     const next={};for(const k of campaignFlags)next[k]=shelterFields[`campaign-${k}`].checked;
+    if(shelterFields['campaign-defense'].indeterminate&&!next.defense)delete next.defense;
     next.radio=false;next.parentPreparation=true;
-    next.sodaEfficiency=shelterFields['campaign-sodaEfficiency'].checked;
+    for(const key of campaignOptions)
+      next[key]=shelterFields[`campaign-${key}`].checked;
+    if(next.caravanSoda&&!next.caravanReserve){say('自动交付三星单需要同时开启三星材料预留');return;}
     for(const k of Object.keys(campaignNumbers)){const value=shelterFields[`campaign-${k}`].value.trim();next[k]=value===''?NaN:Number(value);}
     if(!validCampaignConfig(next)){say('探险与养成数值须为输入框范围内的整数');return;}
     const raw=JSON.stringify(next);localStorage.setItem(SHELTER_CAMPAIGN,raw);
     if(localStorage.getItem(SHELTER_CAMPAIGN)!==raw)throw Error('探险设置未保存');
     shelterCampaign=next;shelterCampaignNote='探险与养成设置已保存，等待核对人员及补给';
+    shelterFillCampaign();
     shelterCampaignHeld='';
     if(shelterRecallWork)shelterRecallWork.cancelled=true;
     if(shelterBuildWork)shelterBuildWork.cancelled=true;
     cancelQueued();cancelShelterRead();saveShelter({...shelterState,nextAt:0,campaignNote:shelterCampaignNote});schedule();
   });
+  shelterFillCampaign();
+  shelterFillConstruction();
   shelterControl('development-save','click',()=>{
+    if(shelterConstructionForm!==JSON.stringify(shelterConstruction)){
+      shelterFillConstruction();say('建设设置已变化，请按当前设置重新核对');return;
+    }
     const next={budgetMode:shelterFields['stock-budget'].checked?'stock':'daily'};
+    next.worldClaims=shelterFields['world-claims'].checked;
+    next.worldGrowth=shelterFields['world-growth'].checked;
+    next.worldStaff=shelterFields['world-staff'].checked;
+    if(shelterFields['world-life'].checked)next.worldLife=true;
+    if(shelterFields['world-family'].checked)next.worldFamily=true;
+    if(shelterFields['world-industry'].checked)next.worldIndustry=true;
+    if(shelterFields['world-research'].checked)next.worldResearch=true;
+    if(shelterFields['world-priority'].value)next.worldPriority=shelterFields['world-priority'].value;
+    for(const [id,key,max] of shelterIndustryFields){
+      const target=shelterFields[id].valueAsNumber;
+      if(!Number.isInteger(target)||target<0||target>max){say(`工业预留份数请输入 0 到 ${max} 的整数`);return;}
+      if(target)next[key]=target;
+    }
     for(const kind of ['build','upgrade','dig'])next[kind]=shelterFields[kind].checked;
     for(const [id,key] of [['scrap-limit','scrapLimit'],['parts-limit','partsLimit'],['scrap-reserve','scrapReserve'],['parts-reserve','partsReserve']]){
       const raw=shelterFields[id].value.trim();next[key]=raw===''?NaN:Number(raw);
@@ -5963,9 +6335,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(!validConstructionConfig(next)||!shelterUsesStockBudget(next)&&['build','upgrade'].some(k=>next[k])&&next.scrapLimit===0){say('建设额度和保留量请输入非负整数；自定义日限额模式开启建房或升级时废料额度须大于0');return;}
     const raw=JSON.stringify(next);localStorage.setItem(SHELTER_CONSTRUCTION,raw);
     if(localStorage.getItem(SHELTER_CONSTRUCTION)!==raw)throw Error('建设设置未保存');
-    shelterConstruction=next;shelterConstructionNote='建设设置已保存';
+    shelterConstruction=next;shelterFillConstruction();shelterConstructionNote='建设设置已保存';
     if(shelterBuildWork)shelterBuildWork.cancelled=true;
-    cancelQueued();cancelShelterRead();saveShelter({...shelterState,nextAt:0,constructionNote:shelterConstructionNote});schedule();
+    cancelQueued();cancelShelterRead();saveShelter({...shelterState,nextAt:0,constructionNote:shelterConstructionNote,
+      ...(!next.worldGrowth||!next.worldLife||!next.worldStaff?{worldSwap:undefined}:{})});schedule();
   });
   function shelterUserInteraction(event) {
     if(!event.isTrusted||!inShelter()||event.composedPath().includes(host))return false;
@@ -5988,7 +6361,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if(work?.dialogBefore&&(!work.dialog||work.dialog.contains(event.target)))work.manual=true;
     }
     if(event.type!=='input'&&shelterWorkConfirm){shelterWorkConfirm.manual=true;cancelQueued();}
-    if(!shelterCampaignEditing&&(campaignActive()||shelterExploreClaim||['build','upgrade','dig'].some(k=>shelterConstruction[k]))){
+    if(!shelterCampaignEditing&&(campaignActive()||shelterExploreClaim||shelterConstruction.worldClaims||shelterConstruction.worldGrowth||['build','upgrade','dig'].some(k=>shelterConstruction[k]))){
       if(shelterBuildWork)shelterBuildWork.cancelled=true;
       if(shelterRecallWork){
         if(shelterRecallWork.dialog?.contains(event.target)){shelterRecallWork=null;shelterCampaignHeld='你已接手召回窗口，等待你处理';}
@@ -6016,7 +6389,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     shelterStaffHold = Boolean(shelterState.swap);
     shelterStaffNote = shelterStaffHold ? '设置已改变，本轮停止人员调整；已完成的换位步骤保留。' : '';
     cancelShelterRead(); cancelQueued();
-    saveShelter({ ...shelterState,swap:null,nextAt:0,note:'人员管理设置已更新' }); schedule();
+    saveShelter({ ...shelterState,swap:null,worldSwap:undefined,nextAt:0,note:'人员管理设置已更新' }); schedule();
   });
   shelterControl('population','change',event => {
     const value = 200;event.target.value='200';
@@ -6056,18 +6429,59 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       shelterStaffHold = Boolean(shelterState.swap);
       shelterStaffNote = shelterStaffHold ? '设置已改变，本轮停止人员调整；已完成的换位步骤保留。' : '';
       cancelShelterRead(); cancelQueued();
-      saveShelter({...shelterState,swap:null,nextAt:0,note:'生产强化设置已更新'}); schedule();
+      saveShelter({...shelterState,swap:null,worldSwap:undefined,nextAt:0,note:'生产强化设置已更新'}); schedule();
     });
   }
-  function shelterWorkerRate(s, now, env, p, r) {
+  function shelterWorkerRate(s, now, env, p, r, climate) {
     const [stat,resource,base] = shelterRooms[r.type] || [];
-    if (!resource || r.builtAt > now || r.incident || r.unpowered || r.upgradeAt !== null) return 0;
+    if (!resource || r.builtAt > now || r.sleeping || r.incident || r.unpowered || r.upgradeAt !== null) return 0;
     const bonus = s.items.find(item => item.id === p.outfitId)?.bonus?.[stat] ?? 0;
     if (!Number.isFinite(bonus) || bonus < 0) throw Object.assign(new Error('避难所装备规则变化'),{shelterField:'item.bonus'});
     const events = (env?.events || []).filter(e => e.kind === 'production' && e.startsAt <= now && now < e.endsAt);
     return base*[0,1,1.5,2.1][r.level]*(.5+Math.min(17,p.stats[stat]+bonus)/10)*(.6+.4*Math.min(100,p.happiness)/100)*
       (1+(Math.min(50,1+Math.floor(Math.sqrt(p.xp/3)))-1)*.01)*(1+.03*(s.legacy?.perks?.production || 0))*
-      Math.min(150,Math.max(100,...events.map(e => e.percent)))/100;
+      Math.min(150,Math.max(100,...events.map(e => e.percent)))/100*(climate?.multipliers.get(r.id)??1)*(r.damaged ? .7 : 1);
+  }
+  const shelterHeatUnits={smelter:3,fusion_reactor:4,munitions_plant:4,mod_bench:2,awakening_pod:3};
+  function shelterClimate(state,now,excluded=null) {
+    if(!state.rooms?.some(room=>shelterRooms[room.type]?.[4]||room.sleeping||room.damaged))return null;
+    const staffed=new Set(state.residents.filter(person=>person.away===null&&person.deadAt===null&&person.adultAt<=now&&!excluded?.has(person.id))
+      .map(person=>person.roomId));
+    const active=room=>!room.sleeping&&!room.unpowered&&room.upgradeAt===null;
+    const working=room=>active(room)&&!room.incident&&staffed.has(room.id);
+    const heat=room=>active(room)?(shelterHeatUnits[room.type]||0)*room.width*room.level:0;
+    const adjacent=(room,other)=>room.id!==other.id&&Number.isInteger(room.col)&&Number.isInteger(other.col)&&
+      (room.col+room.width===other.col||other.col+other.width===room.col);
+    const groups=new Map(),multipliers=new Map(),floors=[];
+    for(const room of state.rooms)if(room.builtAt<=now){
+      if(!groups.has(room.floor))groups.set(room.floor,[]);
+      groups.get(room.floor).push(room);
+    }
+    for(const [floor,rooms] of groups){
+      const total=rooms.reduce((sum,room)=>sum+heat(room),0);
+      const towers=rooms.filter(room=>room.type==='cooling_tower'&&working(room));
+      const cooling=towers.reduce((sum,tower)=>sum+tower.level*(6*tower.width+
+        (rooms.some(room=>heat(room)>0&&adjacent(tower,room))?4:0)),8);
+      const boost=Math.min(.24,.08*towers.reduce((sum,tower)=>sum+tower.width,0));
+      const efficiency=Math.max(.55,1-Math.max(0,total-cooling)/cooling*.35);
+      if(total||towers.length)floors.push({floor,heat:total,cooling,boost,efficiency});
+      for(const room of rooms){
+        if(!shelterRooms[room.type][1])continue;
+        const near=types=>rooms.some(other=>types.includes(other.type)&&working(other)&&adjacent(room,other));
+        const synergy=room.type==='smelter'&&near(['power','fusion_reactor'])?1.2:
+          room.type==='hydroponics'&&near(['water','diner'])?1.15:1;
+        multipliers.set(room.id,(1+boost)*efficiency*synergy);
+      }
+    }
+    return {multipliers,floors};
+  }
+  function shelterPowerFactor(env,now) {
+    const disaster=env?.disaster;
+    if(disaster?.type!=='deep_freeze'||!(disaster.prepEndsAt<=now&&now<disaster.peakEndsAt))return 1;
+    return env.unlockedTechs?.includes('tech_grid_stabilizer')?1.35:1.6;
+  }
+  function shelterPartCost(type) {
+    return type==='smelter'?4:type==='workshop'?6:0;
   }
   function shelterStoredItems(s) {
     const worn=new Set(s.residents.flatMap(p=>[p.weaponId,p.outfitId]));
@@ -6110,14 +6524,15 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     // Public page's tw(): 10-minute ticks, at most 24 hours, rate sampled at the start of that window.
     const from=Math.max(s.lastSettledAt,now-86400000);
     const workers=s.residents.filter(p=>p.roomId===r.id && p.away===null && p.deadAt===null && p.adultAt<=from).slice(0,r.width*2);
-    const increment=workers.reduce((sum,p)=>sum+shelterWorkerRate(s,from,env,p,r),0)/6;
+    const climate=bounds.climate===undefined?shelterClimate(s,from):bounds.climate,unitCost=shelterPartCost(r.type);
+    const increment=workers.reduce((sum,p)=>sum+shelterWorkerRate(s,from,env,p,r,climate),0)/6;
     const automatic=(s.handies || []).some(h=>h.floor===r.floor),maxStored=16*batch;
     let scrap=bounds.scrapBudget??s.resources.scrap,capacity=bounds.capacityBudget??(cap-s.resources[resource]);
     for(let i=0;i<steps;i++) {
       const beforeStored=result.stored,beforeCollected=result.autoCollected,beforeScrap=result.scrapConsumed,beforeFeed=scrap,beforeCapacity=capacity;
       if(increment>0) {
         let made=Math.min(increment,Math.max(0,maxStored-result.stored));
-        if(r.type==='workshop') {made=Math.min(made,scrap/6);scrap-=6*made;result.scrapConsumed+=6*made;}
+        if(unitCost) {made=Math.min(made,scrap/unitCost);scrap-=unitCost*made;result.scrapConsumed+=unitCost*made;}
         result.stored+=Math.max(0,made);
       }
       if(automatic) {
@@ -6134,11 +6549,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const rooms=new Map(),amounts={},automatic={},totals={},uncertainRooms=[];
     const built=s.rooms.filter(r=>r.builtAt<=now),elapsed=Math.max(0,now-s.lastSettledAt);
     const active=Math.floor(Math.min(86400000,elapsed)/600000)>0;
+    const climate=active?shelterClimate(s,Math.max(s.lastSettledAt,now-86400000)):null;
     const rows=built.map(room=>{
       const [,resource,,base]=shelterRooms[room.type],batch=(base||0)*room.width*[0,1,1.5,2.1][room.level];
-      const native=shelterStoredProjection(s,room,now,env,caps[resource]);
+      const native=shelterStoredProjection(s,room,now,env,caps[resource],{climate});
       const maximum=resource&&active?shelterStoredProjection(s,room,now,env,caps[resource],
-        {scrapBudget:Number.MAX_SAFE_INTEGER,capacityBudget:Number.MAX_SAFE_INTEGER}):native;
+        {climate,scrapBudget:Number.MAX_SAFE_INTEGER,capacityBudget:Number.MAX_SAFE_INTEGER}):native;
       return {room,resource,batch,native,maximum,robot:(s.handies||[]).some(h=>h.floor===room.floor)};
     });
     const feedDemand=rows.reduce((n,r)=>n+r.maximum.scrapConsumed,0);
@@ -6152,22 +6568,23 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       // The page estimates each room independently; it does not establish server processing order.
       // Lower bounds leave other rooms their maximum demand. Upper bounds are for capacity checks,
       // never inventory credits. They need not all be attainable in the same processing order.
-      const feedLow=room.type==='workshop'?Math.max(0,s.resources.scrap-(feedDemand-maximum.scrapConsumed)):0;
-      const ownFeedUpper=room.type==='workshop'?Math.min(maximum.scrapConsumed,s.resources.scrap+incomingScrap):0;
+      const unitCost=shelterPartCost(room.type);
+      const feedLow=unitCost?Math.max(0,s.resources.scrap-(feedDemand-maximum.scrapConsumed)):0;
+      const ownFeedUpper=unitCost?Math.min(maximum.scrapConsumed,s.resources.scrap+incomingScrap):0;
       const free=Math.max(0,caps[resource]-s.resources[resource]);
       const autoHigh=robot?Math.min(maximum.autoCollected,Math.floor(free+(resource==='scrap'?feedUpper:0))):0;
       const capacityLow=Math.max(0,free-((autoPotential[resource]||0)-maximum.autoCollected));
-      const lower=room.type==='workshop'||robot?shelterStoredProjection(s,room,now,env,caps[resource],
-        {scrapBudget:feedLow,capacityBudget:capacityLow}):native;
-      const feedUncertain=room.type==='workshop'&&ownFeedUpper>lower.scrapConsumed+1e-9;
+      const lower=unitCost||robot?shelterStoredProjection(s,room,now,env,caps[resource],
+        {climate,scrapBudget:feedLow,capacityBudget:capacityLow}):native;
+      const feedUncertain=unitCost>0&&ownFeedUpper>lower.scrapConsumed+1e-9;
       const autoUncertain=robot&&(autoHigh>lower.autoCollected+1e-9||incomingScrap>0&&feedUncertain);
       let stored=lower.stored,storedUpper=native.stored;
       if(feedUncertain&&!robot){
-        storedUpper=shelterStoredProjection(s,room,now,env,caps[resource],{scrapBudget:ownFeedUpper}).stored;
+        storedUpper=shelterStoredProjection(s,room,now,env,caps[resource],{climate,scrapBudget:ownFeedUpper}).stored;
       }else if(robot&&(feedUncertain||autoUncertain)){
-        const producedLow=room.type==='workshop'?lower.scrapConsumed/6:
+        const producedLow=unitCost?lower.scrapConsumed/unitCost:
           Math.max(0,lower.stored+lower.autoCollected-room.stored);
-        const producedHigh=room.type==='workshop'?ownFeedUpper/6:
+        const producedHigh=unitCost?ownFeedUpper/unitCost:
           Math.max(0,maximum.stored+maximum.autoCollected-room.stored);
         stored=Math.max(0,room.stored+producedLow-autoHigh);
         storedUpper=Math.min(Math.max(room.stored,16*batch),room.stored+producedHigh);
@@ -6184,7 +6601,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       Math.max(0,Math.floor(caps[resource]-s.resources[resource]+(resource==='scrap'?feedUpper:0))));
     if(totals.parts!==undefined){
       const stored=rows.filter(r=>r.resource==='parts').reduce((n,r)=>n+r.room.stored,0);
-      totals.parts=Math.min(totals.parts,stored+feedUpper/6);
+      const efficientFeed=Math.min(feedUpper,rows.filter(row=>row.room.type==='smelter').reduce((sum,row)=>sum+row.maximum.scrapConsumed,0));
+      totals.parts=Math.min(totals.parts,stored+efficientFeed/4+(feedUpper-efficientFeed)/6);
     }
     return {rooms,amounts,automatic,totals,scrapConsumedUpper:feedUpper,uncertainRooms};
   }
@@ -6195,11 +6613,14 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   }
   function shelterCapacity(rooms,storagePerk,extraStorage=0) {
     const storage=rooms.filter(r=>r.type==='storage').reduce((n,r)=>n+r.width*r.level,extraStorage);
+    const units=type=>rooms.reduce((sum,room)=>sum+(room.type===type&&!room.sleeping?room.width*room.level:0),0);
+    const battery=800*units('battery_bank'),greenhouse=300*units('hydroponics');
     const caps=Object.fromEntries(Object.keys(shelterResources).map(key=>{
       const [base,warehouse,room]=key==='scrap'?[1500,1200,600]:key==='parts'?[100,60,40]:
         key==='stimpak'?[10,5,5]:[600,400,250];
       const cells=rooms.filter(r=>shelterRooms[r.type][1]===key).reduce((n,r)=>n+r.width*[0,1,1.5,2.1][r.level],0);
-      return [key,Math.floor((base+warehouse*storage+room*cells)*(1+.05*storagePerk))];
+      const extra=key==='power'?battery:key==='food'||key==='water'?greenhouse:0;
+      return [key,Math.floor((base+warehouse*storage+room*cells+extra)*(1+.05*storagePerk))];
     }));
     return {caps,itemCap:20+10*storage,populationCap:Math.min(200,
       rooms.filter(r=>r.type==='quarters').reduce((n,r)=>n+r.width*(2+2*r.level),0))};
@@ -6247,38 +6668,2670 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       for(const stat of ['str','per','end','cha','int','agi','lck'])requireField(finite(resident.stats?.[stat]),`resident.stats.${stat}`);
     }
     const production = Object.fromEntries(Object.keys(shelterResources).map(k => [k,0]));
-    const shared=shelterSharedProjection(s,now,view.env,caps);
+    const shared=shelterSharedProjection(s,now,view.env,caps),climate=shelterClimate(s,now);
     const rooms = built.map(r => {
       const [stat,resource,base,batchBase] = shelterRooms[r.type];
       const workers = atHome.filter(p => p.roomId === r.id && p.adultAt <= now).slice(0,r.width*2);
       let rate = 0;
       if (resource && !r.incident && !r.unpowered && r.upgradeAt === null) {
         perk('production');
-        rate = workers.reduce((n,p) => n+shelterWorkerRate(s,now,view.env,p,r),0);
+        rate = workers.reduce((n,p) => n+shelterWorkerRate(s,now,view.env,p,r,climate),0);
         requireField(finite(rate),'production.rate');
         production[resource] += rate;
       }
       const batch = resource ? batchBase*r.width*multiplier(r) : 0;
       const projected=shared.rooms.get(r.id);
-      return { id:r.id, resource, rate, batch, ...projected, automatic:(s.handies || []).some(h=>h.floor===r.floor), workers:workers.length };
+      return { id:r.id, resource, rate, batch, ...projected, automatic:(s.handies || []).some(h=>h.floor===r.floor), workers:workers.length,
+        ...(resource==='parts'?{unitCost:shelterPartCost(r.type)}:{}) };
     });
     const mouths = atHome.reduce((n,p) => n+(p.adultAt <= now ? 1 : .5),0);
-    const power = built.reduce((n,r) => n+(['door','elevator','power'].includes(r.type) ? 0 :
-      (shelterRooms[r.type][3] ? 1 : .5)*r.width*r.level),0);
+    const powerFactor=shelterPowerFactor(view.env,now);
+    const power = built.reduce((n,r) => n+(r.sleeping||['door','elevator','power','fusion_reactor','battery_bank'].includes(r.type) ? 0 :
+      (shelterRooms[r.type][3] ? 1 : .5)*r.width*r.level),0)*powerFactor;
     return { view, state:s, now, ...capacity, rooms, production, demand:{power,food:mouths,water:mouths},
+      worldPreview:!!climate||powerFactor!==1,floors:climate?.floors||[],
       projection:{uncertainRooms:shared.uncertainRooms,scrapConsumedUpper:shared.scrapConsumedUpper} };
+  }
+  function shelterNetScrap(model) {
+    const savings=model.rooms.reduce((sum,room)=>sum+(room.unitCost===4?2*room.rate:0),0);
+    return model.production.scrap-6*model.production.parts+savings;
+  }
+  function shelterRecipe({steel,cores,machines}) {
+    return {parts:12*steel+15*cores+18*machines,scrap:320*steel+450*cores+500*machines,soda:cores+machines};
+  }
+  function shelterIndustryEnabled(model,config) {
+    return !!(model?.worldPreview&&config.worldGrowth&&config.worldIndustry);
+  }
+  function shelterIndustryNeeded(model,config) {
+    const tech=shelterWorldRules()[config.worldPriority]?.[2];
+    return !!(config.steelTarget||config.coreTarget||config.machineTarget||
+      tech&&!model.state.rooms.some(room=>room.type===config.worldPriority)&&!model.view.env?.unlockedTechs?.includes(tech));
+  }
+  function shelterTechRoute(view,tech,root) {
+    const count=x=>Number.isSafeInteger(x)&&x>=0;
+    if(!Array.isArray(tech?.nodes)||!Array.isArray(view.env?.unlockedTechs)||typeof tech.techTreeEnabled!=='boolean')return null;
+    const nodes=new Map(tech.nodes.map(row=>[row?.key,row])),done=new Set(),path=new Set();
+    let alloy=0,credits=0,prints=0;
+    // Two branches may share a prerequisite. Only the current recursion path detects a cycle.
+    const visit=key=>{
+      if(done.has(key))return true;
+      const node=nodes.get(key);
+      if(!node||typeof key!=='string'||path.has(key)||node.unlocked!==view.env.unlockedTechs.includes(key))return false;
+      if(node.unlocked)return true;
+      path.add(key);
+      if(!Array.isArray(node.prerequisites)||!node.prerequisites.every(visit)||
+        ![node.alloySteelCost,node.creditsCost,node.blueprintCost].every(count))return false;
+      path.delete(key);done.add(key);
+      alloy+=node.alloySteelCost;credits+=node.creditsCost;prints+=node.blueprintCost;
+      return true;
+    };
+    if(nodes.size!==tech.nodes.length||!visit(root)||![alloy,credits,prints].every(count))return null;
+    return {alloy,credits,prints,steps:Array.from(done,key=>nodes.get(key))};
+  }
+  function shelterResearchReport(model,policy,world,growth) {
+    const {now,state,view,production}=model,{tech,serverTime,craft}=world??{};
+    const invalid='科技、库存或前置条件无法核对，暂不推荐。';
+    if(!world)return '本轮尚无可核对的科技快照。';
+    if(tech?.techTreeEnabled===false)return '科技研发维护中。';
+    const {alloySteel,credits,blueprints}=tech?.balances??{};
+    const steel=Array.isArray(craft?.specialties)&&craft.specialties.filter(row=>row?.key==='ark_alloy_steel');
+    if(![serverTime,alloySteel,credits,blueprints].every(v=>Number.isSafeInteger(v)&&v>=0)||
+      Math.abs(serverTime-now)>60000||shelterSodaDay(serverTime)!==shelterSodaDay(now)||
+      craft?.shelter?.hasShelter!==true||craft.shelter.vaultNo!=null&&craft.shelter.vaultNo!==view.vaultNo||
+      steel?.length!==1||steel[0].owned!==alloySteel||!Array.isArray(tech.nodes)||!Array.isArray(view.env?.unlockedTechs))return invalid;
+    if(state.rooms.some(room=>room.incident))return '先处理房间事件，再核对研发。';
+    const unlocked=view.env.unlockedTechs,works=shelterWorldWorks(model),rules=shelterWorldRules();
+    if(!tech.nodes.length||new Set(tech.nodes.map(row=>row?.key)).size!==tech.nodes.length||
+      tech.nodes.some(row=>!row||typeof row.key!=='string'||row.unlocked!==unlocked.includes(row.key)))return invalid;
+    const hazard=view.env.disaster,soon=hazard?.peakEndsAt>now&&hazard.prepEndsAt<now+86400000;
+    const freeze=soon&&hazard.type==='deep_freeze',swarm=soon&&hazard.type==='insect_swarm';
+    const base=model.demand.power/shelterPowerFactor(view.env,now)+shelterWorldPendingPower(model);
+    const load=base*(freeze?unlocked.includes('tech_grid_stabilizer')?1.35:1.6:1);
+    const living=state.residents.filter(person=>person.deadAt===null);
+    const training=living.filter(person=>person.adultAt<=now&&person.away===null&&person.xp<7203).length;
+    const shortage=production.power<load,thin=production.power<load*1.2;
+    const demand=shelterLifeSupply(model,policy.worldFamily);
+    const warnings=[];
+    const firstCell=type=>{
+      const [cost,level]=rules[type],available=growth?.available?.scrap;
+      const budget=Number.isFinite(available)?available>=cost?'本轮废料额度足够':`本轮还差 ${cost-available} 废料`:'本轮预算待核对';
+      return `首格另需 ${level} 级、${cost} 废料，当前 ${view.progress.level} 级，${budget}。施工位 ${works.used}/${works.slots}，排队 ${works.queued}。`;
+    };
+    if(production.food<demand.food||production.water<demand.water)
+      warnings.push('食物或净水不足，先恢复供给。');
+    if(soon&&['acid_rain','radiation_storm'].includes(hazard.type)&&!state.rooms.some(r=>r.type==='air_scrubber'&&works.working(r)))
+      warnings.push('灾变临近，先核对空气净化穹顶和值班。');
+    if(shortage)warnings.push('供电存在缺口，先恢复现有产能。');
+    const options=[],seen=new Set();
+    const add=(type,rank,reason)=>{
+      const room=rules[type],key=room?room[2]:type;
+      if(!key||seen.has(key)||unlocked.includes(key)||room&&state.rooms.some(r=>r.type===type))return;
+      seen.add(key);
+      const route=shelterTechRoute(view,tech,key);
+      if(!route?.steps.length||route.steps.some(node=>typeof node.name!=='string'||!node.name.trim()))return;
+      const ready=route.steps.filter(node=>node.prerequisites.every(k=>unlocked.includes(k)));
+      const next=ready.find(node=>node.canUnlock===true&&node.alloySteelCost<=alloySteel&&
+        node.creditsCost<=credits&&node.blueprintCost<=blueprints)??ready[0];
+      if(!next)return;
+      const can=next.canUnlock===true&&next.alloySteelCost<=alloySteel&&next.creditsCost<=credits&&next.blueprintCost<=blueprints;
+      const gap=room?Math.max(0,room[1]-view.progress.level):0;
+      options.push({type,room,rank,reason,route,next,can,gap});
+    };
+    if(freeze&&thin)add('tech_grid_stabilizer',0,`极寒预计耗电 ${load.toFixed(1)}/时，稳压后 ${(base*1.35).toFixed(1)}/时`);
+    if(shortage)add('fusion_reactor',1,`发电 ${production.power.toFixed(1)}/时，预计需求 ${load.toFixed(1)}/时`);
+    if(swarm)add('surface_turret',2,'24 小时内有虫潮，优先防灾');
+    const preferred=policy.worldPriority;
+    if(preferred&&rules[preferred]&&!state.rooms.some(room=>room.type===preferred)){
+      const required=rules[preferred][2];
+      if(!required||unlocked.includes(required))
+        warnings.push(`指定${shelterRooms[preferred][4]}已满足科技条件。${firstCell(preferred)}`);
+      else add(preferred,3,'已指定优先首格');
+    }
+    if(thin)add('fusion_reactor',4,'计入在建工程后，电力余量低于 20%');
+    if(works.used+works.queued>=works.slots||state.rooms.some(room=>room.damaged))
+      add('drone_bay',5,'施工位已满或设施受损，优先扩充施工与维修能力');
+    if(soon)add('radar_station',6,'灾变期间优先补抗灾能力与后续预报');
+    if(training&&living.length>=model.populationCap)
+      add('awakening_pod',7,`人口 ${living.length}/${model.populationCap}，在家未满级成人 ${training} 人`);
+    add('drone_bay',8,'增加施工位，减少维修开销');
+    add('radar_station',8,'补充灾变预报与抗灾能力');
+    if(training)add('awakening_pod',9,`在家未满级成人 ${training} 人`);
+    if(state.rooms.some(room=>['armory','tailor'].includes(room.type)))add('mod_bench',9,'已有可配套的制作工坊');
+    add('tech_grid_stabilizer',10,'为极寒高峰预留电力');
+    add('surface_turret',10,'补充防灾能力');
+    add('munitions_plant',10,'补充防灾能力');
+    const choice=options.sort((a,b)=>a.rank-b.rank||a.gap-b.gap||Number(b.can)-Number(a.can)||a.route.alloy-b.route.alloy)[0];
+    if(!choice)return [...warnings,'当前没有可核对的新增研发路线。'].join('\n');
+    const {type,room,reason,route,next,can}=choice;
+    const missing=(s,c,b)=>[[s-alloySteel,'钢'],[c-credits,'信用点'],[b-blueprints,'蓝图']]
+      .filter(([n])=>n>0).map(([n,label])=>`${n} ${label}`).join('、');
+    const gap=missing(next.alloySteelCost,next.creditsCost,next.blueprintCost);
+    const total=missing(route.alloy,route.credits,route.prints);
+    const target=room?shelterRooms[type][4]:route.steps.at(-1).name;
+    const lines=[...warnings,`下一项 · ${next.name}（${can?'可手动研发':gap?'还缺 '+gap:'等待游戏确认可研发'}）`,
+      `目标 · ${target}，${reason}。`,
+      `本项 ${next.alloySteelCost} 钢、${next.creditsCost} 信用点、${next.blueprintCost} 蓝图。`,
+      `现有 ${alloySteel} 钢、${credits} 信用点、${blueprints} 蓝图。`];
+    if(route.steps.length>1)lines.push('待研究 · '+route.steps.map(node=>node.name).join('、'),
+      `整条路线含本项共 ${route.alloy} 钢、${route.credits} 信用点、${route.prints} 蓝图，${total?'缺 '+total:'材料已齐'}。`);
+    if(room)lines.push(firstCell(type));
+    return lines.join('\n');
+  }
+  function shelterIndustryDemand(model,config,world) {
+    const {now,state,view}=model,{tech,craft,forge,exchange,serverTime}=world??{};
+    const lines=[],batch={steel:0,cores:0,machines:0};
+    if(!shelterIndustryNeeded(model,config))return {batch,lines};
+    const count=x=>Number.isSafeInteger(x)&&x>=0;
+    const invalid={stop:'工坊库存、配方或科技资料无法核对，暂缓工程。'};
+    if(!count(serverTime)||Math.abs(serverTime-now)>60000||shelterSodaDay(serverTime)!==shelterSodaDay(now)||
+      craft?.shelter?.hasShelter!==true||!Array.isArray(craft.specialties)||typeof forge?.craftEnabled!=='boolean'||
+      craft.shelter.vaultNo!=null&&craft.shelter.vaultNo!==view.vaultNo)return invalid;
+    const priority=config.worldPriority,root=!state.rooms.some(room=>room.type===priority)&&shelterWorldRules()[priority]?.[2];
+    let steel=config.steelTarget??0;
+    if(root){
+      const route=shelterTechRoute(view,tech,root);
+      if(!route)return invalid;
+      const {alloy,credits,prints}=route;
+      if(route.steps.length){
+        if(!tech.techTreeEnabled)lines.push('科技维护中，暂缓科技备料。');
+        else{
+          steel=Math.max(steel,alloy);
+          lines.push(`${shelterRooms[priority][4]}科技尚需 ${alloy} 钢、${credits} 信用点、${prints} 蓝图。`);
+        }
+      }
+    }
+    const soda=exchange?.soda,amounts=[soda?.bound,soda?.cooling,soda?.tradable];
+    let bottles=amounts.every(count)?amounts.reduce((a,b)=>a+b,0):null;
+    const works=shelterWorldWorks(model);
+    for(const [key,id,title,target,type,level] of [
+      ['steel','ark_alloy_steel','钢',steel,'smelter',craft.shelter.smelterLevel],
+      ['cores','ark_disaster_core','核心',config.coreTarget??0,'freight_hub',craft.shelter.freightHubLevel],
+      ['machines','ark_auto_farm_module','农机',config.machineTarget??0,'freight_hub',craft.shelter.freightHubLevel]]){
+      if(!target)continue;
+      const products=craft.specialties.filter(row=>row?.key===id),row=products[0],recipe=row?.shelterRecipe;
+      const unit=shelterRecipe({steel:0,cores:0,machines:0,[key]:1});
+      if(products.length!==1||row.sourceModule!=='shelter'||recipe?.requiresRoom!==type||
+        !Object.keys(unit).every(field=>unit[field]===recipe[field])||
+        ![target,row.owned,row.craftedToday,row.dailyLimit,level].every(count)||
+        key==='steel'&&tech?.balances?.alloySteel!==row.owned)return invalid;
+      const missing=Math.max(0,target-row.owned),left=Math.max(0,row.dailyLimit-row.craftedToday);
+      const active=level>0&&state.rooms.some(room=>room.type===type&&works.active(room)&&!room.damaged);
+      const available=Math.min(missing,left);
+      const blocked=!missing?'已备齐':!forge.craftEnabled?'工坊维护':!left?'今日已达额':
+        !active?`${shelterRooms[type][4]}未运行`:unit.soda&&bottles===null?'汽水未知':'';
+      const qty=blocked?0:unit.soda?Math.min(available,bottles):available;
+      if(unit.soda&&bottles!==null)bottles-=qty;
+      batch[key]=qty;
+      lines.push(`${title}目标 ${target}，背包 ${row.owned}，缺 ${missing}，今日余量 ${left}，待做 ${qty} 份`+
+        (blocked?`（${blocked}）`:qty<available?'（汽水不足）':'')+'。');
+    }
+    return {batch,lines};
+  }
+  function shelterIndustryBatch(batch,scrap,parts) {
+    const result={steel:0,cores:0,machines:0};
+    for(const key of ['steel','cores','machines']){
+      const unit=shelterRecipe({steel:0,cores:0,machines:0,[key]:1});
+      const count=Math.max(0,Math.min(batch[key],Math.floor(scrap/unit.scrap),Math.floor(parts/unit.parts)));
+      result[key]=count;
+      scrap-=count*unit.scrap;parts-=count*unit.parts;
+    }
+    return result;
+  }
+  function shelterReserves(model,config,held=config.commitments) {
+    const base=config.manualReserve??{scrap:config.scrapReserve??0,parts:config.partsReserve??0};
+    const order=model?.sodaOrder?.delivered?null:model?.sodaOrder,orderScrap=order?.scrap??0,orderParts=order?.parts??0;
+    const scrap=base.scrap+(held?.scrap??0)+orderScrap,parts=base.parts+(held?.parts??0)+orderParts;
+    const dynamic=shelterIndustryEnabled(model,config);
+    const batch=dynamic?model.industryPlan?.batch:{steel:config.steelTarget??0,cores:config.coreTarget??0,machines:config.machineTarget??0};
+    if(!batch)return {scrapReserve:NaN,partsReserve:NaN};
+    const {steel,cores,machines}=dynamic?shelterIndustryBatch(batch,model.caps.scrap-scrap,model.caps.parts-parts):batch;
+    if(![base.scrap,base.parts,held?.scrap??0,held?.parts??0,orderScrap,orderParts,scrap,parts,steel,cores,machines].every(value=>Number.isSafeInteger(value)&&value>=0)||
+      !dynamic&&(steel>10||cores>6||machines>6))
+      return {scrapReserve:NaN,partsReserve:NaN};
+    const recipe=shelterRecipe({steel,cores,machines}),target=recipe.parts,gap=target||orderParts?Math.max(0,Math.ceil(parts+target-model?.state.resources.parts)):0;
+    const active=type=>model?.state.rooms?.some(room=>room.type===type&&room.builtAt<=model.now&&
+      !room.sleeping&&!room.unpowered&&!room.incident&&room.upgradeAt===null);
+    const feed=gap*(gap&&active('smelter')&&!active('workshop')?4:6),extra=recipe.scrap+feed;
+    if(!Number.isSafeInteger(scrap+extra)||!Number.isSafeInteger(parts+target))return {scrapReserve:NaN,partsReserve:NaN};
+    const sodaBudget=order?.auto&&model.worldPreview&&config.worldGrowth&&!shelterUsesStockBudget(config)?
+      orderScrap<=config.scrapLimit&&orderParts<=config.partsLimit?{scrap:orderScrap,parts:orderParts}:{scrap:0,parts:0,exceeded:true}:null;
+    return {manualReserve:base,scrapReserve:scrap+extra,partsReserve:parts+target,sodaBudget,industrial:{steel,cores,machines,target,gap,feed,extra}};
+  }
+  function shelterWorldGoal(model,policy,reserve) {
+    return shelterIndustryEnabled(model,policy)||reserve.industrial?.target||model.sodaOrder&&!model.sodaOrder.delivered?
+      reserve:shelterReserves(model,{...policy,steelTarget:10});
+  }
+  function shelterWorldBlock(model,config,growth=false) {
+    if(growth?config.worldGrowth!==true:config.worldClaims!==true)return growth?'未开启大世界持续发展':'大世界仅分析，未开启受限领取';
+    if(model.view.switches.frozen||model.view.nameRequired)return '避难所维护或尚未命名，等待你处理';
+    if(model.state.rooms.some(room=>room.incident))return '房间事件未结束，暂停发展与领取';
+    if(growth&&model.view.env?.disaster&&shelterDisasterWindow(model)?.invalid)return '灾变时间无法核对，暂缓发展';
+    if(shelterPowerFactor(model.view.env,model.now)!==1)return growth?'极寒高峰，暂缓发展':'极寒高峰，暂缓领取';
+    return '';
+  }
+  function shelterWorldCollectable(model,row,projected) {
+    if(!row?.batch||row.automatic||row.projectionUncertain||projected.uncertainRooms.includes(row.id)||
+      row.stored<row.batch||!(projected.amounts[row.id]>0))return false;
+    const room=model.state.rooms.find(room=>room.id===row.id);
+    return room?.stored>=row.batch&&room.builtAt<=model.now&&room.upgradeAt===null&&!room.incident&&
+      !room.sleeping&&!room.damaged&&!room.unpowered;
+  }
+  function shelterWorldBatchDelay(model,reserve,limit) {
+    const rooms=new Map(model.state.rooms.map(room=>[room.id,room])),ready=new Map();
+    for(const row of model.rooms){
+      if(!row.batch||row.automatic||row.projectionUncertain||row.stored>=row.batch||!(row.rate>0))continue;
+      const room=rooms.get(row.id);
+      if(!room||room.builtAt>model.now||room.upgradeAt!==null||room.upgradeQueuedAt!=null||room.incident||room.sleeping||room.damaged||room.unpowered)continue;
+      const delay=shelterNextBatchDelay(model,row);
+      if(delay>=limit)continue;
+      if(!ready.has(delay))ready.set(delay,[]);
+      ready.get(delay).push(row);
+    }
+    for(const delay of [...ready.keys()].sort((left,right)=>left-right)){
+      const projected=shelterFutureCollection(model,delay);
+      if(ready.get(delay).some(row=>projected.amounts[row.id]>0&&!projected.uncertainRooms.includes(row.id)&&
+        shelterRewardFitsStock(model,{[row.resource]:projected.amounts[row.id]},0,projected.automatic,reserve)))return delay;
+    }
+    return null;
+  }
+  function shelterNextBatchDelay(model,row) {
+    return row.nextTickAt-model.now+Math.max(0,Math.ceil((row.batch-row.stored)/(row.rate/6)-1e-9)-1)*600000;
+  }
+  function shelterDisasterPeriod(model) {
+    const event=model.view.env?.disaster;
+    if(!event)return null;
+    const {type,prepEndsAt:start,peakEndsAt:end}=event;
+    const names={deep_freeze:'极寒',acid_rain:'酸雨',radiation_storm:'辐射风暴',insect_swarm:'虫潮'};
+    if(!Object.hasOwn(names,type))return null;
+    if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||end<=start)return {invalid:true,name:names[type]};
+    return {type,name:names[type],start,end};
+  }
+  function shelterDisasterWindow(model) {
+    const period=shelterDisasterPeriod(model),now=model.now;
+    if(!period||period.invalid)return period;
+    const {type,start,end}=period;
+    if(end<=now||start>now+86400000)return null;
+    const before=Math.max(0,start-now)/3600000,hours=(end-Math.max(start,now))/3600000;
+    const resource=type==='deep_freeze'?'power':type==='acid_rain'?'water':null;
+    const facility=type==='insect_swarm'?'surface_turret':type==='radiation_storm'||type==='acid_rain'?'air_scrubber':null;
+    return {...period,before,hours,resource,facility};
+  }
+  function shelterDisasterStock(model,policy,window,change=null) {
+    const {resource,before,base}=window;
+    const stock=shelterPlanningStock(model,{[resource]:base});
+    const factor=shelterPlanningProductionFactor(model),byId=new Map(model.state.rooms.map(r=>[r.id,r]));
+    const select=()=>{
+      stock.rooms=stock.rooms.filter(row=>row.resource===resource);
+      for(const row of stock.rooms){
+        if(!policy.worldClaims||byId.get(row.id)?.upgradeQueuedAt!=null)row.holdManual=true;
+      }
+    };
+    select();
+    for(const row of stock.rooms){
+      const room=byId.get(row.id);
+      if(room.sleeping||room.damaged||room.unpowered||room.upgradeAt!==null)row.holdManual=true;
+      if(!row.automatic&&!row.holdManual)shelterTakePlanningBatch(stock,row);
+    }
+    const advance=end=>shelterAdvancePlanningStock(model,stock,end-stock.hours,null,factor);
+    // Never count the settlement at the exact instant that manual collection stops.
+    const stop=Math.max(0,before-1/3600000);
+    if(change){
+      const {after,hours}=change;
+      const tick=stock.rooms[0]?.tick??1/6;
+      const first=tick+Math.max(0,Math.ceil((hours+1/6-tick)*6-1e-9))/6;
+      if(first>stop)return null;
+      if(!advance(Math.max(0,first-1/6)))return null;
+      shelterForecastLayout(stock,after,first);
+      select();
+    }
+    return advance(stop)?Math.max(0,Math.floor(stock.resources[resource]-base*(before-stop)+1e-9)):null;
+  }
+  function shelterDisasterPlan(model,policy) {
+    const window=shelterDisasterWindow(model);
+    if(!window?.resource)return window;
+    const {resource,before,hours,start}=window,power=resource==='power';
+    const base=power?model.demand.power/shelterPowerFactor(model.view.env,model.now)+shelterWorldPendingPower(model):
+      Math.max(model.demand.water,shelterGrowthNeeds(model).demand.water);
+    const demand=base*(power?shelterPowerFactor(model.view.env,start):1.8);
+    const rate=model.production[resource],capacity=model.caps[resource],stock=model.state.resources[resource];
+    const reserve=Math.ceil((power||!policy.worldClaims?demand*hours:
+      demand*Math.min(2,hours)+Math.max(0,demand-rate)*Math.max(0,hours-2))-1e-9);
+    const projected=before?shelterDisasterStock(model,policy,{...window,base}):Math.floor(stock);
+    const gap=Math.max(0,Math.min(reserve,capacity)-(projected??0));
+    return {...window,base,demand,rate,capacity,reserve,stock,projected,gap};
+  }
+  function shelterDisasterText(model,policy) {
+    const event=shelterDisasterPlan(model,policy);
+    if(!event)return '';
+    if(event.invalid)return `${event.name}起止时间无法核对，暂缓发展。`;
+    const {before,hours,resource,facility,demand,rate,reserve,capacity,stock,projected}=event;
+    const lines=[`${event.name} · ${before?`距高峰 ${shelterIndustryTime(before)}，持续`:'高峰剩余'} ${shelterIndustryTime(hours)}。`];
+    if(resource){
+      const label=shelterResources[resource];
+      lines.push(`${label}高峰需求 ${demand.toFixed(1)}/时，现产 ${rate.toFixed(1)}/时。现存 ${Math.floor(stock)}，储备目标 ${reserve}，仓容 ${capacity}。`);
+      if(before)lines.push(projected==null?'高峰前存在断供风险。':
+        `按整批收取估算，高峰前可存 ${projected}，距目标差 ${Math.max(0,reserve-projected)}。`);
+      if(resource==='power')lines.push('极寒按高峰期间不收取预留。');
+      if(reserve>capacity)lines.push(`满仓仍差 ${reserve-capacity}，需核对${resource==='power'?'蓄电阵列或手动休眠非核心房间':'扩仓与净水补给'}。`);
+    }
+    if(facility){
+      const rooms=model.state.rooms.filter(room=>room.type===facility),works=shelterWorldWorks(model);
+      const [,level,tech]=shelterWorldRules()[facility];
+      const status=rooms.some(works.working)?'已值班':rooms.length?'已有设施，待核对运行与值班':
+        model.view.progress?.level<level?`需 ${level} 级`:tech&&!model.view.env?.unlockedTechs?.includes(tech)?'待解锁科技':'首格未建';
+      lines.push(`${shelterRooms[facility][4]} · ${status}。`);
+    }
+    return lines.join('\n');
+  }
+  function shelterWorldDemand(model,start=0,end=start) {
+    const disaster=model.view.env?.disaster;
+    if(disaster?.type!=='acid_rain')return model.demand;
+    const from=(disaster.prepEndsAt-model.now)/3600000,to=(disaster.peakEndsAt-model.now)/3600000;
+    const fraction=end===start?Number(from<=start&&start<to):(Math.min(end,to)-Math.max(start,from))/(end-start);
+    return fraction>0?{...model.demand,water:model.demand.water*(1+.8*fraction)}:model.demand;
+  }
+  function shelterRecoveryRates(model,works) {
+    const rates={...model.production},byId=new Map(model.state.rooms.map(room=>[room.id,room]));
+    for(const row of model.rooms){
+      const room=byId.get(row.id);
+      if(row.resource in model.demand&&(!works.active(room)||room.damaged))rates[row.resource]-=row.rate;
+    }
+    return rates;
+  }
+  function shelterRepairAdvice(model) {
+    const damaged=model.state.rooms.filter(room=>room.damaged&&room.builtAt<=model.now);
+    if(!damaged.length)return '';
+    const works=shelterWorldWorks(model),demand=shelterLifeSupply(model),alert=shelterDisasterWindow(model);
+    const outputs=new Map(model.rooms.map(row=>[row.id,row])),rates=shelterRecoveryRates(model,works);
+    const repairs=damaged.map(room=>{
+      const {type,id,floor}=room,{resource,rate,workers}=outputs.get(id);
+      const label=shelterRooms[type][4]??shelterBuildRules[type]?.[0]??({door:'大门',elevator:'电梯',sorter:'分拣站'})[type];
+      const supply=resource in demand,urgent=supply&&(rates[resource]<demand[resource]||model.state.resources[resource]<2*demand[resource]);
+      const hot=type==='cooling_tower'&&model.floors.some(row=>row.floor===floor&&row.heat>row.cooling);
+      const idle=!workers&&(resource||shelterWorldNeedsStaff(type));
+      const rank=!works.active(room)?6:idle?5:urgent?0:hot||type===alert?.facility?1:supply?2:rate?3:4;
+      const gain=rate/.7-rate;
+      const detail=rank===6?'先核对运行状态':idle?'空岗':gain?`原班可恢复 ${gain.toFixed(1)} ${shelterResources[resource]}/时`:'核对设施功能';
+      return {rank,id,gain,text:`${floor} 层${label} #${id}（${detail}）`};
+    }).sort((left,right)=>left.rank-right.rank||right.gain-left.gain||left.id-right.id);
+    return `手动维修建议（受损 ${repairs.length} 间）：${repairs.slice(0,3).map(row=>row.text).join(' → ')}。费用以游戏为准，不自动维修。`;
+  }
+  function shelterForecastLayout(plan,layout,tick) {
+    const rooms=new Map(layout.state.rooms.map(room=>[room.id,room])),previous=new Map(plan.rooms.map(row=>[row.id,row]));
+    plan.caps=layout.caps;
+    plan.rooms=layout.rooms.filter(row=>row.batch&&row.resource!=='stimpak').map(row=>{
+      const room=rooms.get(row.id);
+      return {...row,tick,stored:previous.get(row.id)?.stored??0,
+        holdManual:!!(room.sleeping||room.damaged||room.unpowered||room.upgradeAt!==null)};
+    }).sort((left,right)=>Number(left.resource==='scrap')-Number(right.resource==='scrap'));
+  }
+  function shelterScrapBlock(plan) {
+    const space=Math.max(0,plan.caps.scrap-plan.resources.scrap);
+    let blocked=null;
+    for(const room of plan.rooms){
+      if(room.resource!=='scrap'||room.automatic||room.holdManual)continue;
+      const amount=Math.floor((room.stored+1e-9)/room.batch)*room.batch;
+      if(amount>space+1e-9&&(!blocked||amount<blocked.amount))
+        blocked={id:room.id,amount,missing:Math.ceil(amount-space-1e-9)};
+    }
+    return blocked;
+  }
+  function shelterIndustryForecast(model,reserve,rates=null,project=null) {
+    const {state,now,view}=model,rooms=new Map(state.rooms.map(room=>[room.id,room]));
+    const parts=model.rooms.filter(row=>row.resource==='parts');
+    const ready=parts.reduce((sum,row)=>sum+Math.floor(rooms.get(row.id).stored/row.batch+1e-9)*row.batch,0);
+    const stock=state.resources.parts-(project?.cost?.parts??0),goal=reserve.partsReserve;
+    const result={stock,ready,initial:0,day:null,firstAt:null,goalAt:stock>=goal?0:null,feedAtGoal:0,scrapAtGoal:state.resources.scrap,reason:''};
+    const stop=reason=>({...result,reason});
+    if(!parts.length&&!project)return stop('没有已建成的零件房');
+    if(view.switches.frozen||view.nameRequired||state.rooms.some(room=>room.incident))return stop('维护、未命名或房间事件');
+    if(now<state.lastSettledAt||model.rooms.some(row=>row.resource&&row.resource!=='stimpak'&&
+      (row.projectionUncertain||row.automatic&&row.autoCollected>0)))return stop('待结算的共享投料或机器人入仓需复核');
+    if((view.env?.events||[]).some(event=>event.kind==='production'&&
+      ![event.startsAt,event.endsAt,event.percent].every(Number.isFinite)))return stop('生产活动时间或倍率不明');
+    const disaster=view.env?.disaster;
+    if(['acid_rain','deep_freeze'].includes(disaster?.type)&&(!Number.isFinite(disaster.prepEndsAt)||
+      !Number.isFinite(disaster.peakEndsAt)||disaster.peakEndsAt<=disaster.prepEndsAt))return stop('灾变时间不明');
+    if(disaster?.type==='deep_freeze'&&disaster.prepEndsAt<=now+86400000&&disaster.peakEndsAt>now)return stop('预测期内有极寒高峰');
+    const plan=shelterPlanningStock(model,model.demand),factor=shelterPlanningProductionFactor(model);
+    plan.industry={feed:model.projection.scrapConsumedUpper,starved:false};
+    plan.resources.scrap=Math.max(0,plan.resources.scrap-plan.industry.feed)-(project?.cost?.scrap??0);
+    if(plan.resources.scrap<0||stock<0)return stop('扣除待结算投料后现货不足');
+    plan.resources.parts=stock;
+    plan.industry.minimum=result.scrapAtGoal=plan.resources.scrap;
+    plan.rooms=plan.rooms.filter(room=>room.resource!=='stimpak').sort((left,right)=>Number(left.resource==='scrap')-Number(right.resource==='scrap'));
+    for(const row of plan.rooms){
+      const room=rooms.get(row.id);
+      row.holdManual=!!(room.sleeping||room.damaged||room.unpowered||room.upgradeAt!==null);
+      if(!row.automatic)shelterTakePlanningBatch(plan,row);
+    }
+    const batch=project?.batch;
+    if(batch&&(![batch.parts,batch.scrap,batch.keepScrap,goal].every(value=>Number.isSafeInteger(value)&&value>=0)||
+      !batch.parts||batch.parts>goal))return stop('加工用量或保留量不明');
+    let processed=0;
+    const recordGoal=()=>{
+      if(plan.resources.parts+1e-9<goal)return;
+      if(result.goalAt===null){
+        result.goalAt=Math.round(plan.hours*3600000)/3600000;
+        result.feedAtGoal=plan.industry.feed;
+        result.scrapAtGoal=plan.resources.scrap;
+      }
+      if(!batch||processed||plan.resources.scrap+1e-9<batch.scrap+batch.keepScrap)return;
+      processed=batch.parts;
+      plan.resources.parts-=processed;
+      plan.resources.scrap-=batch.scrap;
+      plan.industry.minimum=Math.min(plan.industry.minimum,plan.resources.scrap);
+      result.processedAt=Math.round(plan.hours*3600000)/3600000;
+    };
+    result.initial=plan.resources.parts-stock;
+    recordGoal();
+    const first=(parts[0]??model.rooms[0])?.nextTickAt-now;
+    if(!Number.isFinite(first))return stop('结算时间不明');
+    const duration=project?.hours??0,during=project?.during??model,after=project?.after??model;
+    let layout=model;
+    const advance=end=>{
+      const start=plan.hours;
+      if(end<=start+1e-9)return true;
+      const before=Math.max(0,Math.min(1,(duration-start)/(end-start)));
+      plan.demand={...shelterWorldDemand(model,start,end),power:before*during.demand.power+(1-before)*after.demand.power};
+      return shelterAdvancePlanningStock(model,plan,end-start,null,factor);
+    };
+    let changed=!!rates;
+    const horizon=project?.outlook?720:project?72:24;
+    if(project?.trackScrap)result.scrapTimeline={ticks:[],rooms:plan.rooms.filter(row=>row.resource==='scrap'&&
+      (!row.holdManual||row.automatic)).map(row=>({...row}))};
+    for(let step=0;step<horizon*6;step++){
+      const tick=(first+step*600000)/3600000;
+      const next=tick<1/6-1e-9?model:tick-1/6<duration-1e-9?during:after;
+      if(next!==layout){
+        shelterForecastLayout(plan,next,tick);
+        layout=next;
+      }
+      if(changed&&tick>=1/6-1e-9){
+        for(const row of plan.rooms)row.rate=rates.get(row.id)??row.rate;
+        changed=false;
+      }
+      const stockBefore=plan.resources.scrap;
+      if(!advance(tick))return stop(plan.failure);
+      result.scrapTimeline?.ticks.push({before:plan.industry.beforeCollection??stockBefore,after:plan.resources.scrap});
+      if(plan.industry.starved&&plan.rooms.filter(room=>room.resource==='parts'&&room.rate>0).length>1)
+        return stop('废料不足，多个零件房的投料顺序不明');
+      if(result.firstAt===null&&plan.resources.parts+processed>stock+result.initial+1e-9)result.firstAt=tick;
+      recordGoal();
+      if(step===143){
+        if(!advance(24))return stop(plan.failure);
+        result.day=plan.resources.parts+processed-stock;
+        result.dayScrap=plan.resources.scrap;
+        result.dayMinimumScrap=plan.industry.minimum;
+        if(project&&disaster?.type==='deep_freeze'&&disaster.prepEndsAt<=now+72*3600000&&disaster.peakEndsAt>now)
+          return stop('72 小时内有极寒高峰');
+      }
+      if(project?.outlook&&[431,1007,4319].includes(step)){
+        const hours=(step+1)/6;
+        if(!advance(hours))return stop(plan.failure);
+        if(hours===72){
+          result.third=plan.resources.parts-stock;
+          result.thirdScrap=plan.resources.scrap;
+        }else (result.outlook??=[]).push({days:hours/24,stock:{...plan.resources},scrapBlock:shelterScrapBlock(plan)});
+        if(hours===720)return {...result,reason:plan.industry.starved?'废料曾断供':''};
+        if(disaster?.type==='deep_freeze'&&disaster.prepEndsAt<=now+(hours===72?168:720)*3600000&&disaster.peakEndsAt>now)
+          return stop('预测期内有极寒高峰');
+      }
+    }
+    if(project){
+      if(!advance(72))return stop(plan.failure);
+      result.third=plan.resources.parts+processed-stock;
+      result.finalParts=plan.resources.parts;
+      if(plan.industry.blockedAt!=null)result.blockedAt=Math.round(plan.industry.blockedAt*3600000)/3600000;
+      result.thirdScrap=plan.resources.scrap;
+      result.minimumScrap=plan.industry.minimum;
+      if(result.scrapTimeline)result.scrapTimeline.feed=plan.industry.feed;
+    }
+    const blocked=plan.rooms.filter(row=>row.resource==='parts'&&row.stored+1e-9>=row.batch);
+    if(plan.industry.starved)result.reason='废料曾断供';
+    else if(blocked.some(row=>!row.holdManual||row.automatic)||plan.resources.parts>=plan.caps.parts-1e-9)result.reason='零件仓容限制收取';
+    else if(blocked.length)result.reason='异常或停用房间的整批未计入';
+    else if(!plan.rooms.some(row=>row.resource==='parts'&&row.rate>0))result.reason='当前无零件产出';
+    return result;
+  }
+  function shelterIndustryTime(hours) {
+    const minutes=Math.ceil(hours*60-1e-8);
+    return minutes<60?`${minutes} 分钟`:`${Math.floor(minutes/60)} 小时${minutes%60?` ${minutes%60} 分钟`:''}`;
+  }
+  function shelterIndustryText(forecast,reserve) {
+    const {stock,ready,initial,day,firstAt,goalAt,reason,feedAtGoal,scrapAtGoal}=forecast;
+    const qty=value=>Number(value.toFixed(2));
+    const lines=[`零件：仓库 ${qty(stock)} · 快照房内整批 ${qty(ready)}（未入账）。`];
+    if(day!==null){
+      const gap=Math.max(0,Math.ceil(reserve.partsReserve-stock-day-1e-9));
+      lines.push(`每 10 分钟收取估计：首轮预计入仓 ${qty(initial)}，此后 24 小时再入 ${qty(day-initial)}，合计 ${qty(day)}${gap?`，计划日缺 ${gap}`:''}。${reason?`${reason}。`:''}`);
+    }else lines.push(`24 小时入仓与日缺暂不估算：${reason}。`);
+    if(firstAt!==null)lines.push(`下一笔约 ${shelterIndustryTime(firstAt)}后入仓。`);
+    if(goalAt!==null){
+      const extra=Math.ceil(feedAtGoal-reserve.industrial.feed-1e-9);
+      const short=Math.ceil(reserve.scrapReserve-reserve.industrial.feed-scrapAtGoal-1e-9);
+      lines.push(`含保留量的零件目标${stock>=reserve.partsReserve?'已满足':goalAt===0?'首轮结算并收取后预计满足':`约 ${shelterIndustryTime(goalAt)}后满足`}。`+
+        (extra>0?`到时投料比预留多约 ${extra} 废料。`:'')+(short>0?`届时本金及保留量仍缺 ${short} 废料。`:''));
+    }
+    return lines.join('\n');
+  }
+  function shelterIndustrialRoster(model,record,rooms,occupied,sourceType='scrap') {
+    const {state,now,view}=model,campaign=record.campaign||{};
+    const held=new Set([...(model.reservedResidents||[]),...(record.familyReserved||[]),...shelterOperationHeld(campaign,state),
+      ...(campaign.roles||[]).map(role=>role.id),...(campaign.defense||[]).map(role=>role.id),
+      ...(record.swap?.people||[]).map(person=>person.id),...(state.explorers||[]).map(trip=>trip.residentId),
+      ...(state.quests||[]).flatMap(quest=>quest.team||[])]);
+    for(const pair of [record.pair,...(record.families||[])])if(pair){held.add(pair.a);held.add(pair.b);}
+    for(const birth of state.births)for(const id of shelterBirthParents(state,birth)||
+      state.residents.filter(person=>person.roomId===birth.roomId).map(person=>person.id))held.add(id);
+    const seen=new Set();
+    for(const person of state.residents){
+      if(seen.has(person.id))held.add(person.id);
+      seen.add(person.id);
+      if(person.romance)held.add(person.romance.partnerId);
+    }
+    const sources=new Map(rooms.filter(room=>room.type===sourceType&&!room.damaged&&!room.craft&&room.upgradeQueuedAt==null&&occupied.get(room.id)<=room.width*2)
+      .map(room=>[room.id,room]));
+    const people=[];
+    for(const person of state.residents){
+      const source=sources.get(person.roomId);
+      if(person.id<=0||held.has(person.id)||person.locked||person.romance||person.familyCooldownUntil>now||person.training||
+        person.deadAt!==null||person.away!==null||person.adultAt>now||person.roomId!==null&&!source)continue;
+      const health=shelterHealth(person);
+      if(!health||health.hp<.9*health.max)continue;
+      if(person.outfitId!=null&&state.items.filter(item=>item.id===person.outfitId).length!==1)continue;
+      const loss=source?shelterWorkerRate(state,now,view.env,person,source):0;
+      people.push({person,source,loss});
+    }
+    return people;
+  }
+  function shelterIndustrialShift(model,record,reserve,forecast,rooms,occupied) {
+    const {state,now,view}=model,demand=shelterWorldDemand(model);
+    if(!record||forecast.day===null||forecast.goalAt!==null||forecast.reason&&forecast.reason!=='当前无零件产出'||
+      reserve.partsReserve>model.caps.parts||Object.keys(demand).some(key=>model.production[key]<demand[key]))return null;
+    const roster=shelterIndustrialRoster(model,record,rooms,occupied);
+    if(!roster.length)return {note:'没有可核对的空闲成人或可调回收员，不建议抽人。'};
+    const climate=shelterClimate(state,now),byId=new Map(model.rooms.map(room=>[room.id,room]));
+    const factor=shelterPlanningProductionFactor(model),parts=model.rooms.filter(room=>room.resource==='parts');
+    const phase=(parts[0].nextTickAt-now-600000)/3600000;
+    let hours=0;
+    for(let step=phase<0?1:0;step<144;step++)hours+=(factor?factor(phase+step/6):1)/6;
+    const partial=phase<0?(factor?factor(phase):1)/6:0;
+    const batches=(row,rate)=>Math.floor((row.stored+partial*row.rate+hours*rate+1e-9)/row.batch)*row.batch;
+    const best=[];
+    const compare=(left,right)=>left.missing-right.missing||left.transfers-right.transfers||left.scrapLoss-right.scrapLoss||
+      left.people.length-right.people.length||right.rate-left.rate;
+    for(const furnace of rooms.filter(room=>room.type==='smelter'&&!room.damaged&&!room.craft)){
+      const floor=furnace.floor,free=furnace.width*2-(occupied.get(furnace.id)||0),row=byId.get(furnace.id);
+      const towers=rooms.filter(room=>room.floor===floor&&room.type==='cooling_tower'&&!room.damaged&&!occupied.has(room.id));
+      const output=roster.map(entry=>({...entry,gain:shelterWorkerRate(state,now,view.env,entry.person,furnace,climate)}));
+      for(const tower of [null,...towers]){
+        const after=tower?shelterClimate({...state,residents:[...state.residents,{roomId:tower.id,deadAt:null,away:null,adultAt:0}]},now):climate;
+        const ratio=id=>(after.multipliers.get(id)??1)/(climate.multipliers.get(id)??1);
+        const gain=parts.reduce((sum,room)=>sum+room.rate*(ratio(room.id)-1),0);
+        const otherBatches=parts.reduce((sum,room)=>sum+(room.id===row.id?0:batches(room,room.rate*ratio(room.id))-batches(room,room.rate)),0);
+        const scrapBoost=model.rooms.reduce((sum,room)=>sum+(room.resource==='scrap'?room.rate*(ratio(room.id)-1):0),0);
+        const people=output.map(entry=>({...entry,loss:entry.loss*ratio(entry.source?.id)}));
+        const cheap=people.slice().sort((left,right)=>left.loss-right.loss||right.gain-left.gain);
+        const strongest=people.slice().sort((left,right)=>right.gain-left.gain||left.loss-right.loss);
+        const idleFirst=strongest.slice().sort((left,right)=>Number(!!left.source)-Number(!!right.source));
+        const efficient=people.slice().sort((left,right)=>right.gain*(1+left.loss)-left.gain*(1+right.loss));
+        const consider=workers=>{
+          const cooler=tower?cheap.find(entry=>!workers.includes(entry)):null;
+          if(tower&&!cooler)return;
+          const team=cooler?[...workers,cooler]:workers;
+          const added=workers.reduce((sum,entry)=>sum+entry.gain,0)*ratio(row.id);
+          const extra=otherBatches+batches(row,row.rate*ratio(row.id)+added)-batches(row,row.rate);
+          if(extra<1e-9)return;
+          const missing=Math.max(0,Math.ceil(reserve.partsReserve-forecast.stock-forecast.day-extra-1e-9));
+          const scrapLoss=team.reduce((sum,entry)=>sum+entry.loss,0)-scrapBoost;
+          const rate=model.production.parts+gain+added;
+          const candidate={floor,room:row.id,tower:tower?.id,people:team,transfers:team.filter(entry=>entry.source).length,
+            missing,scrapLoss,rate,withoutTower:tower&&team.length<=free?model.production.parts+team.reduce((sum,entry)=>sum+entry.gain,0):null};
+          if(best.length>=3&&compare(candidate,best.at(-1))>=0)return;
+          if(best.some(other=>other.room===row.id&&other.tower===tower?.id&&other.people.length===team.length&&
+            other.people.every((entry,index)=>entry.person===team[index].person)))return;
+          best.push(candidate);best.sort(compare);if(best.length>3)best.pop();
+        };
+        if(tower)consider([]);
+        if(free>=1)for(const person of people)consider([person]);
+        for(const order of [idleFirst,cheap,strongest,efficient])for(let count=2;count<=Math.min(free,people.length,5-Number(!!tower));count++)
+          consider(order.slice(0,count));
+      }
+    }
+    for(const choice of best){
+      const moves=choice.people.map(({person,source},index)=>({id:person.id,from:source?.floor??null,
+        room:choice.tower!=null&&index===choice.people.length-1?choice.tower:choice.room}));
+      const destinations=new Map(moves.map(move=>[move.id,move.room]));
+      const residents=state.residents.map(person=>destinations.has(person.id)?{...person,roomId:destinations.get(person.id)}:person);
+      const changed=shelterModel({...view,state:{...state,lastSettledAt:now,residents}});
+      const trial=shelterIndustryForecast(model,reserve,new Map(changed.rooms.map(room=>[room.id,room.rate])));
+      const principal=reserve.scrapReserve-reserve.industrial.feed;
+      if(trial.day===null||trial.day<=forecast.day+1e-9||trial.dayScrap+1e-9<principal||
+        trial.goalAt!==null&&trial.scrapAtGoal+1e-9<principal||trial.reason==='废料曾断供')continue;
+      const net=shelterNetScrap(changed),scrapLoss=model.production.scrap-changed.production.scrap;
+      return {floor:choice.floor,room:choice.room,tower:choice.tower,moves,rate:changed.production.parts,withoutTower:choice.withoutTower,
+        scrapLoss,feedIncrease:shelterNetScrap(model)-net-scrapLoss,net,day:trial.day,extra:trial.day-forecast.day,goalAt:trial.goalAt};
+    }
+    return {note:'未找到既多收整批、又能保住废料本金的调岗方案。'};
+  }
+  function shelterIndustrialOptions(model,record={},reserve=shelterReserves(model,{steelTarget:10}),forecast=shelterIndustryForecast(model,reserve)) {
+    const {state,now,view}=model,byId=new Map(model.rooms.map(row=>[row.id,row]));
+    const rooms=state.rooms.filter(room=>byId.has(room.id)&&Number.isInteger(room.floor));
+    const furnaces=rooms.filter(room=>room.type==='smelter');
+    const active=room=>!room.sleeping&&!room.unpowered&&!room.incident&&room.upgradeAt===null&&room.upgradeQueuedAt==null&&!room.craft;
+    const occupied=new Map();
+    for(const person of state.residents)if(person.deadAt===null)
+      occupied.set(person.roomId,(occupied.get(person.roomId)||0)+1);
+    let sleep=null,repair=null;
+    for(const furnace of furnaces.filter(active)){
+      const row=byId.get(furnace.id),floor=furnace.floor,used=occupied.get(furnace.id)||0;
+      if(furnace.damaged){
+        const gain=row.rate/.7-row.rate;
+        if(!repair||gain>repair.gain)repair={floor,gain};
+      }
+      if(record&&!used&&!furnace.stored&&!row.stored&&!furnace.craft){
+        const floorRooms=rooms.filter(room=>room.floor===floor),ids=new Set(floorRooms.map(room=>room.id));
+        if(floorRooms.some(room=>room.incident))continue;
+        const after=shelterModel({...view,state:{...state,lastSettledAt:now,residents:state.residents.filter(person=>ids.has(person.roomId)),
+          rooms:floorRooms.map(room=>room===furnace?{...room,sleeping:true}:room)}});
+        const gain=after.rooms.reduce((sum,current)=>sum+(current.resource==='parts'?current.rate-byId.get(current.id).rate:0),0);
+        const power=furnace.width*furnace.level*shelterPowerFactor(view.env,now);
+        if(after.rooms.every(current=>current.rate>=byId.get(current.id).rate-1e-9)&&
+          (!sleep||gain>sleep.gain||gain===sleep.gain&&power>sleep.power))sleep={floor,room:furnace.id,gain,power};
+      }
+    }
+    const shift=furnaces.length?shelterIndustrialShift(model,record,reserve,forecast,rooms.filter(active),occupied):null;
+    return {sleep,repair,shift};
+  }
+  function shelterWorldWorks(model,staffing=false) {
+    const {state,now}=model,{rooms,depth}=state,occupied=new Map(),staffed=new Set(),floors=new Map();
+    const busy=room=>room.builtAt>now||room.upgradeAt!==null||room.upgradeQueuedAt!=null||room.incident||room.craft;
+    const active=room=>!busy(room)&&!room.sleeping&&!room.unpowered&&Number.isInteger(room.floor);
+    const adjacent=(left,right)=>left.floor===right.floor&&(left.col+left.width===right.col||right.col+right.width===left.col);
+    for(const person of state.residents)if(person.deadAt===null&&person.roomId!==null){
+      occupied.set(person.roomId,(occupied.get(person.roomId)||0)+1);
+      if(person.away===null&&person.adultAt<=now)staffed.add(person.roomId);
+    }
+    const working=room=>active(room)&&!room.damaged&&staffed.has(room.id);
+    const drones=rooms.filter(room=>room.type==='drone_bay'&&working(room));
+    const linked=drones.some(port=>rooms.some(room=>['freight_hub','storage'].includes(room.type)&&active(room)&&!room.damaged&&adjacent(port,room)));
+    const repairFactor=drones.length ? .75*(linked ? .85 : 1) : 1;
+    const builder=state.builderHired===true;
+    const slots=Math.min(5,(depth>=10?3:2)+Number(!!drones.length)+Number(builder));
+    const used=rooms.filter(room=>room.builtAt>now||room.upgradeAt!==null).length;
+    const queued=rooms.filter(room=>room.upgradeQueuedAt!=null).length;
+    const sites=[],invalid=new Set(),issues=[];
+    const validDepth=Number.isSafeInteger(depth)&&depth>=1&&depth<=1000;
+    let count=0,global=false;
+    const reject=(floor,room,reason)=>{
+      if(floor===null)global=true;
+      else invalid.add(floor);
+      count++;
+      if(issues.length<8)issues.push({floor,room:room?.id??null,col:Number.isInteger(room?.col)?room.col:null,reason});
+    };
+    if(!validDepth)reject(null,null,'总层数无效');
+    for(const room of rooms){
+      if(!floors.has(room.floor))floors.set(room.floor,[]);
+      floors.get(room.floor).push(room);
+      if(!validDepth)continue;
+      if(!Number.isInteger(room.floor)||room.floor<0||room.floor>depth)
+        reject(null,room,Number.isInteger(room.floor)?`第 ${room.floor} 层超出 0 至 ${depth} 层范围`:'房间楼层未知');
+      else if(room.id<=0)reject(room.floor,room,'房号非正');
+      else if(!Number.isInteger(room.col)||room.col<0||room.col+room.width>8)reject(room.floor,room,'列号无效或房间越界');
+    }
+    if(validDepth)for(let floor=1;floor<=depth;floor++){
+      if(invalid.has(floor))continue;
+      const row=floors.get(floor)||[],lifts=row.filter(room=>room.type==='elevator');
+      if(lifts.length!==1){reject(floor,lifts[1],lifts.length?'电梯重复':'缺少电梯');continue;}
+      if(lifts[0].col!==1||lifts[0].width!==1){reject(floor,lifts[0],'电梯位置或宽度异常');continue;}
+      let col=2,previous=null;
+      for(const room of row.filter(r=>r.type!=='elevator').sort((a,b)=>a.col-b.col)){
+        if(room.col!==col){
+          reject(floor,room,`${room.col<col?'房间重叠':'格位断档'}，应从第 ${col} 列开始，实际第 ${room.col} 列`);
+          break;
+        }
+        col+=room.width;previous=room;
+      }
+      if(!invalid.has(floor)&&col<8&&!row.some(busy))sites.push({floor,col,previous});
+    }
+    const layoutCheck=count?{count,global,issues}:undefined;
+    // 全所产量、占用和施工位仍按原快照核算，只有本轮调岗限制原岗位和目标楼层。
+    const eligible=staffing&&count?room=>!global&&room.floor>0&&!invalid.has(room.floor)&&active(room):active;
+    return {active:eligible,working,occupied,repairFactor,slots,used,queued,layout:!count,layoutCheck,busy,floors,sites:count?[]:sites,speed:builder ? .8 : 1};
+  }
+  function shelterWorldLayoutNote(check,limit=8) {
+    const rows=check.issues.slice(0,limit).map(({floor,room,reason})=>
+      `${floor===null?'楼层待核对':floor+' 层'}${room===null?'':' #'+room} ${reason}`);
+    if(check.count>rows.length)rows.push(`另有 ${check.count-rows.length} 项`);
+    return rows.join('，');
+  }
+  function shelterWorldTransfers(model,record,works) {
+    const {state,now,view}=model,rooms=state.rooms.filter(room=>works.active(room)&&!room.damaged&&room.type==='smelter');
+    if(rooms.length<2)return [];
+    const crews=new Map(),rows=new Map(model.rooms.map(row=>[row.id,row])),climate=shelterClimate(state,now);
+    for(const {person,source} of shelterIndustrialRoster(model,record,rooms,works.occupied,'smelter'))if(source){
+      if(!crews.has(source))crews.set(source,[]);
+      crews.get(source).push(person);
+    }
+    const estimate=(row,rate)=>Math.floor((row.stored+24*rate+1e-9)/row.batch)*row.batch;
+    const best=[];
+    for(const [source,crew] of crews){
+      if(crew.length!==works.occupied.get(source.id))continue;
+      const from=rows.get(source.id);
+      for(const target of rooms){
+        if(source===target||(works.occupied.get(target.id)||0)+crew.length>target.width*2)continue;
+        const to=rows.get(target.id),rate=crew.reduce((sum,person)=>sum+shelterWorkerRate(state,now,view.env,person,target,climate),0);
+        const gain=estimate(to,to.rate+rate)-estimate(to,to.rate)+estimate(from,0)-estimate(from,from.rate);
+        if(gain<0&&rate<=from.rate)continue;
+        best.push({kind:'transfer',room:target,gain,title:`整组转炉：${source.floor} 层 #${source.id} → ${target.floor} 层 #${target.id}`,
+          moves:crew.map(person=>({id:person.id,room:target.id}))});
+        best.sort((left,right)=>right.gain-left.gain||left.moves.length-right.moves.length);
+        if(best.length>3)best.pop();
+      }
+    }
+    return best;
+  }
+  function shelterWorldUpgrade(room,base,speed) {
+    const {width,level}=room;
+    return {kind:'upgrade',room,hours:width*(level===1?1:3)*speed,
+      cost:{scrap:Math.ceil(base*width*(level===1?2.5:6)),parts:level===2?15*width:0}};
+  }
+  function shelterWorldRules() {
+    return {freight_hub:[550,6],battery_bank:[500,7],smelter:[700,8],cooling_tower:[650,8],
+      hydroponics:[750,9],air_scrubber:[800,9],radar_station:[650,8,'tech_deep_radar'],fusion_reactor:[1100,10,'tech_fusion_core'],
+      munitions_plant:[950,10,'tech_munitions'],mod_bench:[900,10,'tech_mod_bench'],drone_bay:[1000,11,'tech_drone_network'],
+      surface_turret:[950,10,'tech_surface_defense'],awakening_pod:[1500,12,'tech_awakening_lab']};
+  }
+  function shelterWorldNeedsStaff(type) {
+    return ['cooling_tower','air_scrubber','drone_bay','radar_station','smelter','fusion_reactor','hydroponics',
+      'awakening_pod','surface_turret','munitions_plant'].includes(type);
+  }
+  function shelterWorldWorker(model,room,roster) {
+    const {state,view,now}=model,[stat='cha',resource]=shelterRooms[room.type];
+    const rank=entry=>resource?shelterWorkerRate(state,now,view.env,entry.person,room):
+      entry.person.stats[stat]+(state.items.find(item=>item.id===entry.person.outfitId)?.bonus?.[stat]??0);
+    return roster.slice().sort((left,right)=>Number(!!left.source)-Number(!!right.source)||(!resource&&left.loss-right.loss)||
+      rank(right)-rank(left)||left.loss-right.loss||left.person.id-right.person.id)[0];
+  }
+  function shelterWorldProjects(model,record,works,options) {
+    const {state,view}=model,{rooms}=state,byId=new Map(model.rooms.map(row=>[row.id,row])),rules=shelterWorldRules();
+    const projects=shelterWorldTransfers(model,record,works),blocked=[],heat=new Map(model.floors.map(row=>[row.floor,row]));
+    const {shift,sleep}=options;
+    if(shift?.moves)projects.push({kind:'shift',title:`${shift.floor} 层补岗`,moves:shift.moves,room:rooms.find(room=>room.id===shift.room)});
+    if(sleep)projects.push({kind:'sleep',title:`${sleep.floor} 层空炉 #${sleep.room} 休眠`,room:rooms.find(room=>room.id===sleep.room)});
+    const existing=[];
+    for(const room of rooms.filter(works.active)){
+      const {type,width,level,floor,id}=room;
+      if(!['smelter','cooling_tower','freight_hub'].includes(type))continue;
+      const title=`${floor} 层${shelterRooms[type][4]} #${id}`,rate=byId.get(id).rate;
+      if(room.damaged){
+        if(type!=='smelter')continue;
+        if(!rate){blocked.push(`${title} 空岗，暂缓维修`);continue;}
+        const units=width*level*works.repairFactor;
+        existing.push({kind:'repair',room,title:`维修${title}`,gain:rate/.7-rate,
+          cost:{scrap:Math.max(30,Math.round(120*units)),parts:Math.max(1,Math.round(3*units))}});
+        continue;
+      }
+      if(level>=3||type==='smelter'&&!rate||type==='cooling_tower'&&(!works.working(room)||!(heat.get(floor)?.efficiency<1)))continue;
+      existing.push({...shelterWorldUpgrade(room,rules[type][0],works.speed),title:`${title} 升 ${level+1} 级`,gain:rate/width,
+        effect:type==='freight_hub'?`卖方税 ${9-level}% → ${8-level}%，每日额外制造配额 ${2*(level-1)} → ${2*level}`:''});
+    }
+    for(const type of ['smelter','cooling_tower','freight_hub'])for(const kind of ['repair','upgrade'])
+      projects.push(...existing.filter(item=>item.room.type===type&&item.kind===kind).sort((left,right)=>right.gain-left.gain).slice(0,2));
+    const staff=options.staff??shelterIndustrialRoster(model,record,rooms.filter(works.active),works.occupied);
+    const nextId=Math.max(0,...rooms.map(room=>room.id))+1;
+    const techs=view.env?.unlockedTechs;
+    const alert=shelterDisasterWindow(model);
+    const effects={freight_hub:'核对跨界交易需求，一级卖方税 8%',battery_bank:'电力基础仓容 +800，不发电',
+      hydroponics:'食物和净水基础仓容各 +300，不产净水',air_scrubber:'在家回血 +10/时、心情 +8，防酸雨与辐射风暴',
+      radar_station:'预报下周灾变，抗灾 +8',drone_bay:'施工位 +1，维修费 ×0.75，灾变设施损坏概率 −65%',
+      mod_bench:'需紧邻制作工坊',awakening_pod:'在家成长加成需值班供电',surface_turret:'长期发展可建首格，需值班供电',munitions_plant:'长期发展可建首格，需值班供电'};
+    const neighbors={drone_bay:['storage','freight_hub'],radar_station:['radio','surface_turret'],hydroponics:['water','diner'],mod_bench:['armory','tailor'],
+      smelter:['power','fusion_reactor'],fusion_reactor:['smelter']};
+    for(const [type,[base,unlock,tech]] of Object.entries(rules)){
+      const cells=rooms.filter(room=>room.type===type).reduce((sum,room)=>sum+room.width,0),name=shelterRooms[type][4];
+      if(cells&&type!=='cooling_tower'){
+        if(['drone_bay','radar_station','air_scrubber'].includes(type)&&!rooms.some(room=>room.type===type&&works.working(room)))
+          blocked.push(`${name} 已有，先核对启用、损坏和人员值班`);
+        continue;
+      }
+      if(view.progress.level<unlock){blocked.push(`${name} 需 ${unlock} 级`);continue;}
+      if(tech&&(!Array.isArray(techs)||!techs.includes(tech))){blocked.push(`${name} 需${Array.isArray(techs)?'解锁':'核对科技'} ${tech}`);continue;}
+      if(!works.sites.length)continue;
+      const sites=works.sites.filter(site=>{
+        if(type!=='cooling_tower')return true;
+        return heat.get(site.floor)?.heat>0&&!rooms.some(room=>room.floor===site.floor&&room.type===type);
+      });
+      const linked=site=>site.previous&&neighbors[type]?.includes(site.previous.type)&&
+        (['drone_bay','mod_bench'].includes(type)?works.active(site.previous)&&!site.previous.damaged:works.working(site.previous));
+      const score=site=>{
+        const row=heat.get(site.floor);
+        if(type==='cooling_tower')return (1-row.efficiency)*100+Number(!!shelterHeatUnits[site.previous?.type])*4;
+        if(row&&row.heat+(shelterHeatUnits[type]||0)>row.cooling)return -Infinity;
+        return (linked(site)?10:0)-(row?.heat||0);
+      };
+      const site=sites.sort((left,right)=>score(right)-score(left)||left.floor-right.floor)[0];
+      if(!site)continue;
+      const room={id:nextId,type,width:1,level:1,floor:site.floor,col:site.col,builtAt:model.now,upgradeAt:null,stored:0};
+      let effect=effects[type]||'',moves=[];
+      if(linked(site)&&type==='drone_bay')effect+='，紧邻再 ×0.85';
+      if(linked(site)&&type==='radar_station')effect='预报下周灾变，紧邻加成后抗灾 +10';
+      if(shelterWorldNeedsStaff(type)){
+        const worker=shelterWorldWorker(model,room,staff);
+        if(!worker){blocked.push(`${name} 缺可核对的值班人选`);continue;}
+        moves=[{id:worker.person.id,room:nextId,from:worker.source?.floor??null}];
+      }
+      const urgent=type===alert?.facility&&alert.end>model.now+works.speed*600000;
+      projects.push({kind:'build',room,title:`${site.floor} 层第 ${site.col} 列新建${name}`,effect,urgent,moves,
+        cost:{scrap:Math.ceil(base*(1+.2*cells)),parts:0},hours:works.speed/6});
+    }
+    return {projects,blocked};
+  }
+  function shelterWorldTrial(model,goal,project,prepared=model) {
+    const {view,state,now}=prepared,{room,kind,hours=0,moves=[]}=project;
+    const destinations=new Map(moves.map(move=>[move.id,move.room]));
+    const residents=state.residents.map(person=>destinations.has(person.id)?{...person,roomId:destinations.get(person.id)}:person);
+    const replace=change=>state.rooms.map(current=>current===room?{...current,...change}:current);
+    const layout=(rooms,people)=>shelterModel({...view,state:{...state,rooms,residents:people,lastSettledAt:now}});
+    const rooms=project.merge?replace({width:room.width+1}):kind==='build'?[...state.rooms,room]:kind==='sleep'?replace({sleeping:true}):kind==='repair'?replace({damaged:false}):
+      kind==='upgrade'?replace({level:room.level+1}):state.rooms;
+    const during=kind==='upgrade'?layout(replace({upgradeAt:now+hours*3600000}),state.residents):prepared;
+    const after=layout(rooms,residents);
+    const forecast=shelterIndustryForecast(model,goal,null,{after,during,hours,cost:project.cost});
+    const balance=Object.fromEntries(Object.keys(after.demand).map(key=>[key,after.production[key]-after.demand[key]]));
+    const reserve=project.prepare?shelterDisasterStock(model,project.prepare.policy,project.prepare.event,{after,hours}):undefined;
+    return {forecast,caps:after.caps,balance,reserve,extraDemand:after.demand.power-prepared.demand.power,net:shelterNetScrap(after),power:model.demand.power-after.demand.power+after.production.power-model.production.power,
+      food:after.production.food-model.production.food,rate:after.production.parts,heat:after.floors.find(row=>row.floor===room.floor)};
+  }
+  function shelterBatchForecast(model,prepared,batch,keepParts,keepScrap) {
+    const {parts,scrap}=shelterRecipe(batch);
+    const forecast=shelterIndustryForecast(model,{partsReserve:keepParts+parts},null,{after:prepared,batch:{parts,scrap,keepScrap}});
+    const blocked=forecast.third==null||forecast.reason==='废料曾断供'?forecast.reason:
+      forecast.processedAt==null?(parts+keepParts>prepared.caps.parts||scrap+keepScrap>prepared.caps.scrap?
+        '单批加保留量超仓容，请拆批或扩仓':'72 小时内零件或废料不足'):forecast.minimumScrap+1e-9<keepScrap?'会动用保留废料':'';
+    return {parts,scrap,forecast,blocked};
+  }
+  function shelterWorldStorage(model,plan,prepared,reference) {
+    if(reference.third==null||reference.reason==='废料曾断供')return {stop:reference.reason};
+    const {state,view,now,caps}=prepared,{rooms}=state,{available,batch}=plan;
+    const works=prepared===model?plan.works:shelterWorldWorks(prepared);
+    const process=batch?shelterBatchForecast(model,prepared,batch,plan.keepParts,plan.keepScrap):null;
+    const stores=rooms.filter(room=>room.type==='storage'),choices=[],blocked=[];
+    const compare=project=>{
+      const {cost,title}=project;
+      const shortages=['scrap','parts'].filter(key=>cost[key]>available[key]).map(key=>`差 ${cost[key]-available[key]} ${shelterResources[key]}`);
+      if(shortages.length){blocked.push(`${title}：需 ${cost.scrap} 废料、${cost.parts} 零件，扣预留${plan.daily?'和日额':''}后${shortages.join('、')}`);return;}
+      const trial=shelterWorldTrial(model,{partsReserve:plan.goal},project,prepared),{forecast}=trial;
+      if(forecast.third==null||forecast.reason==='废料曾断供'){blocked.push(`${title}：${forecast.reason}`);return;}
+      if(forecast.minimumScrap+1e-9<plan.principal){blocked.push(`${title}：预计会动用废料本金`);return;}
+      choices.push({...project,forecast,balance:trial.balance,net:trial.net,capacity:trial.caps.parts,power:trial.extraDemand,
+        gain:forecast.day-cost.parts-reference.day,thirdGain:forecast.third-cost.parts-reference.third});
+    };
+    const [name,base,unlock]=shelterBuildRules.storage;
+    if(stores.some(room=>room.builtAt>now||room.upgradeAt!==null||room.upgradeQueuedAt!=null))blocked.push('仓库在建或排队，完工后复核');
+    else if(works.used+works.queued>=works.slots)blocked.push('施工位已满或已排队');
+    else if(view.progress.level<unlock)blocked.push(`${name}需 ${unlock} 级`);
+    else{
+      const usable=room=>works.active(room)&&!room.damaged;
+      const sites=works.sites.filter(spot=>!spot.previous||usable(spot.previous));
+      const site=sites.find(spot=>!shelterHeatUnits[spot.previous?.type])??sites[0];
+      if(site){
+        const {floor,col}=site,merge=shelterStorageMerge(site.previous);
+        const room=merge??{id:Math.max(0,...rooms.map(row=>row.id))+1,type:'storage',width:1,level:1,floor,col,builtAt:now,upgradeAt:null,stored:0};
+        compare({kind:'build',room,merge:!!merge,hours:works.speed/6,cost:shelterBuildCost('storage',rooms),
+          title:`新建 1 格仓库（${floor} 层第 ${col} 列${merge?`，并入 #${merge.id}`:''}）`});
+      }else blocked.push(works.layout?'没有可核对的空位新建仓库':'格位不完整，不推定仓库空位');
+      const seen=new Set();
+      for(const room of stores){
+        if(room.level>=3)continue;
+        if(!usable(room)){blocked.push(`仓库 #${room.id} 状态异常或忙碌，暂不升级`);continue;}
+        const key=`${room.width}:${room.level}`;
+        if(seen.has(key))continue;
+        seen.add(key);
+        compare({...shelterWorldUpgrade(room,base,works.speed),title:`${room.floor} 层仓库 #${room.id}（${room.width} 格）升 ${room.level+1} 级`});
+      }
+    }
+    choices.sort((left,right)=>right.thirdGain-left.thirdGain||right.gain-left.gain||left.cost.parts-right.cost.parts||
+      left.cost.scrap-right.cost.scrap||left.power-right.power||left.hours-right.hours);
+    const pick=choices.find(row=>row.thirdGain>1e-9);
+    return {reference,capacity:caps.parts,choices,pick,blocked,process,batch,hard:plan.hard&&!plan.orderOnly};
+  }
+  function shelterStorageText(storage) {
+    if(storage.stop)return `扩仓与加工：${storage.stop}，暂不比较。`;
+    const {capacity,reference,choices,pick,blocked,process,batch,hard}=storage;
+    const qty=value=>Number(value.toFixed(2)),signed=value=>(value>1e-9?'+':'')+qty(value);
+    const count=forecast=>`${qty(forecast.day)} / ${qty(forecast.third)}`;
+    const bottleneck=forecast=>forecast.blockedAt==null?'':forecast.blockedAt===0?'当前就有整批放不下。':
+      `约 ${shelterIndustryTime(forecast.blockedAt)}后首次放不下整批。`;
+    const lines=[`仓容对照 · 同一布局，24 / 72 小时及时收取，以下方案不叠加。`,
+      `不扩仓、不加工：容量 ${capacity}，入仓 ${count(reference)}，三日余 ${qty(reference.finalParts)} 零件。${bottleneck(reference)}`];
+    for(const row of choices){
+      const {cost,hours,forecast}=row;
+      lines.push(`${row.title}：${cost.scrap} 废料、${cost.parts} 零件，${shelterIndustryTime(hours)}，耗电 +${qty(row.power)}/时。`+
+        `零件仓容 ${capacity} → ${row.capacity}，入仓 ${count(forecast)}，扣费后净增 ${signed(row.gain)} / ${signed(row.thirdGain)}，`+
+        `三日余 ${qty(forecast.finalParts)} 零件、${Math.floor(forecast.thirdScrap)} 废料。${bottleneck(forecast)}`);
+    }
+    if(blocked.length)lines.push(`扩仓限制：${blocked.join('；')}。`);
+    if(process){
+      const {forecast,parts,scrap}=process,soda=batch.cores+batch.machines;
+      const product=[[batch.steel,'钢'],[batch.cores,'核心'],[batch.machines,'农机']].filter(([amount])=>amount).map(([amount,name])=>`${amount} ${name}`).join('、');
+      const label=`加工腾仓（${hard?'按目标':'仅试算'} ${product}，需核对今日配额${soda?`和 ${soda} 汽水`:''}）`;
+      if(process.blocked)lines.push(`${label}：${process.blocked}。`);
+      else lines.push(`${label}：${forecast.processedAt===0?'首轮收取后':`约 ${shelterIndustryTime(forecast.processedAt)}后`}一次用 ${scrap} 废料、${parts} 零件，`+
+        `累计入仓 ${count(forecast)}，三日余 ${qty(forecast.finalParts)} 零件、${Math.floor(forecast.thirdScrap)} 废料。`+
+        `相比不加工，三日入仓变化 ${signed(forecast.third-reference.third)}。`);
+    }
+    if(pick){
+      lines.push(`只囤零件：优先「${pick.title}」，三日净增 ${signed(pick.thirdGain)}。`+
+        (pick.forecast.blockedAt>=pick.hours?'完工后仍可能卡仓，再核对下一格。':''));
+      if(process&&!process.blocked&&process.forecast.third>=reference.third+pick.thirdGain-1e-9)
+        lines.push('若本就需要这些成品且配额、材料足够，先加工可省扩仓费；成品不算剩余零件。');
+    }else if(choices.length)lines.push('三日没有净增零件，暂不为囤货扩仓。');
+    return lines.join('\n');
+  }
+  function shelterWorldPlan(model,policy,record={},options=null) {
+    const {state,view,now}=model,disaster=view.env?.disaster;
+    if(!record||record.caravan?.pending)return {stop:'原操作仍待核对，暂不安排新项目。'};
+    if(view.switches.frozen||view.nameRequired||state.rooms.some(room=>room.incident))return {stop:'维护、未命名或房间事件，暂缓建设。'};
+    if(shelterPowerFactor(view.env,now)!==1)return {stop:'极寒高峰，先保供电，暂缓建设。'};
+    const reserve=shelterReserves(model,policy);
+    if(!Number.isFinite(reserve.scrapReserve))return {stop:'预留或未决费用不明，暂缓建设。'};
+    const goal=shelterWorldGoal(model,policy,reserve),hard=goal===reserve,orderOnly=hard&&!reserve.industrial.target;
+    const available=shelterConstructionBalance(model,policy,reserve,policy.spent,model.projection.scrapConsumedUpper),daily=!shelterUsesStockBudget(policy);
+    for(const key of ['scrap','parts']){
+      if(!Number.isFinite(available[key]))return {stop:'建设日额度无法核对，暂缓建设。'};
+      available[key]=Math.max(0,Math.floor(available[key]));
+    }
+    const works=shelterWorldWorks(model),baseline=shelterIndustryForecast(model,goal,null,{trackScrap:options?.trackScrap});
+    const {projects,blocked}=shelterWorldProjects(model,record,works,options??shelterIndustrialOptions(model,record,goal));
+    const notes=[],choices=[],missing=total=>Math.max(0,goal.partsReserve-state.resources.parts-total);
+    const gap=baseline.day===null?null:missing(baseline.day);
+    if(!works.layout)notes.push('楼层、电梯或连续格位不完整，不推定新建空位。');
+    else if(!works.sites.length)notes.push('没有可核对的连续空位。先核对施工、制作和排队，再人工评估搬迁或拆分；不默认下挖。');
+    if(works.used||works.queued)notes.push('在建或排队工程不预支完工增益，完成后重算。');
+    if(disaster?.type==='acid_rain'&&disaster.peakEndsAt>now)notes.push(`酸雨高峰净水需求 ${(model.demand.water*1.8).toFixed(1)}/时，按重叠时间计入。`);
+    if(disaster?.type==='radiation_storm'&&disaster.peakEndsAt>now)notes.push('辐射风暴：先核对净化穹顶是否有人值班。');
+    const shortage=['电力','食物','净水'].find(name=>baseline.reason===`${name}在等待期间不足`);
+    if(baseline.third==null||baseline.reason==='废料曾断供')notes.push(`维持现状：${baseline.reason}，不作完整收益排名。`);
+    if(shortage==='净水')notes.push('先补净水产量；温室只增加净水仓容，不能代替净水站。');
+    const principal=reserve.scrapReserve-reserve.industrial.feed;
+    for(const project of projects){
+      const {kind,title,hours=0,cost={scrap:0,parts:0}}=project;
+      const why=[];
+      if(hours&&works.used+works.queued>=works.slots)why.push('施工位已满或已排队');
+      for(const key of ['scrap','parts'])if(cost[key]>available[key])why.push(`需 ${cost[key]} ${shelterResources[key]}，差 ${cost[key]-available[key]}`);
+      if(why.length){blocked.push(`${title}：${why.join('、')}`);continue;}
+      if(baseline.third==null&&!shortage){blocked.push(`${title}：待保供与结算复核`);continue;}
+      const trial=shelterWorldTrial(model,goal,project),{forecast}=trial;
+      if(forecast.third==null||forecast.reason==='废料曾断供'){blocked.push(`${title}：${forecast.reason}`);continue;}
+      if(forecast.minimumScrap+1e-9<principal){blocked.push(`${title}：预计会动用废料本金`);continue;}
+      const day=forecast.day-cost.parts,third=forecast.third-cost.parts;
+      const gain=baseline.day===null?null:day-baseline.day,thirdGain=baseline.third==null?null:third-baseline.third;
+      const assisted=(project.moves||[]).filter(move=>move.from!=null).length;
+      choices.push({...project,...trial,cost,gain,thirdGain,assisted,restores:shortage,missing:missing(day),
+        benefit:gap>0&&gain>1e-9&&thirdGain>=-1e-9&&baseline.reason!=='废料曾断供'});
+    }
+    choices.sort((left,right)=>Number(!!right.urgent)-Number(!!left.urgent)||Number(right.benefit)-Number(left.benefit)||
+      left.missing-right.missing||left.cost.parts-right.cost.parts||left.cost.scrap-right.cost.scrap||left.assisted-right.assisted||
+      right.net-left.net||right.gain-left.gain||right.power-left.power);
+    const pick=choices.find(item=>item.restores||item.urgent&&item.gain>=-1e-9||item.benefit||
+      item.kind==='sleep'&&item.gain>=-1e-9&&item.thirdGain>=-1e-9);
+    const first=policy.worldPriority&&projects.find(project=>project.kind==='build'&&project.room.type===policy.worldPriority);
+    const scrapBudget=daily?policy.scrapLimit-(policy.spent?.scrap??0)-(reserve.sodaBudget?.scrap??0):Infinity;
+    const plan={works,available,daily,hard,orderOnly,goal:goal.partsReserve,gap,baseline,choices,pick,blocked,notes,principal,first,scrapBudget,
+      batch:orderOnly?(shelterIndustryEnabled(model,policy)?null:{steel:10,cores:0,machines:0}):goal.industrial,
+      keepScrap:reserve.scrapReserve-reserve.industrial.extra,keepParts:reserve.partsReserve-reserve.industrial.target};
+    plan.storage=shelterWorldStorage(model,plan,model,baseline);
+    return plan;
+  }
+  const shelterLifeStats={end:'耐力',int:'智力',str:'力量',per:'感知',agi:'敏捷',cha:'魅力',lck:'幸运'};
+  function validShelterDuties(entries) {
+    const positive=value=>Number.isSafeInteger(value)&&value>0;
+    const temporary=row=>positive(row.peakEndsAt)&&
+      (row.disaster==='deep_freeze'&&['power','fusion_reactor'].includes(row.type)||row.disaster==='acid_rain'&&row.type==='water')&&
+      (row.origin===null?row.originType===null:['power','water','diner','scrap'].includes(row.originType)&&
+        row.originType!==(row.type==='water'?'water':'power'));
+    return Array.isArray(entries)&&entries.length<=200&&entries.every(row=>row&&positive(row.id)&&positive(row.room)&&
+      positive(row.vaultNo)&&(row.origin===null||positive(row.origin))&&row.origin!==row.room&&
+      (row.disaster!==undefined?temporary(row):row.type==='quarters'?positive(row.partner)&&row.partner!==row.id:row.type==='training'&&
+        ['end','int','str','per','agi','cha','lck'].includes(row.stat)&&Number.isInteger(row.base)&&row.base>=0&&row.base<10))&&
+      new Set(entries.map(row=>row.id)).size===entries.length;
+  }
+  function shelterLifeDuties(model,record) {
+    const {state,view}=model,rows=record.worldDuties||[];
+    if(!validShelterDuties(rows))throw Error('大世界岗位记录不完整');
+    return rows.filter(row=>row.vaultNo===view.vaultNo&&state.residents.some(person=>person.id===row.id&&person.deadAt===null&&person.roomId===row.room)&&
+      state.rooms.some(room=>room.id===row.room&&room.type===row.type&&(row.type!=='training'||room.trainStat===row.stat)));
+  }
+  function shelterLifeProtected(model,record) {
+    return [...new Set([...shelterLifeDuties(model,record).flatMap(row=>row.partner?[row.id,row.partner]:[row.id]),
+      ...(record.worldSwap?[record.worldSwap.recycler,record.worldSwap.supplier]:[]),
+      ...shelterParentCohorts(record.parentPreparation).flatMap(pair=>[pair.a,pair.b]),
+      ...(record.families||[]).flatMap(pair=>[pair.a,pair.b]),...(record.familyReserved||[]),
+      ...(record.pair?[record.pair.a,record.pair.b]:[]),...(record.swap?.people||[]).map(person=>person.id)])];
+  }
+  function shelterLifeConfirmed(model,record,operation) {
+    const duty=operation.before.worldDuty,rows=shelterLifeDuties(model,record).filter(row=>row.id!==operation.targets[0]);
+    if(duty&&operation.kind==='assign'&&duty.id===operation.targets[0]&&duty.room===operation.targets[1]&&
+        duty.origin===operation.before.room&&duty.vaultNo===operation.vaultNo)rows.push(duty);
+    return shelterLifeDuties(model,{worldDuties:rows});
+  }
+  function shelterDisasterRecovery(model,record,works,demand,canStaff,event) {
+    const {state,now,view}=model,period=shelterDisasterPeriod(model);
+    const due=shelterLifeDuties(model,record).filter(row=>row.disaster&&row.peakEndsAt<=now);
+    const recent=[period?.end,...(record.vaultNo===view.vaultNo?[record.worldPeakEndsAt,record.worldLastPeakEndsAt]:[])]
+      .some(end=>end>0&&end<=now&&now-end<86400000);
+    if(!recent&&!due.length)return null;
+    const rates=shelterRecoveryRates(model,works);
+    const keys=Object.keys(demand),low=keys.filter(key=>state.resources[key]+1e-9<2*demand[key]);
+    const short=keys.filter(key=>rates[key]+1e-9<demand[key]||low.includes(key)&&rates[key]<=demand[key]+1e-9);
+    const details=low.map(key=>`${shelterResources[key]} ${Math.floor(state.resources[key])}/${Math.ceil(2*demand[key]-1e-9)}`);
+    if(short.length)details.push('需恢复供给：'+short.map(key=>shelterResources[key]).join('、'));
+    if(details.length)return {rates,hold:true,short,note:`灾后先保供与两小时库存：${details.join('，')}，暂缓普通施工。`};
+    const ready={rates,note:'灾后供给与两小时库存已恢复，按原设置复工。'};
+    if(!due.length)return ready;
+    const waiting=reason=>({rates,note:`灾后临时岗 ${due.length} 人暂留：${reason}。`});
+    if(event)return waiting('优先应对新的灾变预警');
+    if(!canStaff)return waiting('未开启大世界补岗或人员管理');
+    if(model.projection.uncertainRooms.length)return waiting('等结算复核');
+    const held=new Set([...shelterLifeProtected(model,{...record,worldDuties:record.worldDuties.filter(row=>!row.disaster)}),
+      ...(record.campaign?.defenseManual||[])]);
+    const evaluate=shelterProductionEvaluator(model),active=state.rooms.filter(works.active);
+    const workers=new Map(model.rooms.map(row=>[row.id,row.workers])),rosters=new Map(),byId=new Map(state.rooms.map(room=>[room.id,room]));
+    for(const row of due){
+      if(held.has(row.id)||!(workers.get(row.room)>1))continue;
+      if(!rosters.has(row.type))rosters.set(row.type,shelterIndustrialRoster(model,record,active,works.occupied,row.type));
+      if(!rosters.get(row.type).some(entry=>entry.person.id===row.id&&entry.source?.id===row.room))continue;
+      const origin=byId.get(row.origin);
+      if(row.origin!==null&&(!origin||origin.type!==row.originType||!works.active(origin)||origin.damaged||
+        (works.occupied.get(origin.id)||0)>=origin.width*2))continue;
+      const after=evaluate([row.id]);
+      if(keys.some(key=>rates[key]+after[key]-model.production[key]+1e-9<1.2*demand[key]))continue;
+      const reason=`灾后归位，${origin?`返回 ${origin.floor} 层${shelterBuildRules[origin.type][0]} #${origin.id}`:'恢复待命'}`;
+      return {note:'灾后两小时库存已足，归位后仍有 20% 生产余量。',
+        choice:{kind:'assign',worldGrowth:true,id:row.id,from:row.room,room:row.origin,reason,title:`居民 #${row.id} → ${reason}`}};
+    }
+    return waiting('需核对人员、原岗空位或离岗后的 20% 余量');
+  }
+  function shelterLifeFull(person) {
+    return Object.keys(shelterLifeStats).every(stat=>person.stats?.[stat]===10);
+  }
+  function shelterLifeTraining(model,works) {
+    const rows=Object.keys(shelterLifeStats).map(stat=>({stat,cells:0,top:0,occupied:0,free:0,rooms:[]}));
+    for(const room of model.state.rooms){
+      if(room.type!=='training'||room.builtAt>model.now)continue;
+      const row=rows.find(entry=>entry.stat===room.trainStat);
+      if(!row)continue;
+      const used=works.occupied.get(room.id)||0;
+      row.cells+=room.width;
+      if(room.level===3)row.top+=room.width;
+      row.occupied+=used;
+      if(!works.active(room)||room.damaged||used>=room.width*2)continue;
+      row.free+=room.width*2-used;
+      row.rooms.push(room);
+    }
+    for(const row of rows)row.rooms.sort((left,right)=>right.level-left.level||left.id-right.id);
+    return rows;
+  }
+  function shelterLifeSupply(model,family=false) {
+    const future=shelterGrowthNeeds(model),demand={...future.demand};
+    const radioPaused=model.state.radioRecruitmentPaused===true||!model.state.rooms.some(room=>room.type==='radio');
+    const nextChild=family&&radioPaused&&!future.recovering&&future.futureMouths<model.populationCap&&future.pairs.size<2;
+    const mouths=Math.min(200,future.futureMouths+(radioPaused?Number(nextChild):future.radioMouths));
+    demand.power=model.demand.power+shelterWorldPendingPower(model);
+    demand.food=Math.max(model.demand.food,mouths);
+    demand.water=Math.max(mouths,shelterWorldDemand(model).water);
+    const disaster=model.view.env?.disaster;
+    if(disaster?.peakEndsAt>model.now&&disaster.prepEndsAt<model.now+86400000){
+      if(disaster.type==='acid_rain')demand.water=Math.max(demand.water,demand.food*1.8);
+      if(disaster.type==='deep_freeze')demand.power=Math.max(demand.power,demand.power/shelterPowerFactor(model.view.env,model.now)*shelterPowerFactor(model.view.env,disaster.prepEndsAt));
+    }
+    return demand;
+  }
+  function shelterWorldPendingPower(model) {
+    return model.state.rooms.reduce((sum,room)=>{
+      if(room.sleeping||['door','elevator','battery_bank','power','fusion_reactor'].includes(room.type))return sum;
+      const levels=room.builtAt>model.now?room.level:room.upgradeAt!==null||room.upgradeQueuedAt!=null?1:0;
+      return sum+levels*room.width*(shelterRooms[room.type][3]?1:.5);
+    },0);
+  }
+  function shelterLifePool(model,record,works,demand,policy) {
+    const {state,now}=model,rooms=state.rooms.filter(works.active),workers=new Map(model.rooms.map(row=>[row.id,row.workers]));
+    const blocked=new Set([...shelterLifeProtected(model,record),...(record.campaign?.defenseManual||[]),
+      ...(record.campaign?.roles||[]).map(row=>row.id),...(record.campaign?.defense||[]).map(row=>row.id)]);
+    const evaluate=shelterProductionEvaluator(model),net=shelterNetScrap(model);
+    const reserve=shelterReserves(model,policy).scrapReserve;
+    const targetStock=Math.min(model.caps.scrap,Math.max(model.caps.scrap*.6,reserve));
+    const minimumNet=Math.max(0,(targetStock-state.resources.scrap+model.projection.scrapConsumedUpper)/24);
+    const safe=(entries,recovery=null)=>{
+      const ids=entries.map(entry=>entry.person.id),rates=evaluate(ids);
+      if(entries.some(entry=>entry.source&&entries.filter(other=>other.source===entry.source).length>=workers.get(entry.source.id)))return false;
+      const retained=recovery?Math.min(0,net):Math.max(0,Math.min(net,minimumNet));
+      return net+rates.scrap-model.production.scrap>=retained-1e-9&&Object.entries(demand).every(([key,target])=>{
+        if(recovery==='supply'&&rates[key]>=model.production[key]-1e-9)return true;
+        return rates[key]+1e-9>=target*1.2&&state.resources[key]>=target*2;
+      });
+    };
+    const pool=[];
+    for(const type of ['scrap','power','water','diner']){
+      for(const entry of shelterIndustrialRoster(model,record,rooms,works.occupied,type)){
+        const {person,source}=entry;
+        if(!source&&type!=='scrap'||blocked.has(person.id)||
+          (record.campaign?.trainingRest||[]).some(row=>row.id===person.id&&now-row.at<600000))continue;
+        if(source&&workers.get(source.id)<2)continue;
+        if(source)entry.loss=model.production[shelterRooms[type][1]]-evaluate([person.id])[shelterRooms[type][1]];
+        pool.push(entry);
+      }
+    }
+    pool.sort((left,right)=>Number(!!left.source)-Number(!!right.source)||left.loss-right.loss||left.person.id-right.person.id);
+    return {pool,safe,minimumNet};
+  }
+  function shelterLifePlan(model,policy,record,works,staffMode) {
+    const {state,now,view}=model,{rooms,residents}=state,people=new Map(residents.map(person=>[person.id,person]));
+    const duties=shelterLifeDuties(model,record),protectedIds=new Set(shelterLifeProtected(model,record));
+    const family=policy.worldFamily===true&&staffMode==='population';
+    const prepared=family?shelterParentCohorts(record.parentPreparation):[];
+    const partners=new Map(prepared.flatMap(pair=>[[pair.a,pair.b],[pair.b,pair.a]]));
+    const demand=shelterLifeSupply(model,family),{pool,safe,minimumNet}=shelterLifePool(model,{...record,worldDuties:[],parentPreparation:null},works,demand,policy);
+    const seats=new Map(works.occupied),unavailable=new Set(shelterOperationHeld(record.campaign,state));
+    for(const row of duties)if(row.origin!==null)seats.set(row.origin,(seats.get(row.origin)||0)+1);
+    const open=room=>works.active(room)&&!room.damaged&&(seats.get(room.id)||0)<room.width*2;
+    const free=pool.filter(entry=>!protectedIds.has(entry.person.id)),available=free.filter(entry=>safe([entry]));
+    const reserved=duties.flatMap(row=>[row.id,row.partner]);
+    const parents=pool.filter(entry=>partners.has(entry.person.id)&&!reserved.includes(entry.person.id)&&safe([entry]));
+    const result={free,available,open,demand,family,training:policy.training===true,minimumNet,canRestore:entry=>safe([entry],'supply')};
+    const assign=(person,room,reason,extra)=>({worldGrowth:true,kind:'assign',id:person.id,from:person.roomId,room:room?.id??null,
+      title:`居民 #${person.id} → ${reason}`,reason,...(extra?{worldDuty:{vaultNo:view.vaultNo,id:person.id,origin:person.roomId,room:room.id,type:room.type,...extra}}:{})});
+    const healthy=person=>{
+      const health=person&&shelterHealth(person);
+      return health&&health.hp>=health.max*.9&&person.deadAt===null&&person.away===null&&person.adultAt<=now&&!person.locked&&!unavailable.has(person.id);
+    };
+    const radioReady=state.radioRecruitmentPaused===true||!rooms.some(room=>room.type==='radio');
+    const isRelativeSafe=shelterParentKinship(state);
+    const ready=person=>healthy(person)&&!person.romance&&person.happiness>=50&&person.familyCooldownUntil<=now&&shelterLifeFull(person);
+    const growing=shelterGrowthNeeds(model);
+    const pairAllowed=family&&radioReady&&!growing.recovering&&state.births.every(birth=>shelterBirthParents(state,birth))&&
+      (growing.futureMouths<model.populationCap||model.populationCap===200);
+    const keepTraining=safe([]);
+    for(const row of duties){
+      if(row.disaster)continue;
+      const person=people.get(row.id),room=rooms.find(item=>item.id===row.room);
+      if(!healthy(person)||!works.active(room)||room.damaged||person.romance)continue;
+      if(row.type==='training'){
+        if(!result.training)continue;
+        const progress=shelterTrainingValue(person,row.stat);
+        if(person.stats[row.stat]<10&&(keepTraining||person.stats[row.stat]<=row.base||progress!==0))continue;
+      }else{
+        const mate=people.get(row.partner);
+        if(!family)continue;
+        const started=person.familyCooldownUntil>now||shelterFamilyExpecting(state,row.id,row.partner);
+        if(!started&&mate?.roomId===room.id)continue;
+        if(!started&&pairAllowed&&ready(person)&&ready(mate)&&isRelativeSafe(person,mate)&&works.occupied.get(room.id)===1){
+          const partner=pool.find(entry=>entry.person.id===row.partner&&(!partners.has(row.partner)||partners.get(row.partner)===row.id));
+          if(partner&&safe([partner])){
+            result.follow=assign(mate,room,`满属性配偶入住 ${room.floor} 层宿舍`,{partner:row.id});
+            return result;
+          }
+        }
+      }
+      const origin=rooms.find(item=>item.id===row.origin&&['power','diner','water','scrap'].includes(item.type)&&works.active(item)&&!item.damaged&&
+        (works.occupied.get(item.id)||0)<item.width*2);
+      const target=origin||rooms.find(item=>item.type==='scrap'&&open(item));
+      result.release=assign(person,target,`${row.type==='training'?'训练结束':'家庭轮换'}，${target?`返回 ${target.floor} 层${shelterBuildRules[target.type][0]}`:'暂回待命'}`);
+      return result;
+    }
+    const activePairs=new Set([...growing.pairs,...duties.filter(row=>row.type==='quarters').map(row=>[row.id,row.partner].sort((left,right)=>left-right).join(':'))]);
+    if(pairAllowed&&activePairs.size<2){
+      const singles=[...parents,...available].filter(entry=>ready(entry.person));
+      const dorm=rooms.find(room=>room.type==='quarters'&&open(room)&&!works.occupied.has(room.id)&&!state.births.some(birth=>birth.roomId===room.id));
+      for(let index=0;index<singles.length;index++){
+        const first=singles[index],second=singles.slice(index+1).find(entry=>(!partners.has(first.person.id)||partners.get(first.person.id)===entry.person.id)&&
+          (!partners.has(entry.person.id)||partners.get(entry.person.id)===first.person.id)&&isRelativeSafe(first.person,entry.person)&&safe([first,entry]));
+        if(!second)continue;
+        if(dorm)result.pair=assign(first.person,dorm,`为 #${second.person.id} 预备 ${dorm.floor} 层满属性家庭`,{partner:second.person.id});
+        else result.needDorm=true;
+        break;
+      }
+    }
+    const total=person=>Object.keys(shelterLifeStats).reduce((sum,stat)=>sum+person.stats[stat],0);
+    const students=[...parents,...available].filter(({person})=>!shelterLifeFull(person)&&!person.awakened&&!person.training&&
+      Object.keys(shelterLifeStats).every(stat=>Number.isInteger(person.stats[stat])&&person.stats[stat]>=0&&person.stats[stat]<=10))
+      .sort((left,right)=>Number(partners.has(right.person.id))-Number(partners.has(left.person.id))||Number(!!left.source)-Number(!!right.source)||
+        total(right.person)-total(left.person)||left.loss-right.loss||left.person.id-right.person.id);
+    if(result.training&&students.length){
+      const vacancies=shelterLifeTraining(model,works).filter(row=>row.free>0);
+      for(const row of vacancies)row.waiting=students.filter(({person})=>person.stats[row.stat]<10).length;
+      vacancies.sort((left,right)=>right.rooms[0].level-left.rooms[0].level||right.waiting/right.free-left.waiting/left.free);
+      for(const {person} of students){
+        const room=vacancies.find(item=>person.stats[item.stat]<10)?.rooms[0];
+        if(!room)continue;
+        const stat=room.trainStat,base=person.stats[stat];
+        result.train=assign(person,room,`${room.floor} 层${room.level}级训练室，${shelterLifeStats[stat]} ${base} → 10`,{stat,base});
+        break;
+      }
+    }
+    if(!policy.optimize)return result;
+    const net=shelterNetScrap(model),ratio=state.resources.scrap/model.caps.scrap;
+    const candidates=net<0?free.filter(entry=>entry.source?.type!=='scrap'&&safe([entry],'scrap')):available;
+    const idle=candidates.filter(entry=>!entry.source),surplus=candidates.filter(entry=>entry.source&&entry.source.type!=='scrap');
+    const donors=idle.length?idle:ratio<.6?surplus:[];
+    result.lowScrap=net<minimumNet;
+    if(ratio<.9&&donors.length){
+      const hot=new Set(model.floors.filter(row=>row.heat>row.cooling).map(row=>row.floor));
+      const recycling=rooms.filter(room=>room.type==='scrap'&&open(room)&&!hot.has(room.floor));
+      if(recycling.length){
+        const worker=shelterWorldWorker(model,recycling[0],donors),climate=shelterClimate(state,now);
+        const rate=room=>shelterWorkerRate(state,now,view.env,worker.person,room,climate);
+        recycling.sort((left,right)=>rate(right)-rate(left)||
+          (seats.get(right.id)||0)/right.width-(seats.get(left.id)||0)/left.width||left.id-right.id);
+        result.fill=assign(worker.person,recycling[0],`补齐 ${recycling[0].floor} 层回收站`);
+        if(policy.worldPriority&&result.lowScrap){
+          result.recycling={rooms:recycling,worker,donors,rate,standby:(entry,other)=>safe([entry,other],'scrap')};
+        }
+      }else if(!rooms.some(room=>room.type==='scrap'&&(works.busy(room)||open(room))))result.needScrap=true;
+    }
+    const origins=new Set(duties.map(row=>row.origin));
+    result.movers=free.filter(({source})=>source&&!origins.has(source.id));
+    const eligible=available.filter(({source})=>source&&!origins.has(source.id));
+    const leveling=policy.worldClaims===true&&shelterProductionLeveling({...model,trainingDestinations:duties.map(row=>({id:row.id,room:row.origin}))},
+      eligible.map(entry=>entry.person),policy.explorerReserve);
+    if(leveling){
+      const room=rooms.find(item=>item.id===leveling.room);
+      if(open(room))result.level=assign(people.get(leveling.id),room,leveling.reason);
+    }
+    return result;
+  }
+  function shelterLifeOutlook(model,policy,record) {
+    const {state,view}=model,works=shelterWorldWorks(model),lines=[];
+    const groups=[['基础',['door','elevator','quarters','storage','power','water','diner','scrap']],
+      ['培养与生产',['training','medbay','workshop','radio','sorter','armory','tailor']],
+      ['前期配套与 T2',['battery_bank','smelter','freight_hub','cooling_tower','hydroponics','air_scrubber','radar_station']],
+      ['T3 / T4',['drone_bay','fusion_reactor','mod_bench','surface_turret','munitions_plant','awakening_pod']]];
+    const special={door:'大门',elevator:'电梯',sorter:'垃圾分拣站'},rules=shelterWorldRules();
+    for(const [title,types] of groups){
+      const summarize=type=>{
+        const rooms=state.rooms.filter(room=>room.type===type),name=special[type]||shelterBuildRules[type]?.[0]||shelterRooms[type][4];
+        if(!rooms.length){
+          const [,level,tech]=rules[type]||shelterBuildRules[type]?.slice(1)||[450,5];
+          return name+(view.progress.level<level?`需${level}级`:tech&&!view.env?.unlockedTechs?.includes(tech)?'待核科技':'未建');
+        }
+        const width=rooms.reduce((sum,room)=>sum+room.width,0),healthy=rooms.filter(room=>works.active(room)&&!room.damaged);
+        const status=!healthy.length?'待复核':shelterWorldNeedsStaff(type)&&!healthy.some(works.working)?'缺值班':'';
+        return `${name}${width}格${status}`;
+      };
+      lines.push(title+'：'+types.map(summarize).join('、'));
+    }
+    if(!record||record.caravan?.pending||!works.layout)return lines.concat('有未决记录或布局待核对，暂停长线估算。').join('\n');
+    const converted=shelterIndustryForecast(model,{partsReserve:policy.partsReserve},null,{outlook:true});
+    lines.push('固定当前岗位、产速和人口，按整批及时收取，含投料、日常消耗和已知生产活动；不预支在建产能，不假定后续消费、退休、出生或外出归队。');
+    for(const row of converted.outlook||[]){
+      const items=['scrap','parts','food','water','power'].map(key=>`${shelterResources[key]} ${Math.floor(row.stock[key])}/${model.caps[key]}`);
+      const blocked=row.scrapBlock;
+      const note=blocked?`；回收站 #${blocked.id} 有 ${blocked.amount} 废料未计入库存，整批收取还需腾出 ${blocked.missing} 空间。`:'';
+      lines.push(`第 ${row.days} 天预计库存：${items.join('、')}${note}`);
+    }
+    if(converted.reason)lines.push('估算限制：'+converted.reason);
+    if(state.resources.scrap>=model.caps.scrap*.9)lines.push('废料接近满仓：暂不增派回收员，先检查工程支出和仓容；分拣产出随机，不折算为确定收入。');
+    return lines.join('\n');
+  }
+  function shelterLifeSummary(model,works=shelterWorldWorks(model),family=false) {
+    const {state,now}=model,living=state.residents.filter(person=>person.deadAt===null),adults=living.filter(person=>person.adultAt<=now);
+    const home=adults.filter(person=>person.away===null),rooms=new Map(state.rooms.map(room=>[room.id,room]));
+    const jobs=new Map(),maxed=adults.filter(person=>shelterResidentLevel(person)===50);
+    for(const person of home){
+      const room=rooms.get(person.roomId),label=person.roomId===null?'待命':!room?'待核对':room.type==='door'?'大门':
+        room.type==='sorter'?'垃圾分拣站':shelterBuildRules[room.type]?.[0]||shelterRooms[room.type]?.[4]||room.type;
+      jobs.set(label,(jobs.get(label)||0)+1);
+    }
+    const pairs=home.filter(person=>person.id<person.romance?.partnerId&&person.romance.progress>=1&&shelterLifeFull(person)&&
+      rooms.get(person.roomId)?.type==='quarters'&&works.active(rooms.get(person.roomId))&&
+      home.some(other=>other.id===person.romance.partnerId&&other.romance?.partnerId===person.id&&other.romance.progress>=1&&
+        other.roomId===person.roomId&&shelterLifeFull(other)));
+    return {population:living.length,capacity:model.populationCap,births:state.births.length,children:living.length-adults.length,
+      away:adults.length-home.length,home:home.length,full:adults.filter(shelterLifeFull).length,maxed:maxed.length,
+      both:maxed.filter(shelterLifeFull).length,pairs:pairs.length,jobs:Object.fromEntries(jobs),production:model.production,
+      demand:shelterLifeSupply(model,family),training:shelterLifeTraining(model,works).map(({stat,cells,top,occupied,free})=>({stat,cells,top,occupied,free}))};
+  }
+  function shelterLifeReport(model,record,policy,growth) {
+    const {state,now}=model,works=shelterWorldWorks(model),summary=shelterLifeSummary(model,works,growth.family);
+    const {training,demand,pairs,population,capacity,births,children,away,full,maxed,both}=summary;
+    const home=state.residents.filter(person=>person.deadAt===null&&person.adultAt<=now&&person.away===null);
+    const lines=[`在世 ${population}/${capacity} · 待产 ${births} · 儿童 ${children} · 外出 ${away} · 在家成人 ${summary.home}`,
+      `成人七项全10 ${full} · 满级 ${maxed} · 双满 ${both} · 满属性感情就绪 ${pairs} 对`,
+      Object.entries(summary.jobs).map(([name,count])=>name+count).join('、')];
+    lines.push('时产 / 保障需求 / 离岗前目标：'+Object.entries(demand).map(([key,need])=>`${shelterResources[key]} ${model.production[key].toFixed(1)}/${need.toFixed(1)}/${(need*1.2).toFixed(1)}`).join('，'));
+    const sum=key=>training.reduce((total,row)=>total+row[key],0);
+    lines.push(`训练室 ${sum('cells')} 格（三级 ${sum('top')} 格）· 已占 ${sum('occupied')}/${sum('cells')*2} 席 · 当前可用 ${sum('free')} 席，仅用现有房间。`,
+      '各项空席 / 总席：'+training.map(row=>`${shelterLifeStats[row.stat]} ${row.free}/${row.cells*2}`).join('、'));
+    const missing=training.filter(row=>!row.cells&&home.some(person=>person.stats[row.stat]<10));
+    if(missing.length)lines.push('缺训练室，仅提醒：'+missing.map(row=>shelterLifeStats[row.stat]).join('、'));
+    if(state.rooms.some(room=>room.type==='radio')&&state.radioRecruitmentPaused!==true)lines.push('请确认已暂停所有电台招募，避免抢占补员名额。');
+    const perks=state.legacy?.perks,points=state.legacy?.points;
+    const tracks={production:'生产',training:'训练',storage:'仓储',explorer:'探险',happiness:'心情',craft:'制作'};
+    const levels=Object.keys(tracks).map(key=>({key,level:perks?.[key]??0}));
+    if(perks&&levels.every(row=>Number.isInteger(row.level)&&row.level>=0&&row.level<=10)){
+      const crowded=['scrap','parts'].some(key=>state.resources[key]>=model.caps[key]*.9);
+      const stages=[...(crowded?[['storage',5]]:[]),['production',5],['training',3],['storage',3],['production',8],['training',6],['storage',5],
+        ...['production','training','storage','explorer','happiness','craft'].map(key=>[key,10])];
+      const next=stages.find(([key,target])=>(perks[key]??0)<target)?.[0],cost=(perks[next]??0)+1;
+      lines.push(`传承 ${Number.isSafeInteger(points)?points:'未知'} 点 · `+levels.map(row=>tracks[row.key]+row.level).join(' / '));
+      if(next)lines.push(`建议手动升${tracks[next]}至 ${cost} 级，需 ${cost} 点。`);
+      if(next&&Number.isSafeInteger(points)&&points>=0&&points<cost&&population+births>=190&&capacity===200&&works.layout&&
+        record&&!record.caravan?.pending&&!record.social?.pending&&!record.pair&&!record.swap&&!state.rooms.some(room=>room.incident)){
+        const {pool,safe}=shelterLifePool(model,record,works,demand,policy);
+        const candidates=pool.filter(({person})=>!person.awakened&&!shelterLifeFull(person)&&shelterResidentLevel(person)===50)
+          .filter(entry=>safe([entry])).sort((left,right)=>left.loss-right.loss||left.person.id-right.person.id);
+        const best=candidates[0];
+        const prepared=pairs&&population===200&&!births&&!shelterRecoveringPopulation(state)&&
+          (state.radioRecruitmentPaused===true||!state.rooms.some(room=>room.type==='radio'));
+        lines.push(!best?'暂无可安全离岗的非核心满级候选。':`${prepared?'可人工复核':'先补满人口、暂停招募并准备满属性家庭，暂勿退休'}：#${best.person.id} 50级，退休 +6 点，评分 −2；离岗少产 ${best.loss.toFixed(1)} ${best.source?shelterResources[shelterRooms[best.source.type][1]]:'资源'}/时。`);
+      }
+    }
+    const near=home.filter(person=>!person.locked&&person.xp<7203&&person.xp>=7023).sort((left,right)=>right.xp-left.xp)[0];
+    if(near)lines.push(`#${near.id} 差 ${Math.ceil(7203-near.xp)} 经验满级。先看值班和整批能否补齐；若只靠每课60经验，约 ${Math.ceil((7203-near.xp)/60)} 课，余次请手动核对。`);
+    if(!policy.worldLife)lines.push('长期发展未授权，仅显示建议。');
+    if(growth.lifeNote)lines.push(growth.lifeNote);
+    return lines.join('\n');
+  }
+  function shelterLifeProjects(model,policy,works,life,hot) {
+    const {state,now,view}=model,{rooms}=state,projects=[];
+    const owned=type=>rooms.some(room=>room.type===type),name=type=>shelterBuildRules[type][0];
+    const build=(type,rank)=>{
+      if(!policy.build||view.progress.level<shelterBuildRules[type][2]||rooms.some(room=>room.type===type&&works.busy(room)))return;
+      const sites=works.sites.filter(site=>!hot.has(site.floor)&&site.previous?.type!==type);
+      const reserved=['smelter','fusion_reactor','freight_hub','armory','tailor','storage'];
+      const site=sites.sort((left,right)=>Number(reserved.includes(left.previous?.type))-Number(reserved.includes(right.previous?.type))||left.floor-right.floor)[0];
+      if(!site)return;
+      const room={type,id:Math.max(...rooms.map(item=>item.id))+1,col:site.col,floor:site.floor,width:1,level:1,builtAt:now,stored:0,upgradeAt:null};
+      projects.push({kind:'build',rank,room,cost:shelterBuildCost(type,rooms),hours:works.speed/6,
+        title:`${site.floor} 层第 ${site.col} 列新建${name(type)}`});
+    };
+    const upgrade=(room,rank)=>{
+      if(!policy.upgrade||!room||room.level>=3||room.damaged||!works.active(room)||works.occupied.has(room.id)||
+        state.births.some(birth=>birth.roomId===room.id))return;
+      projects.push({...shelterWorldUpgrade(room,shelterBuildRules[room.type][1],works.speed),rank,
+        title:`${room.floor} 层${name(room.type)} #${room.id} 升 ${room.level+1} 级`});
+    };
+    const demand=shelterGrowthNeeds(model);
+    if(life.family&&model.populationCap<200&&demand.futureMouths>=model.populationCap){
+      upgrade(rooms.find(room=>room.type==='quarters'&&room.level<3&&!works.occupied.has(room.id)&&works.active(room)),4);
+      build('quarters',4);
+    }else if(life.needDorm)build('quarters',23);
+    if(life.available.length&&policy.medical&&!owned('medbay'))build('medbay',6);
+    if(life.available.length&&view.progress.level<8&&!owned('smelter')&&!owned('workshop')&&model.production.scrap>0)build('workshop',15);
+    if(life.needScrap)build('scrap',model.production.scrap===0?5:26);
+    if(life.available.length&&life.family&&state.radioRecruitmentPaused===true&&!owned('radio')&&state.residents.some(person=>person.deadAt===null&&person.happiness<90))build('radio',22);
+    if(policy.crafting)for(const type of ['tailor','armory']){
+      if(!owned(type))build(type,27);
+    }
+    return projects;
+  }
+  function shelterFirstBlock(model,policy,plan,type,canStaff) {
+    const [cost,level]=shelterWorldRules()[type],name=shelterRooms[type][4];
+    if(!policy.build)return '未开启建造';
+    if(model.view.progress.level<level)return `需 ${level} 级`;
+    if(shelterWorldNeedsStaff(type)&&!canStaff)return '需开启人员管理和大世界补岗';
+    const detail=plan.blocked.find(note=>note.includes(name));
+    if(!plan.first)return detail||(!plan.works.sites.length?'没有可用的连续空位':'需复核格位或散热');
+    if(plan.daily&&cost>policy.scrapLimit)return `需 ${cost} 废料，超过 24 小时总额度 ${policy.scrapLimit}`;
+    if(cost>plan.scrapBudget)return `需 ${cost} 废料，扣除已用及商队额度后剩余 ${Math.max(0,plan.scrapBudget)}`;
+    if(cost>plan.available.scrap)return `扣除预留与投料后需 ${cost} 废料，差 ${cost-plan.available.scrap}`;
+    if(detail)return detail;
+    if(plan.choices.some(row=>row.room.type===type&&row.net<0))return '完工后废料净产为负，先恢复回收';
+    return '需复核格位、人员、热量或供给';
+  }
+  function shelterFirstRooms(model,recycling) {
+    const outputs=new Map(model.rooms.map(row=>[row.id,row])),seen=new Set(),options=[];
+    for(const room of recycling.rooms){
+      const row=outputs.get(room.id),gain=recycling.rate(room);
+      const key=[gain,row.rate,row.batch,row.stored,row.automatic].join(':');
+      if(seen.has(key))continue;
+      seen.add(key);
+      const hours=(row.batch-row.stored%row.batch)/(row.rate+gain);
+      options.push({room,hours});
+    }
+    const fastest=options.shift();
+    return [fastest,...options.sort((left,right)=>left.hours-right.hours).slice(0,3)].map(entry=>entry.room);
+  }
+  function shelterFirstRestock(model,policy,plan,life,roster,checks) {
+    const {first,baseline,goal,available,works}=plan,{worldPriority:type}=policy;
+    const net=shelterNetScrap(model),name=shelterRooms[type][4],{worker,donors,standby}=life.recycling;
+    const ready=policy.build&&first&&first.cost.scrap<=plan.scrapBudget&&works.used<works.slots&&
+      (type!=='mod_bench'||['armory','tailor'].includes(works.sites.find(site=>site.floor===first.room.floor)?.previous?.type));
+    if(net>=0&&(!ready||plan.choices.some(row=>row.room===first.room&&row.net>=0)))return null;
+    const staffed=policy.build&&shelterWorldNeedsStaff(type),project=ready&&first.cost.scrap<=available.scrap;
+    const rooms=shelterFirstRooms(model,life.recycling),options=[],people=[worker];
+    if(project&&first.moves[0]?.id===worker.person.id&&donors.length>1)
+      people.push(shelterWorldWorker(model,rooms[0],donors.filter(entry=>entry!==worker)));
+    let missingStaff=false;
+    for(const entry of people){
+      const {id,roomId:from}=entry.person;
+      const spare=staffed?roster.filter(other=>other.person.id!==id&&standby(entry,other)):[];
+      if(staffed&&!spare.length){missingStaff=true;continue;}
+      const attendant=project&&staffed?shelterWorldWorker(model,first.room,spare):null;
+      for(const room of rooms){
+        const trial=shelterWorldTrial(model,{partsReserve:goal},{kind:'shift',room,moves:[{id,room:room.id}]});
+        if(trial.net<=net+1e-9||!checks.supplied(trial)||trial.forecast.third==null||
+          trial.forecast.minimumScrap+1e-9<baseline.minimumScrap)continue;
+        let built=null;
+        if(project&&trial.net>=0){
+          const residents=model.state.residents.map(person=>person.id===id?{...person,roomId:room.id}:person);
+          const moved=shelterModel({...model.view,state:{...model.state,residents,lastSettledAt:model.now}});
+          const moves=attendant?[{id:attendant.person.id,room:first.room.id}]:[];
+          const combined=shelterWorldTrial(model,{partsReserve:goal},{...first,moves},moved);
+          if(checks.valid(combined))built=combined.forecast;
+        }
+        const keepHome=ready?[id]:[];
+        if(built&&spare.length===1)keepHome.push(attendant.person.id);
+        options.push({id,from,room,trial,built,keepHome,minimum:(built||trial.forecast).minimumScrap});
+      }
+    }
+    if(!options.length&&missingStaff)return {blocked:'需另留一人值班，不能将最后一人调去回收'};
+    const best=options.sort((left,right)=>Number(!!right.built)-Number(!!left.built)||right.minimum-left.minimum||
+      right.trial.net-left.trial.net||left.room.id-right.room.id)[0];
+    if(!best)return null;
+    const reason=`补齐 ${best.room.floor} 层回收站 #${best.room.id}`;
+    const choice={...life.fill,id:best.id,from:best.from,room:best.room.id,reason,title:`居民 #${best.id} → ${reason}`};
+    const note=best.built?`试算${name}开工后 72 小时最低废料 ${Math.floor(best.minimum)}，确认补岗后重新核对`:
+      `净废料 ${net.toFixed(1)} → ${best.trial.net.toFixed(1)}/时，只补岗，不预支收入`;
+    return {choice,reason:note,keepHome:best.keepHome};
+  }
+  function shelterLifeShortlist(options,candidate,compare) {
+    if(options.length===4&&compare(candidate,options[3])>=0)return;
+    const index=options.findIndex(entry=>entry.key===candidate.key);
+    if(index>=0&&compare(candidate,options[index])>=0)return;
+    if(index>=0)options.splice(index,1);
+    options.push(candidate);
+    options.sort(compare);
+    if(options.length>4)options.pop();
+  }
+  function shelterLifeBatchOrder(left,right) {
+    return Number(right.day>=0&&right.third>0)-Number(left.day>=0&&left.third>0)||right.third-left.third||right.day-left.day;
+  }
+  function shelterLifeMoreScrap(forecast,previous) {
+    const difference=forecast.thirdScrap-previous.thirdScrap;
+    return Math.abs(difference)>1e-9?difference>0:forecast.dayScrap>previous.dayScrap+1e-9;
+  }
+  function shelterLifeMoves(model,life,resource,hot,plan) {
+    const {state,now,view}=model;
+    const workers=life.movers.filter(entry=>shelterRooms[entry.source.type][1]===resource);
+    if(!workers.length)return [];
+    const rows=new Map(model.rooms.map(row=>[row.id,row])),climate=shelterClimate(state,now);
+    const ready=room=>{
+      const row=rows.get(room.id);
+      return row&&!row.projectionUncertain&&row.stored<row.batch&&!hot.has(room.floor);
+    };
+    const rooms=state.rooms.filter(room=>shelterRooms[room.type][1]===resource&&life.open(room)&&ready(room));
+    if(!rooms.length)return [];
+    const {estimate,fits,keepsReserve,collect}=resource==='scrap'?shelterLifeBatches(model,0,plan):{};
+    const compare=(left,right)=>(estimate?shelterLifeBatchOrder(left,right):0)||right.gain-left.gain||
+      left.hours-right.hours||left.id-right.id||left.room.id-right.room.id;
+    const options=[];
+    for(const {person,source,loss} of workers){
+      if(!ready(source))continue;
+      const departure=estimate?.(rows.get(source.id),-loss);
+      for(const room of rooms){
+        if(room.type!==source.type||room.id===source.id)continue;
+        const rate=shelterWorkerRate(state,now,view.env,person,room,climate),gain=rate-loss;
+        if(gain<=1e-9)continue;
+        const row=rows.get(room.id),hours=(row.batch-row.stored)/(row.rate+rate);
+        const candidate={id:person.id,from:source.id,room,gain,hours};
+        let progress=row.stored;
+        if(estimate){
+          const arrival=estimate(row,rate);
+          if(!keepsReserve(departure,arrival,gain))continue;
+          const enoughSpace=fits(gain);
+          if(!enoughSpace&&collect){
+            const received=collect(source.id,loss,room.id,rate);
+            if(!received)continue;
+            candidate.day=received.day;
+            candidate.third=received.third;
+            progress=`${row.stored}/${candidate.day}/${candidate.third}`;
+          }else{
+            candidate.day=departure.day+arrival.day;
+            candidate.third=departure.third+arrival.third;
+            if(!row.workers&&enoughSpace)progress=`${candidate.day}/${candidate.third}`;
+          }
+        }
+        candidate.key=[source.id,loss,gain,row.rate,row.batch,progress,row.automatic,resource==='scrap'?null:room.id].join(':');
+        shelterLifeShortlist(options,candidate,compare);
+      }
+    }
+    return options;
+  }
+  function shelterLifeTransfer(model,life,plan,resource,hot,accept) {
+    const {baseline,goal}=plan,{production}=model,scrap=resource==='scrap',net=shelterNetScrap(model);
+    if(baseline.third==null&&(scrap||baseline.reason!==`${shelterResources[resource]}在等待期间不足`))return null;
+    let best=null;
+    for(const {id,from,room} of shelterLifeMoves(model,life,resource,hot,plan)){
+      const trial=shelterWorldTrial(model,{partsReserve:goal},{kind:'shift',room,moves:[{id,room:room.id}]});
+      const {forecast}=trial;
+      if(!accept(trial)||trial.net+1e-9<net||Object.keys(life.demand).some(key=>
+        trial.balance[key]+model.demand[key]+1e-9<production[key]))continue;
+      const before=scrap?net:production[resource],after=scrap?trial.net:trial.balance[resource]+model.demand[resource];
+      if(after<=before+1e-9)continue;
+      if(scrap){
+        if(forecast.thirdScrap<=baseline.thirdScrap+1e-9||['dayScrap','day','third'].some(key=>forecast[key]+1e-9<baseline[key]))continue;
+        if(best&&!shelterLifeMoreScrap(forecast,best.forecast))continue;
+      }else if(before>=life.demand[resource]&&after+1e-9<life.demand[resource]*1.2)continue;
+      const reason=`同类调岗，${room.floor} 层${shelterBuildRules[room.type][0]} #${room.id}`;
+      const choice={kind:'assign',worldGrowth:true,id,from,room:room.id,reason,title:`居民 #${id} → ${reason}`};
+      const change=`${scrap?'净废料':shelterResources[resource]} ${before.toFixed(1)} → ${after.toFixed(1)}/时`;
+      if(!scrap)return {choice,reason:`${change}，${after+1e-9>=life.demand[resource]*1.2?'恢复 20% 余量':'先补齐供给缺口'}`};
+      const delta=key=>Math.round(forecast[key]-baseline[key]);
+      best={forecast,choice,note:`${change}，预计 24 / 72 小时废料库存差 ${delta('dayScrap')} / ${delta('thirdScrap')}`};
+    }
+    return best&&{choice:best.choice,reason:best.note};
+  }
+  function validShelterWorldSwap(swap) {
+    return swap&&[swap.vaultNo,swap.recycler,swap.supplier,swap.scrap,swap.supply].every(id=>Number.isSafeInteger(id)&&id>0)&&
+      swap.recycler!==swap.supplier&&swap.scrap!==swap.supply&&['power','diner','water'].includes(swap.type)&&
+      (swap.step===0?swap.at===undefined:[1,2].includes(swap.step)&&Number.isSafeInteger(swap.at)&&swap.at>=0);
+  }
+  function shelterWorldSwapPositions(swap,step) {
+    return [{id:swap.recycler,room:step===0?swap.scrap:step===3?swap.supply:null},
+      {id:swap.supplier,room:step<2?swap.supply:swap.scrap}];
+  }
+  function shelterWorldSwapMove(swap) {
+    const index=swap.step===1?1:0;
+    return {...shelterWorldSwapPositions(swap,swap.step+1)[index],from:shelterWorldSwapPositions(swap,swap.step)[index].room};
+  }
+  function shelterWorldSwapRemaining(at,now) {
+    return Number.isSafeInteger(at)&&at>=0&&now>=at?Math.max(0,20*60000-(now-at)):0;
+  }
+  function shelterWorldSwapRoster(model,destinations) {
+    const {view,state,now}=model;
+    const residents=state.residents.map(person=>destinations.has(person.id)?{...person,roomId:destinations.get(person.id)}:person);
+    return shelterModel({...view,state:{...state,residents,lastSettledAt:now}});
+  }
+  function shelterWorldSwapLayout(model,swap,step) {
+    const {rooms,residents}=model.state;
+    return rooms.some(room=>room.id===swap.scrap&&room.type==='scrap')&&rooms.some(room=>room.id===swap.supply&&room.type===swap.type)&&
+      shelterWorldSwapPositions(swap,step).every(move=>residents.some(person=>person.id===move.id&&person.roomId===move.room));
+  }
+  function shelterWorldSwapMatches(operation) {
+    const {worldSwap:swap,worldDuty,campaign,serverTime}=operation.before;
+    if(!validShelterWorldSwap(swap)||operation.kind!=='assign'||operation.vaultNo!==swap.vaultNo||operation.targets.length!==2||
+      worldDuty!==undefined||campaign!==undefined||!Number.isSafeInteger(serverTime)||!shelterWorldSwapRemaining(swap.at??serverTime,serverTime))return false;
+    const move=shelterWorldSwapMove(swap);
+    return move.id===operation.targets[0]&&move.room===operation.targets[1]&&move.from===operation.before.room;
+  }
+  function shelterWorldSwapProof(pending,status,request,body) {
+    if(!pending.before.worldSwap||!body?.view||body.code==='retry'||!Number.isInteger(status)||status<200||status>=300||
+      pending.lifecycle?.phase!=='request-bound'||!pending.lifecycle.requestKey||request?.idempotencyKey!==pending.lifecycle.requestKey||
+      !shelterWorldSwapMatches(pending)||!shelterActionMatches(request.action,shelterRequestAction('assign',pending.targets)))return null;
+    let model;try{model=shelterModel(body.view);}catch{return null;}
+    const [id,room]=pending.targets;
+    if(model.view.vaultNo!==pending.vaultNo||model.now<pending.before.serverTime||
+      !model.state.residents.some(person=>person.id===id&&person.roomId===room))return null;
+    return {operation:pending.id,key:pending.lifecycle.requestKey,vaultNo:pending.vaultNo,at:model.now,id,room};
+  }
+  function shelterWorldSwapSettled(pending,model,readStartedAt) {
+    const {result,lifecycle,targets,vaultNo}=pending,proof=result?.proof;
+    return Boolean(proof&&result.outcome==='ok'&&result.status>=200&&result.status<300&&
+      lifecycle?.phase==='request-bound'&&proof.key===lifecycle.requestKey&&proof.operation===pending.id&&
+      proof.vaultNo===vaultNo&&model.view.vaultNo===vaultNo&&proof.id===targets[0]&&proof.room===targets[1]&&
+      Number.isFinite(proof.at)&&proof.at>=pending.before.serverTime&&model.now>=proof.at&&
+      Number.isFinite(result.responseFinishedAt)&&readStartedAt>=result.responseFinishedAt&&
+      model.state.residents.some(person=>person.id===proof.id&&person.roomId===proof.room));
+  }
+  function shelterWorldSwapConfirmed(model,record,operation) {
+    const {worldSwap:swap,serverTime}=operation.before;
+    if(!shelterWorldSwapMatches(operation)||swap.vaultNo!==model.view.vaultNo||model.now<serverTime||
+      (swap.step?JSON.stringify(swap)!==JSON.stringify(record.worldSwap):record.worldSwap))return record.worldSwap;
+    const step=swap.step+1,at=swap.at??serverTime;
+    if(step<3&&shelterWorldSwapRemaining(at,model.now)&&shelterWorldSwapLayout(model,swap,step))return {...swap,step,at};
+  }
+  function shelterLifeScrapCollection(model,timeline,factors,partial,waitTicks,minimum) {
+    const cache=new Map(),capacity=model.caps.scrap,leave=partial?1:0,join=leave+waitTicks;
+    return (from,loss,to,rate)=>{
+      const key=[from,loss,to,rate].join(':');
+      if(cache.has(key))return cache.get(key);
+      const rooms=timeline.rooms.filter(row=>row.id===to||row.rate>0||row.stored+1e-9>=row.batch).map(row=>({...row}));
+      let delta=0,day=0;
+      for(let step=0;step<timeline.ticks.length;step++){
+        const {before,after}=timeline.ticks[step];
+        let scrap=before+delta;
+        if(scrap+1e-9<minimum){cache.set(key,null);return null;}
+        if(step===leave||step===join){
+          for(const row of rooms){
+            if(step===leave&&row.id===from)row.rate-=loss;
+            if(step===join&&row.id===to)row.rate+=rate;
+          }
+        }
+        const factor=factors[step];
+        for(const row of rooms){
+          row.stored+=shelterPlanningOutput(row,factor);
+          if(row.stored+1e-9>=row.batch)scrap+=shelterCollectPlanningBatch(row,capacity-scrap);
+        }
+        delta=Math.round(scrap-after);
+        if(step===143)day=delta;
+      }
+      const received={day,third:delta};
+      cache.set(key,received);
+      return received;
+    };
+  }
+  function shelterLifeBatches(model,remaining=0,plan=null) {
+    const factor=shelterPlanningProductionFactor(model),first=model.rooms[0].nextTickAt-model.now-600000;
+    const baseline=plan?.baseline,timeline=baseline?.third==null||baseline.reason==='废料曾断供'?null:baseline.scrapTimeline;
+    const minimum=timeline&&shelterNetScrap(model)<0?baseline.minimumScrap:plan?.principal;
+    const free=model.rooms.reduce((space,row)=>row.resource==='scrap'?space-row.stored:space,
+      model.caps.scrap-model.state.resources.scrap);
+    const maxBatch=timeline&&!remaining?model.rooms.reduce((size,row)=>row.resource==='scrap'?Math.max(size,row.batch):size,0):0;
+    const checks=[],factors=[];
+    let partial=0,waiting=0,waitTicks=0,day=0,third=0;
+    for(let step=0;step<72*6;step++){
+      const start=first+step*600000,multiplier=factor?factor(start/3600000):1,hours=multiplier/6;
+      if(timeline){
+        const before=timeline.ticks[step].before;
+        if(maxBatch&&before<minimum+2*maxBatch)checks.push({hours:third,needed:minimum-before});
+        factors.push(multiplier);
+      }
+      if(start<0)partial+=hours;
+      else if(start<remaining){waiting+=hours;waitTicks++;}
+      third+=hours;
+      if(step===143)day=third;
+    }
+    const estimate=(row,gain,standbyLoss=0)=>{
+      const batches=amount=>Math.floor((amount+1e-9)/row.batch);
+      const change=hours=>{
+        if(hours<=partial)return 0;
+        const before=row.stored+hours*row.rate,after=before-waiting*standbyLoss+(hours-partial-waiting)*gain;
+        return (batches(after)-batches(before))*row.batch;
+      };
+      return {day:change(day),third:change(third),change};
+    };
+    const fits=gain=>(model.production.scrap+gain)*third+1e-9<free;
+    const keepsReserve=(departure,arrival,gain)=>{
+      for(const {hours,needed} of checks){
+        if((model.production.scrap+gain)*hours+1e-9>=free)break;
+        if(departure.change(hours)+arrival.change(hours)+1e-9<needed)return false;
+      }
+      return true;
+    };
+    const collect=timeline?shelterLifeScrapCollection(model,timeline,factors,partial,waitTicks,minimum):null;
+    return {estimate,fits,keepsReserve,collect};
+  }
+  function shelterWorldSwapOptions(model,life,record,hot,policy,remaining,canRest,plan) {
+    const saved=record.worldSwap,{view,now}=model;
+    let original=model,pool=life.movers;
+    if(saved){
+      if(!validShelterWorldSwap(saved)||!saved.step||saved.vaultNo!==view.vaultNo||!remaining||
+        !shelterWorldSwapLayout(model,saved,saved.step))return [];
+      const origins=new Map(shelterWorldSwapPositions(saved,0).map(move=>[move.id,move.room]));
+      original=shelterWorldSwapRoster(model,origins);
+      if(model.reservedResidents)original.reservedResidents=model.reservedResidents;
+      pool=shelterLifePool(original,{...record,worldSwap:undefined},shelterWorldWorks(original),life.demand,policy).pool
+        .filter(entry=>origins.has(entry.person.id)&&entry.source);
+    }
+    const reserved=new Set(shelterLifeDuties(model,record).map(row=>row.origin));
+    const rows=new Map(model.rooms.map(row=>[row.id,row])),counts=new Map(original.rooms.map(row=>[row.id,row.workers]));
+    const crew=pool.filter(({source})=>{
+      const row=rows.get(source.id);
+      return row&&counts.get(source.id)===source.width*2&&!row.projectionUncertain&&row.stored<row.batch&&
+        !reserved.has(source.id)&&!hot.has(source.floor);
+    });
+    const recyclers=crew.filter(entry=>entry.source.type==='scrap'),suppliers=crew.filter(entry=>entry.source.type!=='scrap');
+    if(!recyclers.length||!suppliers.length)return [];
+    const {estimate,fits,collect}=saved?{}:shelterLifeBatches(model,remaining,plan);
+    const checkStandby=collect&&model.state.resources.scrap-plan.baseline.scrapTimeline.feed+1e-9<plan.principal;
+    const climate=shelterClimate(original.state,now),net=shelterNetScrap(original);
+    const rate=(person,room)=>shelterWorkerRate(original.state,now,view.env,person,room,climate);
+    const compare=(left,right)=>shelterLifeBatchOrder(left,right)||right.gain-left.gain||right.extra-left.extra||
+      left.swap.recycler-right.swap.recycler||left.swap.supplier-right.swap.supplier;
+    const departures=new Map();
+    for(const recycler of recyclers){
+      if(!saved&&net-recycler.loss+1e-9<life.minimumNet)continue;
+      if(checkStandby&&!collect(recycler.source.id,recycler.loss,null,0))continue;
+      const vacancy=[recycler.source.id,recycler.loss].join(':'),group=departures.get(vacancy)??[];
+      for(const supplier of suppliers){
+        const {type}=supplier.source,key=shelterRooms[type][1];
+        if(saved&&(type!==saved.type||recycler.person.id!==saved.recycler||supplier.person.id!==saved.supplier))continue;
+        if(original.production[key]-supplier.loss+1e-9<life.demand[key]*1.2)continue;
+        const incoming=rate(supplier.person,recycler.source),gain=incoming-recycler.loss;
+        if(gain<=1e-9)continue;
+        const extra=rate(recycler.person,supplier.source)-supplier.loss;
+        if(extra<-1e-9)continue;
+        if(saved)return [{swap:saved}];
+        const swap={vaultNo:view.vaultNo,recycler:recycler.person.id,supplier:supplier.person.id,
+          scrap:recycler.source.id,supply:supplier.source.id,type,step:0};
+        const received=collect&&!fits(gain)?collect(swap.scrap,recycler.loss,swap.scrap,incoming):
+          estimate(rows.get(swap.scrap),gain,recycler.loss);
+        if(!received)continue;
+        const {day,third}=received;
+        const signature=[vacancy,swap.supply,supplier.loss,gain,extra].join(':');
+        shelterLifeShortlist(group,{swap,gain,extra:extra/life.demand[key],key:signature,day,third},compare);
+      }
+      if(group.length)departures.set(vacancy,group);
+    }
+    const groups=[...departures.values()],options=[];
+    for(let checked=0;checked<4&&groups.length;checked++){
+      groups.sort((left,right)=>compare(left[0],right[0]));
+      const group=groups[0],candidate=group.shift();
+      const safe=canRest(candidate.swap);
+      if(safe)options.push(candidate);
+      if(!safe||!group.length)groups.shift();
+    }
+    return options;
+  }
+  function shelterWorldSwap(model,life,record,plan,hot,valid,policy) {
+    const {baseline,goal,principal}=plan,{state}=model;
+    if(!Number.isSafeInteger(model.now)||baseline.third==null||baseline.reason==='废料曾断供'||baseline.minimumScrap+1e-9<principal||
+      shelterNetScrap(model)+1e-9<life.minimumNet||state.resources.scrap>=model.caps.scrap*.9)return null;
+    const safe=row=>valid(row)&&row.net+1e-9>=life.minimumNet&&Object.entries(life.demand).every(([key,target])=>
+      row.balance[key]+model.demand[key]+1e-9>=target*1.2);
+    const remaining=shelterWorldSwapRemaining(record.worldSwap?.at??model.now,model.now);
+    const trial=(swap,step,hours=0,during=model)=>shelterWorldTrial(model,{partsReserve:goal},
+      {kind:'shift',room:state.rooms.find(item=>item.id===swap.scrap),moves:shelterWorldSwapPositions(swap,step),hours},during);
+    const options=shelterWorldSwapOptions(model,life,record,hot,policy,remaining,swap=>safe(trial(swap,1)),plan);
+    let best=null;
+    for(const {swap} of options){
+      const before=swap.step?trial(swap,0).forecast:baseline;
+      const during=swap.step===2?model:shelterWorldSwapRoster(model,new Map([[swap.recycler,null],[swap.supplier,null]]));
+      const after=trial(swap,3,remaining/3600000,during),{forecast}=after;
+      if(before.third==null||!safe(after)||forecast.thirdScrap<=before.thirdScrap+1e-9||
+        ['dayScrap','day','third'].some(key=>forecast[key]+1e-9<before[key]))continue;
+      if(swap.step<2&&!safe(trial(swap,2)))continue;
+      if(best&&!shelterLifeMoreScrap(forecast,best.forecast))continue;
+      best={swap,before,forecast};
+    }
+    if(!best)return null;
+    const {swap,before,forecast}=best,move=shelterWorldSwapMove(swap),delta=key=>Math.round(forecast[key]-before[key]);
+    const reason=`满员互换（${swap.step+1}/3），${move.room===null?'暂时待命':`调至 #${move.room}`}`;
+    return {choice:{...move,worldGrowth:true,kind:'assign',worldSwap:swap,reason,title:`居民 #${move.id} → ${reason}`},
+      reason:`回收员 #${swap.recycler} 与${shelterBuildRules[swap.type][0]}工人 #${swap.supplier} 互换，按剩余换岗时间（最多 ${Math.ceil(remaining/60000)} 分钟）保守估算，24 / 72 小时废料库存差 ${delta('dayScrap')} / ${delta('thirdScrap')}`};
+  }
+  function shelterWorldDevelopment(model,policy,record,levelTarget,staffMode,preview=null) {
+    const {state,view,now}=model,{rooms}=state,progress=shelterLevelProgress(model),works=shelterWorldWorks(model,true);
+    const result={progress,slots:works.slots,used:works.used,queued:works.queued};
+    if(works.layoutCheck)result.layoutCheck=works.layoutCheck;
+    const wait=reason=>({...result,reason,...(record?.worldSwap?{cancelWorldSwap:true}:{})});
+    const blocked=shelterWorldBlock(model,policy,true);
+    if(blocked)return wait(blocked);
+    if(!record||record.caravan?.pending||record.social?.pending||record.swap||record.pair)return wait('原操作、换岗或家庭安排待核对');
+    if(state.lastSettledAt>now)return wait('结算时间晚于当前快照，等下一次检查');
+    if(!progress||['score','next'].some(key=>view.progress[key]!=null&&view.progress[key]!==progress[key]))return wait('等级分与网页不符，暂停发展');
+    if(new Set(state.residents.map(person=>person.id)).size!==state.residents.length)
+      return wait('居民编号重复，暂停调岗和施工');
+    if(!works.layout){
+      if(works.layoutCheck.global)return wait('楼层范围无法核对，暂停调岗和施工');
+      if(record.worldSwap)return wait('布局变化，停止剩余互换，保留当前岗位');
+    }
+    const target=shelterResolvedLevelTarget(model,levelTarget),pursue=target>progress.level&&progress.committed<progress.next;
+    result.target=target;
+    const canStaff=policy.worldStaff===true&&staffMode!=='off';
+    const netScrap=shelterNetScrap(model),workers=new Map(model.rooms.map(row=>[row.id,row.workers]));
+    const life=canStaff&&policy.worldLife?shelterLifePlan(model,policy,record,works,staffMode):null;
+    if(life)result.family=life.family;
+    const reserved=new Set(shelterLifeProtected(model,record));
+    const roster=life?life.free.filter(entry=>!entry.source||life.available.includes(entry)):
+      canStaff?shelterIndustrialRoster(model,record,rooms.filter(works.active),works.occupied).filter(entry=>
+      !reserved.has(entry.person.id)&&(!entry.source||workers.get(entry.source.id)>1&&netScrap>entry.loss)):[];
+    const trackScrap=life?.movers?.some(entry=>entry.source.type==='scrap');
+    const plan=shelterWorldPlan(model,policy,record,{...preview?.options,staff:canStaff?roster:undefined,trackScrap});
+    if(preview)preview.plan=plan;
+    if(plan.stop)return wait(plan.stop);
+    const {baseline,available,principal,goal}=plan;
+    result.available=available;
+    if(life)result.lifeNote=`可单独安全离岗 ${life.available.length} 人 · 训练${life.training?'开':'关'} · 满属性家庭${life.family?'开':'关'} · 岗位优化${policy.optimize?'开':'关'} · 24 小时补库目标净废料 ${Math.ceil(life.minimumNet)}/时`;
+    const event=shelterDisasterPlan(model,policy);
+    const prepare=event?.before&&event.resource&&event.gap>0&&policy.worldClaims?{event,policy}:null;
+    const pendingPower=shelterWorldPendingPower(model),future=shelterGrowthNeeds(model).demand;
+    const demand={power:model.demand.power+pendingPower,food:future.food,water:Math.max(future.water,shelterWorldDemand(model).water)};
+    if(life){demand.food=life.demand.food;demand.water=life.demand.water;demand.power=Math.max(demand.power,life.demand.power);}
+    const recovery=shelterDisasterRecovery(model,record,works,demand,canStaff,event);
+    if(event?.resource){
+      const key=event.resource;
+      demand[key]=Math.max(demand[key],event.demand);
+      if(prepare)demand[key]=Math.max(demand[key],event.base+Math.max(0,Math.min(event.capacity,event.reserve)-event.stock)/event.before);
+    }
+    if(recovery)result.recovery=recovery.note;
+    if(record.worldSwap&&(recovery?.choice||recovery?.hold||life?.release||life?.follow))
+      return wait('先处理灾后保供或人员归位，停止满员互换，保留当前岗位');
+    if(recovery?.choice)return {...result,choice:recovery.choice};
+    const stockWait=policy.worldClaims?'等整批入仓后复核':'请手动收取后复核';
+    if(!recovery?.hold){
+      if(life?.release)return {...result,choice:life.release};
+      if(life?.follow)return {...result,choice:life.follow};
+    }else if(!event&&!recovery.short.length)return wait(stockWait);
+    const short=Object.keys(demand).filter(key=>recovery?.short?.includes(key)||(recovery?.rates??model.production)[key]+1e-9<demand[key]);
+    const buffer=life?Object.keys(demand).filter(key=>model.production[key]+1e-9<demand[key]*1.2)
+      .sort((left,right)=>model.production[left]/demand[left]-model.production[right]/demand[right]):[];
+    const replenish=short.length?short:buffer;
+    const donors=life&&replenish.length?life.free.filter(life.canRestore):roster;
+    const hot=new Set(model.floors.filter(row=>row.heat>row.cooling).map(row=>row.floor));
+    const candidates=[],notes=[],scrapUpgrades=new Map();
+    const supplied=trial=>Object.keys(demand).every(key=>trial.balance[key]+1e-9>=demand[key]-model.demand[key]+
+      (recovery?model.production[key]-recovery.rates[key]:0))&&
+      (!trial.heat||trial.heat.heat<=trial.heat.cooling||trial.heat.efficiency>model.floors.find(row=>row.floor===trial.heat.floor)?.efficiency);
+    const valid=trial=>trial.forecast.third!=null&&trial.forecast.reason!=='废料曾断供'&&trial.forecast.minimumScrap+1e-9>=principal&&
+      trial.net>=0&&supplied(trial);
+    const restocks=trial=>trial.net>netScrap+1e-9&&supplied(trial)&&baseline.third!=null&&
+      trial.forecast.third!=null&&trial.forecast.minimumScrap+1e-9>=baseline.minimumScrap;
+    const priority=policy.worldPriority&&!rooms.some(room=>room.type===policy.worldPriority)?policy.worldPriority:null;
+    const pendingStaff=rooms.some(room=>room.builtAt>now&&shelterWorldNeedsStaff(room.type));
+    const sole=roster.length===1&&shelterWorldNeedsStaff(policy.worldPriority)?roster[0].person.id:null;
+    if(sole&&rooms.some(room=>room.type===policy.worldPriority&&room.builtAt>now)&&
+      !rooms.some(room=>room.type===policy.worldPriority&&works.working(room)))result.keepHome=[sole];
+    const transfer=life?.movers&&!priority&&!pendingStaff&&!works.queued&&!event&&!recovery?.hold&&
+      Object.keys(demand).every(key=>state.resources[key]>=2*demand[key]);
+    const swapAllowed=transfer&&!replenish.length;
+    if(record.worldSwap){
+      const step=swapAllowed&&shelterWorldSwap(model,life,record,plan,hot,valid,policy);
+      return step?{...result,...step}:wait('满员互换条件已变，停止剩余步骤，保留当前岗位');
+    }
+    if(transfer&&replenish.length){
+      const step=shelterLifeTransfer(model,life,plan,replenish[0],hot,valid);
+      if(step)return {...result,...step};
+    }
+    const order=['drone_bay','air_scrubber','smelter','cooling_tower','freight_hub','fusion_reactor','hydroponics','battery_bank',
+      'radar_station','awakening_pod','surface_turret','mod_bench','munitions_plant'];
+    const name=type=>shelterRooms[type][4]??shelterBuildRules[type]?.[0];
+    const urgent=type=>type===event?.facility&&!rooms.some(room=>room.type===type&&works.working(room));
+    const tier=type=>urgent(type)?1:type===priority?2:10+order.indexOf(type);
+    const improvesStock=trial=>prepare&&trial.reserve!=null&&trial.reserve>(event.projected??0)&&
+      trial.net>=Math.min(0,netScrap)&&Object.keys(demand).every(key=>key===event.resource?
+        trial.balance[key]>model.production[key]-model.demand[key]+1e-9:
+        trial.balance[key]+1e-9>=Math.min(model.production[key],demand[key])-model.demand[key])&&
+      (!trial.heat||trial.heat.heat<=trial.heat.cooling);
+    const vacancies=rooms.filter(room=>works.active(room)&&!room.damaged&&
+      (replenish.includes(shelterRooms[room.type][1])||room.type==='smelter'&&plan.hard&&plan.gap>0?
+        (works.occupied.get(room.id)||0)<room.width*2:
+        !works.occupied.has(room.id)&&(shelterWorldNeedsStaff(room.type)||room.type==='scrap'&&model.production.scrap===0||
+          life&&(room.type==='workshop'&&view.progress.level<8&&!model.production.parts&&plan.gap>0||
+            room.type==='medbay'&&policy.medical&&!rooms.some(other=>other.type==='medbay'&&works.working(other))||
+            room.type==='radio'&&life.family&&state.radioRecruitmentPaused===true&&!rooms.some(other=>other.type==='radio'&&works.working(other))))));
+    const jobRank=room=>replenish.includes(shelterRooms[room.type][1])?replenish.indexOf(shelterRooms[room.type][1])/3:
+      room.type==='cooling_tower'&&hot.has(room.floor)?1:tier(room.type);
+    let reserveMove=null;
+    for(const room of vacancies.sort((left,right)=>jobRank(left)-jobRank(right))){
+      if(!donors.length&&!roster.length)break;
+      const resource=shelterRooms[room.type][1];
+      if(recovery?.hold&&!short.includes(resource)&&!urgent(room.type))continue;
+      if(short.length&&!short.includes(resource)||(pendingStaff||priority&&shelterWorldNeedsStaff(priority))&&roster.length===1&&jobRank(room)>1)continue;
+      const eligible=(replenish.includes(resource)?donors:roster).filter(entry=>entry.source?.id!==room.id&&(!resource||shelterRooms[entry.source?.type]?.[1]!==resource));
+      if(!eligible.length||life&&!life.open(room))continue;
+      const worker=shelterWorldWorker(model,room,eligible),{person}=worker;
+      if(room.type==='smelter'&&model.production.parts>0&&baseline.goalAt!==null&&baseline.goalAt<=24)continue;
+      const trial=shelterWorldTrial(model,{partsReserve:goal},{kind:'shift',room,moves:[{id:person.id,room:room.id}],
+        prepare:resource===event?.resource?prepare:null});
+      if(room.type==='smelter'&&works.occupied.has(room.id)&&!(trial.forecast.day>baseline.day&&trial.forecast.third>=baseline.third))continue;
+      const restores=short.includes(resource)&&trial.balance[resource]>model.production[resource]-model.demand[resource]+1e-9&&
+        Object.keys(demand).every(key=>trial.balance[key]+1e-9>=model.production[key]-model.demand[key])&&
+        trial.net>=Math.min(0,netScrap)&&(!worker.source||trial.forecast.minimumScrap>=principal);
+      const stocking=prepare&&resource===event.resource&&event.rate>=event.base;
+      const gain=improvesStock(trial);
+      if(stocking&&event.type==='deep_freeze'&&!gain)continue;
+      if(!valid(trial)&&!restores&&!gain)continue;
+      const reason=`${room.floor} 层${name(room.type)} #${room.id} 补岗`+
+        (event&&(urgent(room.type)||resource===event.resource)?`，应对${event.name}`:
+        !short.length&&buffer.includes(resource)?`，恢复${shelterResources[resource]} 20% 余量`:'');
+      const choice={kind:'assign',worldGrowth:true,id:person.id,from:person.roomId,room:room.id,reason,title:`居民 #${person.id} → ${reason}`};
+      if(event?.resource&&resource===event.resource&&event.rate>=event.base&&(event.rate<event.demand||stocking&&gain))
+        choice.worldDuty={vaultNo:view.vaultNo,id:person.id,origin:person.roomId,originType:worker.source?.type??null,
+          room:room.id,type:room.type,disaster:event.type,peakEndsAt:event.end};
+      if(stocking&&event.type==='deep_freeze'){
+        if(!reserveMove||trial.reserve>reserveMove.stock)reserveMove={choice,stock:trial.reserve};
+        continue;
+      }
+      if(sole===person.id&&room.type===policy.worldPriority)result.keepHome=[sole];
+      return {...result,choice};
+    }
+    if(reserveMove)return {...result,choice:reserveMove.choice,
+      reason:`极寒前预计可存电力 ${event.projected??0} → ${reserveMove.stock}，按整批收取估算`};
+    if(vacancies.length&&!roster.length)notes.push(canStaff?'无可安全调出的健康成人':'补岗需开启人员管理和大世界补岗');
+    if(!works.layout){
+      const why=!canStaff?'补岗需开启人员管理和大世界补岗':
+        !vacancies.some(room=>short.includes(shelterRooms[room.type][1]))?'可核对楼层没有对应空岗':
+        !donors.length?'无可安全调出的健康成人':'补岗未通过供给或岗位复核';
+      const need=short.length?`${short.map(key=>shelterResources[key]).join('、')}不足，${why}。`:'';
+      return wait(need+'布局待核对，暂停施工和下挖');
+    }
+    if(works.queued)return wait('已有排队升级，保留材料，等原队列扣费后重算');
+    const slot=works.used<works.slots;
+    const permits=kind=>slot&&policy[kind]===true&&!(kind==='upgrade'&&policy.hiddenUpgradeWait);
+    const affordable=cost=>cost.scrap<=available.scrap&&cost.parts<=available.parts;
+    const partPrice=model.rooms.some(room=>room.unitCost===4&&room.rate>0)&&!model.rooms.some(room=>room.unitCost===6&&room.rate>0)?4:6;
+    const add=(row,rank)=>{
+      const {room,kind,title,cost,hours}=row;
+      if(recovery?.hold&&!short.includes(shelterRooms[room.type][1])&&!(row.urgent&&!short.length))return;
+      // Only the cold forecast cutoff may be replaced by a shorter, pre-peak power check.
+      const supply=kind==='build'&&room.type==='power'&&row.prepare&&row.moves.length===1&&
+        event.type==='deep_freeze'&&row.forecast.reason==='预测期内有极寒高峰'&&improvesStock(row)&&
+        row.net>=0&&!model.projection.uncertainRooms.length&&['food','water'].every(key=>
+          row.balance[key]+1e-9>=demand[key]-model.demand[key]&&state.resources[key]>=2*demand[key]);
+      if(!permits(kind)||!affordable(cost)||!valid(row)&&!supply)return;
+      const points=kind==='upgrade'?room.width:1,effective=Math.max(1,Math.min(points,progress.next-progress.committed));
+      candidates.push({kind,worldGrowth:true,type:room.type,floor:room.floor,title,cost,hours,points,rank,
+        unitCost:(cost.scrap+partPrice*cost.parts)/effective,...(kind==='upgrade'?{id:room.id,level:room.level+1}:{col:row.merge?room.col+room.width:room.col})});
+    };
+    if(replenish.length&&permits('build')&&donors.length&&!pendingStaff){
+      for(const type of ['power','water','diner']){
+        const resource=shelterRooms[type][1];
+        if(!replenish.includes(resource)||rooms.some(room=>shelterRooms[room.type][1]===resource&&works.busy(room)))continue;
+        const site=works.sites.find(spot=>spot.previous?.type!==type&&!hot.has(spot.floor));
+        const cost=shelterBuildCost(type,rooms);
+        if(!site||!affordable(cost))continue;
+        const room={id:Math.max(...rooms.map(current=>current.id))+1,type,floor:site.floor,col:site.col,width:1,level:1,builtAt:now,upgradeAt:null,stored:0};
+        const worker=shelterWorldWorker(model,room,donors);
+        const project={kind:'build',room,cost,hours:works.speed/6,moves:[{id:worker.person.id,room:room.id}],
+          prepare:type==='power'&&resource===event?.resource&&prepare&&event.before>works.speed/6+1/6?prepare:null,
+          title:`${room.floor} 层第 ${room.col} 列新建${name(type)}`};
+        add({...project,...shelterWorldTrial(model,{partsReserve:goal},project)},short.length?0:6);
+      }
+    }
+    for(const row of plan.choices){
+      const {room,kind}=row,{type,floor}=room;
+      if(!permits(kind))continue;
+      if(kind==='upgrade'){
+        if(type==='freight_hub'&&!(plan.batch?.cores||plan.batch?.machines))continue;
+        if(type==='smelter'&&!row.benefit)continue;
+        add(row,type==='cooling_tower'?1:24);continue;
+      }
+      if(kind!=='build')continue;
+      if(shelterWorldNeedsStaff(type)&&(pendingStaff||!row.moves.length||!roster.some(worker=>worker.person.id===row.moves[0].id)))continue;
+      if(type==='mod_bench'&&!['armory','tailor'].includes(works.sites.find(site=>site.floor===floor)?.previous?.type))continue;
+      if(type!==priority){
+        if(type==='cooling_tower'&&!hot.has(floor)&&!(row.thirdGain>0))continue;
+        if(type==='fusion_reactor'&&model.production.power>=demand.power*1.2&&!(life&&plan.gap>0&&row.thirdGain>0))continue;
+        if(type==='hydroponics'&&model.production.food>=demand.food*1.2)continue;
+        if(type==='battery_bank'&&model.caps.power>=demand.power*24)continue;
+        if(type==='mod_bench'&&!(life&&policy.crafting))continue;
+        if(['munitions_plant','surface_turret'].includes(type)&&!life)continue;
+        if(type==='awakening_pod'&&!state.residents.some(person=>person.deadAt===null&&person.xp<7203))continue;
+      }
+      add(row,short.includes(shelterRooms[type][1])?0:row.urgent||type==='cooling_tower'&&hot.has(floor)?1:tier(type));
+    }
+    if(recovery?.hold&&!short.length&&!candidates.length)return wait(stockWait);
+    if(life&&slot&&!short.length&&!priority&&!recovery?.hold){
+      for(const project of shelterLifeProjects(model,policy,works,life,hot)){
+        if(!permits(project.kind)||!affordable(project.cost)||candidates.some(candidate=>candidate.rank<project.rank))continue;
+        add({...project,...shelterWorldTrial(model,{partsReserve:goal},project)},project.rank);
+      }
+    }
+    const digCost=Math.ceil(120*(state.depth+1)**1.4);
+    const digCapacity=pursue&&policy.dig&&!state.digging&&state.depth<1000&&(!plan.daily||policy.scrapLimit>=digCost)&&
+      digCost+shelterReserves(model,policy).scrapReserve>model.caps.scrap;
+    const capacity=goal>model.caps.parts&&plan.hard||principal>model.caps.scrap||digCapacity;
+    for(const row of plan.storage.choices||[])if(row.thirdGain>0||capacity||pursue&&(row.kind==='upgrade'||!rooms.some(room=>room.type==='storage')))
+      add(row,capacity||row.gain>0?3:row.thirdGain>0?11:40);
+    const advanced=room=>life&&(room.type==='battery_bank'?model.caps.power<demand.power*24:
+      ['fusion_reactor','hydroponics'].includes(room.type)&&works.working(room)&&replenish.includes(shelterRooms[room.type][1]));
+    const upgrades=rooms.filter(room=>permits('upgrade')&&works.active(room)&&!room.damaged&&room.level<3&&
+      (room.type==='quarters'&&!works.occupied.has(room.id)&&!state.births.some(birth=>birth.roomId===room.id)&&pursue||
+        ['power','water','diner','scrap'].includes(room.type)&&works.working(room)&&(pursue||replenish.includes(shelterRooms[room.type][1]))||advanced(room)));
+    const seen=new Set();
+    for(const room of upgrades.sort((left,right)=>left.level-right.level||right.width-left.width)){
+      const rule=shelterWorldRules()[room.type],resource=shelterRooms[room.type][1];
+      if(rule&&(progress.level<rule[1]||rule[2]&&!view.env?.unlockedTechs?.includes(rule[2])))continue;
+      const project=shelterWorldUpgrade(room,rule?.[0]??shelterBuildRules[room.type][1],works.speed),key=`${room.type}:${room.width}:${room.level}`;
+      if(!affordable(project.cost)||seen.has(key))continue;
+      if(life&&resource in demand){
+        const offline=model.production[resource]-model.rooms.find(row=>row.id===room.id).rate;
+        if(state.resources[resource]<demand[resource]*2+Math.max(0,demand[resource]-offline)*project.hours)continue;
+      }
+      const rank=short.includes(resource)?0:buffer.includes(resource)?5:room.type==='battery_bank'?17:room.type==='scrap'?30:40;
+      if(candidates.some(candidate=>candidate.rank<rank))continue;
+      const trial=shelterWorldTrial(model,{partsReserve:goal},project);
+      if(!valid(trial))continue;
+      if(room.type==='scrap')scrapUpgrades.set(room.id,trial.forecast);
+      else seen.add(key);
+      add({...project,...trial,title:`${room.floor} 层${name(room.type)} #${room.id} 升 ${room.level+1} 级`},rank);
+    }
+    if(pursue&&policy.dig&&!short.length&&!recovery?.hold&&baseline.third!=null&&baseline.reason!=='废料曾断供'&&baseline.minimumScrap>=principal){
+      const dig=shelterContinuousDigProject(model,policy);
+      if(dig&&affordable(dig.cost)&&baseline.minimumScrap-dig.cost.scrap>=principal)
+        candidates.push({kind:'dig',worldGrowth:true,type:'elevator',floor:dig.floor,title:dig.title,cost:dig.cost,points:3,
+          rank:works.sites.length?40:25,unitCost:dig.cost.scrap/Math.min(3,progress.next-progress.committed),hours:0});
+    }
+    let restockBlock;
+    if(priority&&life?.lowScrap&&life.fill&&!short.length&&!pendingStaff&&!recovery?.hold&&baseline.third!=null&&
+      !candidates.some(candidate=>candidate.rank<=2)){
+      const step=shelterFirstRestock(model,policy,plan,life,roster,{supplied,valid});
+      if(step?.choice)return {...result,...step};
+      restockBlock=step?.blocked;
+    }
+    if(life&&!short.length&&!pendingStaff&&!priority&&!candidates.some(candidate=>candidate.rank<=12)){
+      const train=!candidates.some(candidate=>candidate.rank<25)&&life.train;
+      const ordinary=!candidates.some(candidate=>candidate.rank<30);
+      if(transfer&&!buffer.length&&!life.pair&&(life.lowScrap||!train&&ordinary)&&life.fill?.from!==null&&state.resources.scrap<model.caps.scrap*.9){
+        const step=shelterLifeTransfer(model,life,plan,'scrap',hot,netScrap<0?restocks:valid);
+        if(step)return {...result,...step};
+      }
+      if(swapAllowed&&ordinary&&!life.pair&&!train&&!life.fill&&life.movers.length>=2){
+        const step=shelterWorldSwap(model,life,record,plan,hot,valid,policy);
+        if(step)return {...result,...step};
+      }
+      const assignment=life.pair||(life.lowScrap&&life.fill)||train||(ordinary&&(life.fill||life.level));
+      if(assignment){
+        const room=rooms.find(item=>item.id===assignment.room);
+        const trial=shelterWorldTrial(model,{partsReserve:goal},{kind:'shift',room,moves:[{id:assignment.id,room:room.id}]});
+        const recovery=assignment===life.fill&&life.lowScrap&&restocks(trial);
+        if(recovery||valid(trial))return {...result,choice:assignment,
+          ...(recovery?{reason:`补库后预计净废料 ${netScrap.toFixed(1)} → ${trial.net.toFixed(1)}/时，确认后再核对`}:{})};
+      }
+    }
+    if(!slot)return wait('施工位已满，等完工后重算');
+    let eligible=candidates;
+    if(priority&&!candidates.some(candidate=>candidate.rank<=2)){
+      const [base,unlock]=shelterWorldRules()[priority];
+      const reason=restockBlock||shelterFirstBlock(model,policy,plan,priority,canStaff);
+      notes.unshift(`首格${name(priority)}：${reason}，暂缓其他消费`);
+      if(progress.level>=unlock||!pursue)return wait(notes[0]);
+      eligible=candidates.filter(candidate=>candidate.cost.scrap+base<=available.scrap);
+      if(!eligible.length)return wait(notes[0]);
+      notes[0]=`为${name(priority)}保留 ${base} 废料，先追至 ${unlock} 级`;
+    }
+    if(eligible.length){
+      const compareScrap=(left,right)=>{
+        const first=scrapUpgrades.get(left.id),second=scrapUpgrades.get(right.id);
+        if(!first||!second)return 0;
+        return Math.floor(second.thirdScrap+1e-9)-Math.floor(first.thirdScrap+1e-9)||
+          Math.floor(second.dayScrap+1e-9)-Math.floor(first.dayScrap+1e-9)||left.id-right.id;
+      };
+      const choice=eligible.sort((left,right)=>left.rank-right.rank||left.unitCost-right.unitCost||
+        left.hours-right.hours||left.cost.scrap-right.cost.scrap||compareScrap(left,right))[0];
+      if(sole&&choice.kind==='build'&&choice.type===priority)result.keepHome=[sole];
+      const projection=scrapUpgrades.get(choice.id);
+      if(projection&&baseline.third!=null){
+        const delta=key=>Math.round(projection[key]-baseline[key]);
+        notes.push(`对比不升级，预计 24 / 72 小时废料库存差 ${delta('dayScrap')} / ${delta('thirdScrap')}，已扣工程费和停产损失`);
+      }
+      const reason=choice.type==='storage'&&digCapacity?`下挖需 ${digCost} 废料，计入预留后超过仓容 ${model.caps.scrap}`:
+        choice.rank===0?'优先恢复供给':choice.rank===1?'优先应对灾变或过热':choice.rank===2?'优先建设指定首格':
+        choice.type==='storage'&&choice.rank<40?'优先解除仓容限制':choice.rank>=25?'按剩余等级分与工程成本追级':null;
+      return {...result,choice,reason:[reason,...notes].filter(Boolean).join('；')};
+    }
+    if(short.length)return wait(`供给不足：${short.map(key=>shelterResources[key]).join('、')}，先补供应`);
+    if(buffer.length)return wait(`暂缓离岗：${buffer.map(key=>shelterResources[key]).join('、')}产量不足 20% 余量，需补岗或扩产`);
+    if(baseline.third==null||baseline.reason==='废料曾断供')return wait(baseline.reason);
+    if(progress.committed>=progress.next)return wait('在途分数已够，等待完工或出生后追下一等级');
+    if(pursue&&policy.dig&&!state.digging&&state.depth<1000&&digCost>available.scrap)
+      return wait(`下挖需 ${digCost} 废料，扣除预留${plan.daily?'与日额':''}后差 ${digCost-available.scrap}${digCapacity?'，需先扩仓':''}`);
+    return wait(notes[0]||(!pursue?'未开启额外追级或已到指定等级':'没有通过预算、供电和施工检查的项目'));
+  }
+  function shelterWorldGrowthText(result) {
+    const {progress,used,slots,queued,choice,reason,target,available}=result;
+    const lines=[progress?`避难所 ${progress.level} 级 · ${progress.score}/${progress.next} 分，差 ${progress.remaining}，在途 +${progress.committed-progress.score}。`:'等级分待核对。',
+      `施工 ${used}/${slots} · 排队 ${queued}${target?` · 追级目标 ${target}`:''}。`];
+    if(result.layoutCheck)lines.push(shelterWorldLayoutNote(result.layoutCheck));
+    if(available)lines.push(`本轮可用 ${available.scrap} 废料、${available.parts} 零件（已扣预留和适用额度）。`);
+    if(result.recovery)lines.push(result.recovery);
+    if(result.keepHome?.length)lines.push(`首格准备：新探险暂留居民 ${result.keepHome.map(id=>'#'+id).join('、')}，下轮重算。`);
+    if(choice)lines.push(`下一步：${choice.title}${choice.cost?`，${choice.cost.scrap} 废料、${choice.cost.parts} 零件，完工 +${choice.points} 分`:''}。`);
+    if(reason)lines.push(reason);
+    return lines.join('\n');
+  }
+  function shelterWorldPlanText(plan) {
+    if(plan.stop)return plan.stop;
+    const {works,available,daily,hard,goal,gap,baseline,choices,pick,blocked,notes}=plan;
+    const qty=value=>Number(value.toFixed(2)),signed=value=>value===null?'不可比':(value>1e-9?'+':'')+qty(value);
+    const fallback=baseline.third==null||baseline.reason==='废料曾断供'?'先核对保供和结算，暂缓投资':
+      plan.storage.pick?'仓容限制零件入仓，先对照扩仓与加工':'先维持现状，不为升级而升级';
+    const lines=[`建议：${pick?pick.title:fallback}。以下方案互斥，均不执行。`,
+      `扣预留、待结算投料${daily?'和滚动日额限制':''}后可用现货：${available.scrap} 废料、${available.parts} 零件。`,
+      `施工占用 ${works.used}/${works.slots}，排队 ${works.queued}。${hard?'硬目标':'仅试算 10 钢'}含保留量 ${goal} 零件。`,...notes];
+    if(baseline.day!==null)lines.push(`维持现状：24 小时入仓 ${qty(baseline.day)}，缺 ${qty(gap)}${baseline.third==null?'':`；72 小时累计 ${qty(baseline.third)}，废料余 ${Math.floor(baseline.dayScrap)} / ${Math.floor(baseline.thirdScrap)}`}。`);
+    if(pick?.restores)lines.push(`按现有库存与工期，预计可避免 72 小时内${pick.restores}断供。`);
+    lines.push(shelterStorageText(plan.storage));
+    if(choices.length)lines.push('每项按 24 / 72 小时列零件累计入仓（括号为扣零件费用后比现状的增减）、期末废料。按刻及时收取，不重复消费；升级计停产。');
+    for(const row of choices){
+      const {cost,hours,forecast,heat,moves=[]}=row;
+      const staff=moves.map(move=>`#${move.id}${move.from!=null?`（${move.from} 层回收）`:''}${row.kind==='shift'?` → #${move.room}`:''}`).join('、');
+      lines.push(`${row===pick?'优先':'备选'} · ${row.title}${staff?'，人员 '+staff:''}：`+
+        (cost.scrap?`${cost.scrap} 废料${cost.parts?'、'+cost.parts+' 零件':''}`:'零施工费')+(hours?`，${shelterIndustryTime(hours)}`:'')+'。',
+        `入仓 ${qty(forecast.day)} / ${qty(forecast.third)}（${signed(row.gain)} / ${signed(row.thirdGain)}），废料余 ${Math.floor(forecast.dayScrap)} / ${Math.floor(forecast.thirdScrap)}。`+
+        `完工后净废料 ${row.net.toFixed(1)}/时，零件 ${row.rate.toFixed(2)}/时`+(heat?`，该层热/散 ${heat.heat}/${heat.cooling}`:'')+
+        (Math.abs(row.power)>1e-9?`，净电 ${signed(row.power)}/时`:'')+(Math.abs(row.food)>1e-9?`，食物 ${signed(row.food)}/时`:'')+'。'+
+        (row.effect?row.effect+'。':'')+(forecast.reason?forecast.reason+'。':''));
+    }
+    if(blocked.length)lines.push('暂缓或待核对：',...blocked);
+    return lines.join('\n');
+  }
+  function shelterLayoutRows(rooms,works) {
+    const rows=new Map();
+    if(!works.layout)return rows;
+    for(const [floor,original] of works.floors)if(floor>0&&!original.some(room=>works.busy(room)||room.type==='door'))rows.set(floor,[]);
+    for(const room of rooms)if(room.type!=='elevator')rows.get(room.floor)?.push(room);
+    for(const row of rows.values())row.sort((left,right)=>left.col-right.col);
+    return rows;
+  }
+  function shelterLayoutMove(rooms,rows,room,floor,before) {
+    const source=rows.get(room.floor),target=rows.get(floor);
+    if(!source?.includes(room)||!target||['door','elevator'].includes(room.type)||room.damaged||room.unpowered||room.sleeping)return null;
+    const leaving=source.filter(other=>other!==room),arriving=target===source?leaving:target.slice();
+    const index=before===null?arriving.length:arriving.findIndex(other=>other.id===before);
+    if(index<0||source===target&&index===source.indexOf(room))return null;
+    arriving.splice(index,0,room);
+    const updates=new Map();
+    const pack=(row,level)=>{
+      let col=2,previous=null;
+      for(const current of row){
+        if(col+current.width>8)return false;
+        if(previous&&previous!==room&&current!==room&&!previous.separate&&!current.separate&&previous.type===current.type&&
+          previous.level===current.level&&previous.col+previous.width!==current.col)return false;
+        if(current===room||col!==current.col)updates.set(current.id,{...current,floor:level,col,...(current===room?{separate:true}:{})});
+        col+=current.width;previous=current;
+      }
+      return true;
+    };
+    if(source!==target&&!pack(leaving,room.floor)||!pack(arriving,floor))return null;
+    return {rooms:rooms.map(current=>updates.get(current.id)??current),
+      step:{id:room.id,type:room.type,from:room.floor,floor,col:updates.get(room.id).col,before}};
+  }
+  function shelterLayoutLinks(rooms,works) {
+    const bonuses=new Set(),at=new Map();
+    for(const room of rooms)if(works.active(room)&&!room.damaged){
+      at.set(`${room.floor}:${room.col}`,room);
+      at.set(`${room.floor}:${room.col+room.width-1}`,room);
+    }
+    for(const room of rooms){
+      if(!['radar_station','drone_bay'].includes(room.type)||!works.working(room))continue;
+      for(const col of [room.col-1,room.col+room.width]){
+        const other=at.get(`${room.floor}:${col}`);
+        if(room.type==='drone_bay'&&['freight_hub','storage'].includes(other?.type))bonuses.add('无人机港维修费再 ×0.85');
+        if(room.type==='radar_station'&&['radio','surface_turret'].includes(other?.type)&&works.working(other))bonuses.add('雷达抗灾 +2');
+      }
+    }
+    return bonuses;
+  }
+  function shelterLayoutSearch(base,works) {
+    const {state,now}=base,original=shelterClimate(state,now);
+    if(!original)return [];
+    const pairs={smelter:['power','fusion_reactor','cooling_tower'],hydroponics:['water','diner'],
+      drone_bay:['freight_hub','storage'],radar_station:['radio','surface_turret']};
+    const roots=state.rooms.filter(room=>pairs[room.type]&&works.working(room))
+      .sort((left,right)=>Number(right.type==='smelter')-Number(left.type==='smelter'));
+    const initial=shelterLayoutLinks(state.rooms,works),seen=new Set();
+    const score=rooms=>{
+      const climate=shelterClimate({...state,rooms},now),links=shelterLayoutLinks(rooms,works);
+      for(const link of initial)if(!links.has(link))return null;
+      const delta={parts:0,food:0,power:0,water:0,scrap:0,stimpak:0};
+      for(const row of base.rooms)if(row.rate>0)
+        delta[row.resource]+=row.rate*(climate.multipliers.get(row.id)/original.multipliers.get(row.id)-1);
+      if(Object.values(delta).some(value=>!Number.isFinite(value)||value< -1e-8))return null;
+      const extra=[...links].filter(link=>!initial.has(link));
+      if(!extra.length&&!Object.values(delta).some(value=>value>1e-8))return null;
+      return {delta,extra};
+    };
+    const compare=(left,right)=>right.delta.parts-left.delta.parts||right.extra.length-left.extra.length||
+      right.delta.food-left.delta.food||right.delta.scrap-left.delta.scrap||left.steps.length-right.steps.length;
+    const expand=parent=>{
+      const {rooms,steps}=parent,rows=shelterLayoutRows(rooms,works),next=[];
+      const byId=new Map(rooms.map(room=>[room.id,room]));
+      let checked=0;
+      for(const root of roots){
+        const focus=byId.get(root.id);
+        if(!rows.has(focus.floor))continue;
+        for(const type of pairs[focus.type]){
+          const supports=rooms.filter(other=>other.type===type&&rows.has(other.floor)&&
+            (focus.type==='drone_bay'?works.active(other)&&!other.damaged:works.working(other)))
+            .sort((left,right)=>Number(right.floor===focus.floor)-Number(left.floor===focus.floor));
+          for(const support of supports.slice(0,8)){
+            if(focus.floor===support.floor&&(focus.col+focus.width===support.col||support.col+support.width===focus.col))continue;
+            for(const [moving,anchor] of [[focus,support],[support,focus]]){
+              if(steps.some(step=>step.id===moving.id))continue;
+              const row=rows.get(anchor.floor).filter(other=>other!==moving);
+              for(const before of [anchor.id,row[row.indexOf(anchor)+1]?.id??null]){
+                const edit=shelterLayoutMove(rooms,rows,moving,anchor.floor,before);
+                if(!edit)continue;
+                const key=edit.rooms.map(room=>room.floor*8+room.col).join(',');
+                if(seen.has(key))continue;
+                seen.add(key);
+                const result=score(edit.rooms);
+                const child={...result,rooms:edit.rooms,steps:[...steps,edit.step],parent:steps.length?parent:null};
+                if(result&&(!steps.length||compare(child,parent)<0))next.push(child);
+                if(++checked>=40)return next.sort(compare);
+              }
+            }
+          }
+        }
+      }
+      return next.sort(compare);
+    };
+    const first=expand({rooms:state.rooms,steps:[]});
+    const second=first.slice(0,2).flatMap(expand);
+    return [...first,...second].sort(compare).slice(0,3);
+  }
+  function shelterLayoutSplits(model,works,record) {
+    const {state}=model,eligible=new Map(),tips=[],rates=new Map(model.rooms.map(row=>[row.id,row]));
+    for(const {source} of shelterIndustrialRoster(model,record,state.rooms.filter(works.active),works.occupied,'smelter'))if(source)
+      eligible.set(source.id,(eligible.get(source.id)||0)+1);
+    for(const room of state.rooms){
+      const {id,width,floor,level}=room,people=works.occupied.get(id)||0;
+      if(room.type!=='smelter'||width<2||!people||floor<1||works.floors.get(floor)?.some(works.busy)||!works.active(room)||room.damaged)continue;
+      const needed=Math.ceil(people/2),spare=width-needed;
+      if(spare<=0)continue;
+      const title=`${floor} 层炉 #${id}（${width} 格）`;
+      if(eligible.get(id)!==people){tips.push(`${title}：有不可调或待核对人员，暂不拆分。`);continue;}
+      if(room.stored||rates.get(id)?.stored){tips.push(`${title}：房内有余量，先核对存量分配，不估拆分收益。`);continue;}
+      tips.push(`${title}：拆为 ${width} 个单格后，${people} 人至少需 ${needed} 格。若能集中值班且其余 ${spare} 格确认空置后休眠，`+
+        `最多减热 ${3*spare*level}，省电 ${spare*level}/时。`);
+    }
+    return tips.slice(0,4);
+  }
+  function shelterLayoutUpgrades(model,plan,prepared,reference) {
+    const {available,works,principal,goal}=plan;
+    if(works.used+works.queued>=works.slots)return ['施工位已满或排队，等完工后重新检查。'];
+    const rates=new Map(prepared.rooms.map(row=>[row.id,row.rate]));
+    const furnaces=prepared.state.rooms.filter(room=>room.type==='smelter'&&room.level<3&&!room.damaged&&works.active(room)&&
+      rates.get(room.id)>0&&!works.floors.get(room.floor)?.some(works.busy))
+      .sort((left,right)=>rates.get(right.id)/right.width-rates.get(left.id)/left.width);
+    return furnaces.slice(0,2).map(room=>{
+      const project=shelterWorldUpgrade(room,shelterWorldRules().smelter[0],works.speed),{cost,hours}=project;
+      const title=`${room.floor} 层炉 #${room.id} 升 ${room.level+1} 级：${cost.scrap} 废料、${cost.parts} 零件，停产 ${shelterIndustryTime(hours)}。`;
+      if(cost.scrap>available.scrap||cost.parts>available.parts)return title+'现货或额度不足，不预支收入。';
+      const trial=shelterWorldTrial(model,{partsReserve:goal},project,prepared),{forecast}=trial;
+      if(forecast.third==null||forecast.reason==='废料曾断供')return title+`暂缓：${forecast.reason}。`;
+      if(forecast.minimumScrap+1e-9<principal)return title+'会动用废料本金，暂缓。';
+      const day=forecast.day-cost.parts,third=forecast.third-cost.parts;
+      const justified=day+model.state.resources.parts+1e-9>=Math.min(goal,reference.day+model.state.resources.parts)&&third>reference.third+1e-9;
+      return title+`相比不升级，扣费后 24 / 72 小时净增 ${Number((day-reference.day).toFixed(2))} / ${Number((third-reference.third).toFixed(2))} 件`+
+        `，热/散 ${trial.heat.heat}/${trial.heat.cooling}。${justified?'有持续零件需求再考虑。':'保留现级。'}`;
+    });
+  }
+  function shelterLayoutPlan(model,plan,record={}) {
+    if(plan.stop)return {stop:plan.stop};
+    if(!record||record.caravan?.pending)return {stop:'原操作仍待核对，暂不移动。'};
+    const {baseline,works,goal,principal}=plan;
+    if(!works.layout||model.state.rooms.some(room=>room.id<=0))return {stop:'楼层、电梯、房号或连续格位不完整，暂不推演移动。'};
+    if(baseline.third==null||baseline.reason==='废料曾断供')return {stop:`先核对保供或结算：${baseline.reason}。`};
+    if(plan.pick?.urgent||plan.pick?.restores)return {stop:`先按建设规划处理 ${plan.pick.title}，再重新检查布局。`};
+    const splits=shelterLayoutSplits(model,works,record),{state,view,now}=model;
+    const preferred=plan.pick?.kind==='sleep'?plan.pick:plan.choices.find(item=>
+      ['transfer','shift'].includes(item.kind)&&item.gain>1e-9&&item.thirdGain>=-1e-9);
+    const reference=preferred?.forecast??baseline;
+    const layouts=[],rebuild=(rooms,residents)=>shelterModel({...view,state:{...state,rooms,residents,lastSettledAt:now}});
+    let fallback=model;
+    const starters=preferred?.kind==='sleep'?[preferred]:preferred?[null,preferred]:[null];
+    for(const starter of starters){
+      const moves=new Map(starter?.moves?.map(move=>[move.id,move.room]));
+      const residents=state.residents.map(person=>moves.has(person.id)?{...person,roomId:moves.get(person.id)}:person);
+      const rooms=starter?.kind==='sleep'?state.rooms.map(room=>room.id===starter.room.id?{...room,sleeping:true}:room):state.rooms;
+      const base=starter?rebuild(rooms,residents):model;
+      if(starter)fallback=base;
+      const candidates=shelterLayoutSearch(base,starter?shelterWorldWorks(base):works),evaluated=new Map();
+      const evaluate=entry=>{
+        if(evaluated.has(entry))return evaluated.get(entry);
+        const after=rebuild(entry.rooms,residents);
+        const forecast=shelterIndustryForecast(model,{partsReserve:goal},null,{after});
+        const prior=starter?.forecast??baseline;
+        const safe=forecast.third!=null&&forecast.reason!=='废料曾断供'&&forecast.minimumScrap+1e-9>=principal&&
+          forecast.day+1e-9>=prior.day&&forecast.third+1e-9>=prior.third;
+        const trial=safe?{after,forecast}:null;
+        evaluated.set(entry,trial);return trial;
+      };
+      for(const candidate of candidates){
+        if(candidate.parent&&!evaluate(candidate.parent))continue;
+        const trial=evaluate(candidate);
+        if(!trial)continue;
+        const {forecast,after}=trial;
+        const day=forecast.day-reference.day,third=forecast.third-reference.third;
+        if(day< -1e-9||third< -1e-9)continue;
+        const supplies=['power','food','water','scrap','stimpak'].filter(key=>after.production[key]>base.production[key]+1e-8);
+        if(day<1e-9&&third<1e-9&&!candidate.extra.length&&!supplies.length)continue;
+        layouts.push({...candidate,...trial,starter,day,third,supplies,net:shelterNetScrap(after)});
+      }
+    }
+    layouts.sort((left,right)=>right.day-left.day||right.third-left.third||right.extra.length-left.extra.length||
+      right.net-left.net||left.steps.length-right.steps.length||Number(!!left.starter)-Number(!!right.starter));
+    const best=layouts[0],prepared=best?.after??fallback;
+    const upgrades=shelterLayoutUpgrades(model,plan,prepared,best?.forecast??reference);
+    const busy=[...works.floors].filter(([floor,row])=>floor>0&&row.some(works.busy)).map(([floor])=>floor);
+    const investment=plan.pick?.cost.scrap?plan.pick:null;
+    const storage=prepared===model?plan.storage:shelterWorldStorage(model,plan,prepared,best?.forecast??reference);
+    return {baseline,preferred,reference,best,splits,upgrades,busy,investment,storage,original:model.floors};
+  }
+  function shelterLayoutText(result) {
+    if(result.stop)return result.stop;
+    const {baseline,preferred,reference,best,upgrades,splits,busy,investment,original}=result;
+    const count=forecast=>`${Number(forecast.day.toFixed(2))} / ${Number(forecast.third.toFixed(2))}`;
+    const earlyOnly=best&&best.third<1e-9&&!best.extra.length&&!best.supplies.length&&reference.goalAt!==null&&reference.goalAt<=24;
+    const intro=earlyOnly?'只补当前目标可不搬：不搬也能在一天内达标，按现仓且不加工时三日累计不增加。':
+      best?'先比较布局，再决定是否升级。':'未找到比现有安排更划算的安全搬法，先不搬。';
+    const lines=[intro,`24 / 72 小时累计零件：现状 ${count(baseline)}${preferred?`；仅做「${preferred.title}」${count(reference)}`:''}。`];
+    if(busy.length)lines.push(`施工、排队或制作中，跳过 ${busy.slice(0,8).join('、')} 层${busy.length>8?'等':''}。`);
+    const starter=best?best.starter:preferred;
+    if(starter)lines.push(`先做「${starter.title}」`+(starter.moves?'：'+starter.moves.map(move=>`人员 #${move.id} → 房间 #${move.room}`).join('、'):'')+'。');
+    if(best){
+      if(reference.goalAt!==null&&best.forecast.goalAt!==null&&best.forecast.goalAt+1e-9<reference.goalAt)
+        lines.push(`含保留量的零件目标：不搬约 ${shelterIndustryTime(reference.goalAt)}，搬后约 ${shelterIndustryTime(best.forecast.goalAt)}。`);
+      lines.push('移动前核对原生预览，不勾选「移动后开启自动合并」。每步完成后重新检查。');
+      for(const [index,step] of best.steps.entries()){
+        const name=shelterRooms[step.type]?.[4]??shelterBuildRules[step.type]?.[0]??step.type;
+        lines.push(`移动 ${index+1}：${step.from} 层${name} #${step.id} → ${step.floor} 层${step.before===null?'末尾':` #${step.before} 前面`}（第 ${step.col} 列）。`);
+      }
+      const affected=new Set(best.steps.flatMap(step=>[step.from,step.floor]));
+      for(const floor of affected){
+        const row=best.rooms.filter(room=>room.floor===floor&&room.col>1).sort((left,right)=>left.col-right.col);
+        const heat=rows=>{const current=rows.find(item=>item.floor===floor);return current?`${current.heat}/${current.cooling}`:'0/8';};
+        lines.push(`${floor} 层自左向右：${row.map(room=>`#${room.id}×${room.width}`).join('、')||'空层'}，热/散 ${heat(original)} → ${heat(best.after.floors)}。`);
+      }
+      const compared=preferred?.kind==='sleep'?'仅休眠':preferred?'仅调岗':'现状';
+      lines.push(`调整后入仓 ${count(best.forecast)}，比${compared}多 ${count(best)} 件。全所零件 ${best.after.production.parts.toFixed(2)}/时，净废料 ${best.net.toFixed(1)}/时。`);
+      if(best.forecast.reason)lines.push(`注意：${best.forecast.reason}。`);
+      if(best.supplies.length)lines.push(best.supplies.map(key=>`${shelterResources[key]} +${best.delta[key].toFixed(2)}/时`).join('、')+'。');
+      if(best.extra.length)lines.push(best.extra.join('、')+'。');
+    }
+    if(investment){
+      const {cost,title,forecast}=investment,chosen=best?.forecast??reference;
+      const covered=chosen.day>=forecast.day-cost.parts-1e-9&&chosen.third>=forecast.third-cost.parts-1e-9;
+      lines.push(`另选「${title}」需 ${cost.scrap} 废料、${cost.parts} 零件，入仓 ${count(forecast)}。`+
+        (covered?'按扣费后零件比较，可先省下这笔开支。':'在建设规划中单独比较，不能与布局收益相加。'));
+    }
+    lines.push(shelterStorageText(result.storage));
+    if(upgrades.length)lines.push('后续升级（各自独立，含停产）：',...upgrades);
+    if(splits.length)lines.push('拆分备选（原布局，不能与上述收益叠加）：',...splits,
+      '拆分本身不降热、不增产，会关闭自动合并。人员、投入与余量分配需人工复核，不计入预测。');
+    lines.push('仅比较部分可行位置，假设移动不另收费、不耗时，按当前仓容及时收取；不执行任何操作。');
+    return lines.join('\n');
+  }
+  function shelterOrderReport(order,farm,shelter,now) {
+    const {food,meds,drink,steel,cores,machines,soda}=order;
+    if(![food,meds,drink,steel,cores,machines,soda===null?0:soda].every(value=>Number.isSafeInteger(value)&&value>=0&&value<=9999))
+      return '请填 0–9999 的整数，只有汽水可以留空。';
+    const days=Math.ceil(Math.max(food/10,meds/8,drink/10,steel/10,cores/6,machines/6));
+    if(!days)return '未填尚缺份数。不自动读取周单、背包、今日剩余额度或奖励。';
+    const fresh=stock=>stock&&now>=stock.at&&now-stock.at<=300000;
+    const time=stock=>new Date(stock.at).toLocaleTimeString('zh-CN');
+    const lines=[`按完整基础日额度需 ${days} 天（不含货运站加成），今日余量与交单期限请自行核对。`];
+    if(food+meds+drink){
+      const priority=3*meds,general=6*food+5*drink;
+      lines.push(`农场：药剂先留 ${priority} 稀有，口粮与特饮另需 ${general} 优质及以上。`);
+      if(fresh(farm)){
+        const remaining=(fine,rare)=>`缺 ${Math.max(0,priority-rare)} 稀有、${Math.max(0,general-fine-Math.max(0,rare-priority))} 优质及以上`;
+        lines.push(`${time(farm)} 优 ${farm.fine} / 稀 ${farm.rare}，${remaining(farm.fine,farm.rare)}。`);
+        if(farm.rare<priority||farm.rare+farm.fine<priority+general){
+          for(const route of farm.routes){
+            const source=route.drinks?`制汁 ${route.drinks} 瓶（普通黄金苹果 ${2*route.drinks}、葡萄 ${4*route.drinks}）`:'自然恢复';
+            lines.push(`${source}，按农场栏空田方案 24 小时期望产量估算，${remaining(farm.fine+route.fine,farm.rare+route.rare)}。`);
+          }
+        }else lines.push('现有原料已够，不必专为此单喝果汁。');
+      }else lines.push('缺少 5 分钟内的农场行情，未抵扣作物库存。');
+    }
+    if(steel+cores+machines){
+      const total=shelterRecipe(order),first={steel:Math.min(10,steel),cores:Math.min(6,cores),machines:Math.min(6,machines)};
+      const need=shelterRecipe(first);
+      lines.push(`工业合计：${total.parts} 零件、${total.scrap} 废料（不含冶炼投料）、${total.soda} 汽水。`);
+      if(total.soda)lines.push(soda===null?'可用汽水未知，不判断能否开工。':`按填写量还缺 ${Math.max(0,total.soda-soda)} 汽水。`);
+      if(!fresh(shelter))lines.push('缺少 5 分钟内的避难所检查，未抵扣工业库存。');
+      else if(!shelter.policy)lines.push('原操作或保留量未确认，暂不预测工业备料。');
+      else{
+        const {model,policy}=shelter,reserve=shelterReserves(model,policy),held=reserve.industrial;
+        if(!held)return [...lines,'保留量不明，暂不预测工业备料。'].join('\n');
+        const overlap=shelterRecipe({steel:Math.min(held.steel,first.steel),cores:Math.min(held.cores,first.cores),
+          machines:Math.min(held.machines,first.machines)});
+        const keepParts=reserve.partsReserve-overlap.parts,keepScrap=reserve.scrapReserve-held.feed-overlap.scrap;
+        const missingParts=Math.max(0,Math.ceil(need.parts+keepParts-model.state.resources.parts));
+        const missingScrap=Math.max(0,Math.ceil(need.scrap+keepScrap+model.projection.scrapConsumedUpper-model.state.resources.scrap));
+        lines.push(`${time(shelter)} 首批 ${first.steel} 钢、${first.cores} 核心、${first.machines} 农机：`+
+          `连同保留量现货缺 ${missingParts} 零件、${missingScrap} 废料（另需后续投料）。`);
+        if(held.target)lines.push('同品预留优先用于首批，只计一次；手留、未决和其余配方本金仍保留。');
+        if(need.soda&&(soda===null||soda<need.soda))lines.push(`首批需 ${need.soda} 汽水，未确认足额，暂不模拟加工。`);
+        else{
+          const {forecast,blocked}=shelterBatchForecast(model,model,first,keepParts,keepScrap);
+          if(blocked)lines.push(`首批暂缓：${blocked}。`);
+          else lines.push(`假设有配额，现布局及时收取，${forecast.processedAt===0?'首轮收取后':`约 ${shelterIndustryTime(forecast.processedAt)}后`}可凑齐首批。`+
+            `只模拟首批一次，24 / 72 小时入仓 ${Number(forecast.day.toFixed(2))} / ${Number(forecast.third.toFixed(2))}，三日余 ${Number(forecast.finalParts.toFixed(2))} 零件。`);
+        }
+      }
+    }
+    lines.push('两种快照分别计料，无法确认同一账号；未计订单奖励。');
+    return lines.join('\n');
+  }
+  function renderWorldOrders() {
+    if(!shelterFields['order-details'].open)return;
+    const output=shelterFields['order-plan'];
+    try{
+      const order={};
+      for(const key of ['food','meds','drink','steel','cores','machines','soda']){
+        const field=shelterFields['order-'+key];
+        order[key]=key==='soda'&&!field.value&&!field.validity.badInput?null:field.valueAsNumber;
+      }
+      const shelter=shelterPending&&worldShelterStock?{at:worldShelterStock.at}:worldShelterStock;
+      const text=accountStopReason()?'账号状态待核对，暂不试算。':shelterOrderReport(order,worldFarmStock,shelter,Date.now());
+      setPanelText(output,text);
+    }catch{setPanelText(output,'原料或订单数据无法核对，暂不试算。');}
+  }
+  function shelterIndustryCurrent(model) {
+    const read=shelterVisitPeriod?.industry,now=Date.now();
+    return read&&read.vaultNo===model.view.vaultNo&&read.day===model.state.daily.day&&
+      now>=read.at&&now-read.at<=60000&&shelterRewardPeriodCurrent('daily',model.now,shelterRead?.at,now)&&
+      shelterRewardPeriodCurrent('daily',read.data?.serverTime,read.at,now)?read.data:null;
+  }
+  function shelterIndustryStep(model) {
+    const needed=()=>model.worldPreview&&(shelterConstruction.worldResearch||
+      shelterIndustryEnabled(model,shelterConstruction)&&shelterIndustryNeeded(model,shelterConstruction));
+    if(!needed()||shelterVisitPeriod.industry)return false;
+    if(shelterIndustryLoading){say('核对工坊库存和今日余量');return true;}
+    const visit=shelterVisitPeriod;
+    const current=()=>shelterIndustryLoading===controller&&visit===shelterVisitPeriod&&shelterEntryAt&&!shelterLeave&&
+      enabled&&active&&shelterEnabled&&!pageFrozen&&inShelter()&&!accountStopReason()&&needed();
+    const controller=createReadSession(8000,current);shelterIndustryLoading=controller;
+    const read={vaultNo:model.view.vaultNo,day:model.state.daily.day,at:Date.now()};
+    controller.fetch('/api/ark-world',{cache:'no-store',credentials:'same-origin'}).then(async response=>{
+      if(!current())return;
+      if([401,403,429].includes(response.status)||response.redirected&&new URL(response.url).pathname==='/'){
+        pauseAccount('工坊读取返回登录、权限或限流异常');return;
+      }
+      if(!response.ok)return;
+      const {serverTime,craft,forge,tech,exchange}=await controller.json(response);
+      read.data={serverTime,craft,forge:{craftEnabled:forge?.craftEnabled},tech,exchange:{soda:exchange?.soda}};
+    }).catch(()=>{read.data=null;}).finally(()=>{
+      try{
+        if(current()){
+          visit.industry=read;
+          if(shelterRead)shelterRead.world=renderShelterWorld(shelterRead.model);
+        }
+      }finally{
+        controller.close();
+        if(shelterIndustryLoading===controller){shelterIndustryLoading=null;schedule();}
+      }
+    });
+    return true;
+  }
+  function shelterWorldDecision(model,confirming=false,preview=null) {
+    const pending=confirming?null:shelterPending;
+    try{
+      if(shelterIndustryEnabled(model,shelterConstruction)&&(!model.industryPlan?.batch||
+        shelterIndustryNeeded(model,shelterConstruction)&&!shelterIndustryCurrent(model)))
+        return {reason:model.industryPlan?.stop||'按需备料待核对，暂缓工程。'};
+      if(model.worldPreview&&shelterConstruction.worldGrowth&&shelterCampaign.caravanReserve&&
+        (!model.sodaOrder||JSON.stringify(model.sodaOrder)!==JSON.stringify(shelterSodaOrderCurrent(model))||
+          !shelterRewardPeriodCurrent('daily',model.now,shelterRead?.at)))
+        return {reason:shelterCaravanNote||'三星商队报价未核实，保留材料，暂缓工程。'};
+      const policy=shelterConstructionPolicy(shelterConstruction,shelterState,pending,Date.now(),model.now,model);
+      if(policy.worldLife){
+        policy.training=shelterCampaign.training;
+        policy.optimize=shelterOptimize;
+        if(policy.optimize&&model.state.explorers?.length)policy.explorerReserve=shelterClaimReserve(model);
+        policy.medical=shelterCampaign.medical;
+        policy.crafting=shelterCampaign.craftDaily||shelterCampaign.surplusGear;
+      }
+      const key=JSON.stringify([policy,shelterState,shelterStaffMode,shelterLevelTarget,pending?.id]);
+      if(worldDecisionCache?.model===model&&worldDecisionCache.key===key)return worldDecisionCache.result;
+      const result=shelterWorldDevelopment(model,policy,pending?null:shelterState,shelterLevelTarget,shelterStaffMode,preview);
+      worldDecisionCache={model,key,result};
+      return result;
+    }catch{return {reason:'发展所需数据无法核对，暂不调岗或消费。'};}
+  }
+  function shelterWorldKeepHome(model,confirming=false) {
+    if(!shelterConstruction.worldPriority||!shelterConstruction.worldStaff||shelterStaffMode==='off')return [];
+    return shelterWorldDecision(model,confirming).keepHome||[];
+  }
+  function renderShelterWorld(model) {
+    const preview={};
+    const stamp=new Date().toLocaleTimeString('zh-CN'),record=shelterPending?null:shelterState;
+    if(shelterIndustryEnabled(model,shelterConstruction)){
+      const world=shelterIndustryCurrent(model);
+      try{model.industryPlan=world||!shelterIndustryNeeded(model,shelterConstruction)?shelterIndustryDemand(model,shelterConstruction,world):
+        {stop:shelterVisitPeriod?.industry?'工坊资料过期或读取失败，暂缓工程。':'等待核对工坊库存与今日配额。'};}
+      catch{model.industryPlan={stop:'工坊资料异常，暂缓工程。'};}
+    }else delete model.industryPlan;
+    if(model.worldPreview&&shelterConstruction.worldGrowth&&shelterCampaign.caravanReserve)
+      model.sodaOrder=shelterSodaOrderCurrent(model);
+    else delete model.sodaOrder;
+    let policy,plan;
+    const text=renderWorldPreview(shelterFields.world,()=>{
+      policy=shelterConstructionPolicy(shelterConstruction,shelterState,shelterPending,Date.now(),model.now,model);
+      const disaster=model.worldPreview&&shelterDisasterText(model,policy);
+      const report=(disaster?disaster+'\n':'')+shelterWorldReport(model,policy,record,preview)+(model.sodaOrder!==undefined?`\n三星商队：${shelterSodaOrderText(model)}`:'');
+      if(!model.worldPreview||!policy.worldGrowth||!record||!Array.isArray(model.state.explorers))return report;
+      const quota=shelterSodaQuota(model,record.sodaReceipts),slots=shelterExploreSlots(model,record.campaign);
+      const trip=shelterCampaign.explore&&shelterWorldExpedition(model,shelterCampaign,record);
+      const mode=!shelterCampaign.explore?(shelterExploreClaim?'只领普通归队':'自动探险关闭'):
+        !trip||shelterCampaign.sodaEfficiency&&(quota.blocked||!trip.probability)?'暂不新增派遣':
+        `新派外出 ${trip.hours} 小时，含返程至少 ${trip.cycleHours} 小时`;
+      const waiting=model.state.explorers.filter(entry=>shelterOvernightWait(model,entry,record.campaign?.trips,shelterCampaign,quota)).length;
+      const global=quota.globalLeft==null?'全服余量未知':`全服余 ${quota.globalLeft} 瓶`;
+      return `${report}\n废土 ${model.state.explorers.length}/${slots} · ${mode} · 北京时间今日普通探险已确认汽水 ${quota.today??'未知'}/${quota.limit??'未知'} 瓶（${global}）`+
+        (quota.serverToday!=null?`，网页今日 ${quota.serverToday} 瓶`:'')+(waiting?`，${waiting} 人等次日零点领取`:'')+
+        (trip?.detail?`。${trip.detail}`:'。');
+    });
+    const growth=shelterWorldDecision(model,false,preview);
+    if(shelterConstruction.worldResearch)renderWorldPreview(shelterFields['research-report'],()=>{
+      if(!model.worldPreview)return '等待大世界快照。';
+      if(!record||record.caravan?.pending||record.social?.pending)return '原操作待核对，暂不推荐。';
+      const world=shelterIndustryCurrent(model);
+      if(!world)return shelterVisitPeriod?.industry?'科技快照过期或读取失败，等待下次核对。':'等待核对科技与库存。';
+      return `${stamp} · ${shelterResearchReport(model,policy,world,growth)}`;
+    });
+    plan=preview.plan;
+    let advice='';
+    if(model.sodaOrder&&record&&!record.caravan?.pending&&shelterRewardPeriodCurrent('daily',model.now,shelterRead?.at)){
+      const offers=shelterCaravanOffersCurrent(model,shelterCaravanRead??shelterPaidOffers);
+      if(offers)try{advice=shelterCaravanAdvice(model,policy,offers,growth,preview.forecast);}
+      catch{advice='一、二星：资料不完整，暂不建议兑换。';}
+    }
+    renderWorldPreview(shelterFields['lifecycle-report'],()=>{
+      const report=model.worldPreview?shelterLifeReport(model,record,shelterConstruction,growth):'普通布局沿用原调度。';
+      const missing=[];
+      if(shelterStaffMode==='off')missing.push('人员管理');
+      if(!shelterOptimize)missing.push('优化生产岗位分配');
+      if(model.worldPreview)for(const [flag,label] of [['worldGrowth','大世界持续发展'],['worldStaff','允许大世界补岗'],
+          ['worldLife','长期发展'],['worldClaims','大世界受限领取']])if(!shelterConstruction[flag])missing.push(label);
+      return report+'\n'+shelterResidentProgress(model,shelterState.levelBaseline).text+'\n'+shelterBatchLearningText(model,shelterClaimReserve(model))+
+        (missing.length?`\n集中练级仅估算，未开启：${missing.join('、')}。`:'');
+    });
+    setPanelText(shelterFields.growth,(!model.worldPreview?'当前为普通布局，沿用原调度。':
+      growth.slots?`${stamp} · ${shelterWorldGrowthText(growth)}`:growth.reason)+(advice?'\n'+advice:''));
+    const attach=(key,format)=>{
+      const details=shelterFields[key+'-details'],output=shelterFields[key+'-plan'];
+      if(!details||!output)return;
+      let rendered=false;
+      details.ontoggle=()=>{
+        if(!details.open||rendered)return;
+        rendered=true;
+        let result;
+        try{
+          plan??=shelterWorldPlan(model,policy,record,preview.options);
+          result=format(plan);
+        }catch{result='岗位、布局或预算数据不完整，本次不提供建设建议。';}
+        setPanelText(output,`检查快照 ${stamp} · 仅供手动比较\n${result}`);
+      };
+      details.ontoggle();
+    };
+    attach('world',shelterWorldPlanText);
+    attach('outlook',()=>shelterLifeOutlook(model,policy,record));
+    attach('layout',current=>shelterLayoutText(shelterLayoutPlan(model,current,record)));
+    worldShelterStock={at:Date.now(),model,policy:record&&!record.caravan?.pending?policy:null};
+    renderWorldOrders();
+    return advice?`${text}\n${advice}`:text;
+  }
+  function shelterWorldReport(model,policy,record={},preview=null) {
+    const {state,production}=model,demand=shelterWorldDemand(model);
+    const held=shelterReserves(model,policy),reserve=shelterWorldGoal(model,policy,held),hard=reserve===held;
+    const available=Math.floor(state.resources.scrap-reserve.scrapReserve);
+    if(!Number.isFinite(available))return shelterIndustryEnabled(model,policy)?
+      model.industryPlan?.stop||'按需备料等待工坊数据，暂缓工程。':'原单预留无法核对，暂不估算。';
+    const {steel,cores,machines,target,gap,extra}=reserve.industrial;
+    const products=[steel&&`${steel} 钢`,cores&&`${cores} 防灾核心`,machines&&`${machines} 农机模块`].filter(Boolean).join('、');
+    const short=Object.keys(demand).filter(key=>production[key]<demand[key]);
+    const lines=[];
+    if(model.worldPreview){
+      const events=state.rooms.filter(room=>room.incident).length;
+      const mode=policy.worldGrowth?'持续发展已授权，按分项开关执行；'+(policy.worldClaims?'受限领取已开启':'不自动领取'):
+        `${shelterWorldBlock(model,policy)||'受限领取：仅逐房收取和已完成的免费奖励'}，不调岗、不建设`;
+      lines.push(`${mode}。${events?`有 ${events} 个房间事件；已开启房间一键救援时优先核对，未知事件请手动处理。`:''}`);
+      const repairs=shelterRepairAdvice(model);
+      if(repairs)lines.push(repairs);
+    }
+    const dynamic=shelterIndustryEnabled(model,policy);
+    if(dynamic){
+      lines.push('按需备料 · '+(model.industryPlan.lines.join('\n')||'本轮无生产需求。'));
+      if(shelterRecipe(model.industryPlan.batch).parts>target)lines.push('扣除留底后仓容有限，按钢、核心、农机分批备料。');
+      if(target&&record&&!record.caravan?.pending&&model.sodaOrder!==null&&!short.length&&!shelterWorldBlock(model,policy,true)){
+        const ready=shelterIndustryBatch(reserve.industrial,
+          available+reserve.industrial.extra-reserve.industrial.feed-model.projection.scrapConsumedUpper,
+          state.resources.parts-reserve.partsReserve+target);
+        const cost=shelterRecipe(ready);
+        if(cost.parts)lines.push(`现货可手动加工 ${ready.steel} 钢、${ready.cores} 核心、${ready.machines} 农机，`+
+          `合计 ${cost.scrap} 废料、${cost.parts} 零件、${cost.soda} 汽水。`);
+      }
+    }
+    lines.push(`持续供料：净废料 ${shelterNetScrap(model).toFixed(1)}/时 · 零件 ${production.parts.toFixed(1)}/时。`,
+      (target?`扣除设置与未决预留，${hard?'硬预留':'仅试算'} ${products}：另留 ${target} 零件（缺 ${gap}）、${extra} 废料含补料`:
+        dynamic&&(!model.sodaOrder||model.sodaOrder.delivered)?'本轮无额外工业预留':
+        `三星备料：含保留量 ${reserve.partsReserve} 零件（缺 ${gap}），另留 ${extra} 废料补料`)+`；${available<0?`缺 ${-available}`:`余 ${available}`} 废料。`);
+    if(held.sodaBudget)lines.push(held.sodaBudget.exceeded?'三星单笔超出滚动 24 小时总额度，仅保留材料，不占工程额度。':
+      `三星另占滚动 24 小时额度 ${held.sodaBudget.scrap} 废料、${held.sodaBudget.parts} 零件，不重复扣库存。`);
+    if(cores+machines)lines.push(`另需 ${cores+machines} 汽水，${dynamic?'按现有总量分配，核心优先':'未核对'}，未锁定，不自动花费。`);
+    const forecast=shelterIndustryForecast(model,reserve);
+    if(preview)preview.forecast=forecast;
+    lines.push(shelterIndustryText(forecast,reserve));
+    if(model.caps.parts<reserve.partsReserve||model.caps.scrap<reserve.scrapReserve-reserve.industrial.feed)
+      lines.push('仓容不足，请分批加工或展开建设规划比较扩仓。');
+    else if(forecast.reason==='零件仓容限制收取')lines.push('展开建设规划，对照新建仓库、升级旧仓和加工腾仓。');
+    if(short.length)lines.push(`先保供应：${short.map(key=>`${shelterResources[key]}缺 ${(demand[key]-production[key]).toFixed(1)}/时`).join('、')}。`);
+    const hot=model.floors.filter(row=>row.heat>row.cooling).sort((left,right)=>left.efficiency-right.efficiency);
+    if(hot.length)lines.push(`过热 ${hot.length} 层（热/散）：${hot.slice(0,4).map(row=>`${row.floor}层 ${row.heat}/${row.cooling} −${Math.round(100*(1-row.efficiency))}%`).join('、')}；先查冷却塔值班。`);
+    let options={};
+    try{options=shelterIndustrialOptions(model,record,reserve,forecast);if(preview)preview.options=options;}
+    catch{lines.push('岗位或装备数据不完整，暂不建议调人。');}
+    const {shift,sleep,repair}=options;
+    if(repair)lines.push(`${repair.floor} 层冶炼炉受损，产速打七折。${repair.gain?`按原班维修可恢复 ${repair.gain.toFixed(2)} 零件/时，先看维修费。`:'空岗暂无产量收益，可稍后修。'}`);
+    if(shift?.note)lines.push(shift.note);
+    else if(shift){
+      const roles=shift.moves.map(move=>`#${move.id}（${move.from===null?'空闲':move.from+' 层回收'}）→${move.room===shift.tower?'冷却':'冶炼'} #${move.room}`).join('、');
+      const comparison=shift.withoutTower===null?'':`（同人全补冶炼 ${shift.withoutTower.toFixed(2)}/时）`;
+      lines.push(`手动调岗试算 · ${shift.floor} 层：${roles}。`,
+        `全所 ${shift.rate.toFixed(2)} 零件/时${comparison}，24 小时入仓 ${Number(shift.day.toFixed(2))}（多 ${Number(shift.extra.toFixed(2))}）${shift.goalAt===null?'，仍未达标':`，约 ${shelterIndustryTime(shift.goalAt)}后达标`}。`,
+        `每小时回收${shift.scrapLoss<0?'增加':'减少'} ${Math.abs(shift.scrapLoss).toFixed(1)}、多投料 ${shift.feedIncrease.toFixed(1)}，净废料 ${shift.net.toFixed(1)}/时。`);
+    }
+    if(sleep&&sleep.room!==shift?.room)lines.push(`若不启用 ${sleep.floor} 层空炉，休眠可省 ${sleep.power.toFixed(1)} 电/时${sleep.gain>0?`，降温另增 ${sleep.gain.toFixed(2)} 零件/时`:''}。`);
+    const dig=shelterContinuousDigProject(model,{dig:true});
+    if(dig&&dig.cost.scrap>available)lines.push(`下挖要 ${dig.cost.scrap} 废料，会挤占预留，建议暂缓。`);
+    return lines.join('\n');
+  }
+  function shelterRemainingClimate(m,climate,reserved,absent,affected) {
+    if(!climate||!affected.size)return climate;
+    const providers=new Set(m.state.rooms.filter(room=>affected.has(room.id)&&
+      ['cooling_tower','power','fusion_reactor','diner','water'].includes(room.type)).map(room=>room.id));
+    if(!providers.size)return climate;
+    const excluded=new Set([...reserved,...absent]);
+    for(const person of m.state.residents)if(providers.has(person.roomId)&&!excluded.has(person.id)&&
+      person.away===null&&person.deadAt===null&&person.adultAt<=m.now)providers.delete(person.roomId);
+    if(!providers.size)return climate;
+    const remaining=shelterClimate(m.state,m.now,excluded);
+    for(const [id,multiplier] of climate.multipliers)if(remaining.multipliers.get(id)!==multiplier)affected.add(id);
+    return remaining;
   }
   function shelterProductionWithout(m,ids,evaluate=null) {
     if(evaluate)return evaluate(ids);
     const absent=new Set(ids),reserved=new Set(m.reservedResidents || []),s=m.state,projected={...m.production};
     const workers=s.residents.filter(p=>p.deadAt===null&&p.away===null&&p.adultAt<=m.now&&!reserved.has(p.id));
     // 按原生顺序和房间容量重算；多名家人一起离岗时，替补只能计入一次。
-    for(const id of new Set(workers.filter(p=>absent.has(p.id)).map(p=>p.roomId))) {
+    const affected=new Set(workers.filter(p=>absent.has(p.id)).map(p=>p.roomId));
+    const climate=m.worldPreview?shelterClimate(s,m.now,reserved):null;
+    const remaining=shelterRemainingClimate(m,climate,reserved,absent,affected);
+    for(const id of affected) {
       const room=s.rooms.find(r=>r.id===id),resource=room&&shelterRooms[room.type][1];
       if(!resource)continue;
       const occupants=workers.filter(p=>p.roomId===id);
-      const output=people=>people.slice(0,room.width*2).reduce((n,p)=>n+shelterWorkerRate(s,m.now,m.view.env,p,room),0);
-      projected[resource]+=output(occupants.filter(p=>!absent.has(p.id)))-output(occupants);
+      const output=(people,conditions)=>people.slice(0,room.width*2).reduce((n,p)=>n+shelterWorkerRate(s,m.now,m.view.env,p,room,conditions),0);
+      projected[resource]+=output(occupants.filter(p=>!absent.has(p.id)),remaining)-output(occupants,climate);
     }
     return projected;
   }
@@ -6293,20 +9346,23 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if(p.deadAt!==null||p.away!==null||!(p.adultAt<=m.now)||reserved.has(p.id))return;
       people.set(p.id,{p,index});if(!groups.has(p.roomId))groups.set(p.roomId,[]);groups.get(p.roomId).push(p);
     });
-    const rates=new Map(),before=new Map(),projections=new Map();
-    const output=(room,occupants)=>occupants.slice(0,room.width*2).reduce((sum,p)=>{
-      if(!rates.has(p))rates.set(p,shelterWorkerRate(s,m.now,m.view.env,p,room));return sum+rates.get(p);
+    const rates=new Map(),before=new Map(),projections=new Map(),climate=m.worldPreview?shelterClimate(s,m.now,reserved):null;
+    const output=(room,occupants,conditions=climate)=>occupants.slice(0,room.width*2).reduce((sum,p)=>{
+      if(conditions!==climate)return sum+shelterWorkerRate(s,m.now,m.view.env,p,room,conditions);
+      if(!rates.has(p))rates.set(p,shelterWorkerRate(s,m.now,m.view.env,p,room,climate));return sum+rates.get(p);
     },0);
     return ids=>{
       const absent=new Set(ids);
       const affected=[...absent].map(id=>people.get(id)).filter(Boolean).sort((a,b)=>a.index-b.index);
       const key=affected.map(row=>row.p.id).join(',');
       if(projections.has(key))return {...projections.get(key)};
-      const projected={...m.production};
-      for(const id of new Set(affected.map(row=>row.p.roomId))){
+      const projected={...m.production},changed=new Set(affected.map(row=>row.p.roomId));
+      const remaining=shelterRemainingClimate(m,climate,reserved,absent,changed);
+      for(const id of changed){
         const room=rooms.get(id),resource=room&&shelterRooms[room.type][1];if(!resource)continue;
         const occupants=groups.get(id);
-        const after=output(room,occupants.filter(p=>!absent.has(p.id)));
+        if(!occupants)continue;
+        const after=output(room,occupants.filter(p=>!absent.has(p.id)),remaining);
         if(!before.has(id))before.set(id,output(room,occupants));
         projected[resource]+=after-before.get(id);
       }
@@ -6778,32 +9834,84 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       ['vaultNo','explorerId','residentId','amount'].every(k=>Number.isSafeInteger(r[k])&&r[k]>0)&&
       Number.isFinite(r.at)&&r.at>=0)&&new Set(entries.map(r=>r.operation)).size===entries.length;
   }
+  function shelterSodaDay(time) {
+    return Math.floor((time+8*3600000)/86400000);
+  }
   function shelterSodaQuota(m,entries=[]) {
     const limit=m.view.drops?.perUserDaily,validLimit=Number.isSafeInteger(limit)&&limit>=0;
-    const result={mode:'confirmed-rolling-24h-advisory',limit:validLimit?limit:null,observed:0,historyComplete:false,
+    const result={mode:'confirmed-rolling-24h-advisory',limit:validLimit?limit:null,observed:0,today:null,historyComplete:false,
       blocked:false,reason:'below-observed-limit',resumeAt:null};
     if(!validShelterSodaReceipts(entries))return {...result,blocked:true,reason:'invalid-receipts'};
     const own=entries.filter(r=>r.vaultNo===m.view.vaultNo);
     if(own.some(r=>r.at>m.now))return {...result,blocked:true,reason:'snapshot-before-receipt'};
-    const recent=own.filter(r=>m.now-r.at<86400000).sort((a,b)=>a.at-b.at);
+    const recent=own.filter(r=>m.now-r.at<86400000);
+    const start=shelterSodaDay(m.now)*86400000-8*3600000;
+    result.today=recent.reduce((total,receipt)=>total+(receipt.at>=start?receipt.amount:0),0);
     result.observed=recent.reduce((n,r)=>n+r.amount,0);
     if(!validLimit)return {...result,blocked:true,reason:'limit-unavailable'};
     if(limit===0)return {...result,blocked:true,reason:'zero-limit'};
-    // 滚动领取统计不能证明游戏当天已达额，也不能据此生成24小时停派窗口。
+    const {droppedToday,globalDaily,globalDroppedToday}=m.view.drops;
+    if(Number.isSafeInteger(droppedToday)&&droppedToday>=0&&droppedToday<=limit)result.serverToday=droppedToday;
+    if(Number.isSafeInteger(globalDaily)&&globalDaily>0&&Number.isSafeInteger(globalDroppedToday)&&globalDroppedToday>=0&&globalDroppedToday<=globalDaily)
+      result.globalLeft=globalDaily-globalDroppedToday;
+    result.full=(result.serverToday??result.today)>=limit||result.globalLeft===0;
     if(result.observed>=limit)result.reason='observed-limit-advisory';
     return result;
   }
   function shelterSodaQuotaText(q) {
     const reasons={'invalid-receipts':'领取记录不可核对','snapshot-before-receipt':'服务器快照早于已确认领取',
       'limit-unavailable':'网页每日汽水瓶数不可核对','zero-limit':'网页每日汽水上限为0',
-      'observed-limit-advisory':'记录数达到网页每日上限，仅作提示，不能证明当天已领满',
-      'below-observed-limit':'已知记录数低于网页每日上限'};
-    return `汽水：网页每日上限 ${q.limit??'未知'} 瓶；近24小时已确认 ${q.observed} 瓶，${reasons[q.reason]}。`+
+      'observed-limit-advisory':'滚动统计不作为停派依据','below-observed-limit':'全服剩余额度未知'};
+    const met=!q.blocked&&(q.serverToday??q.today)>=q.limit;
+    return `汽水：北京时间今日已确认 ${q.today??'未知'}/${q.limit??'未知'} 瓶；近24小时已确认 ${q.observed} 瓶，仅作提示。`+
+      (q.serverToday!=null?`网页今日 ${q.serverToday} 瓶。`:'')+
+      (met?'今日个人额度已满，继续普通探险获取装备和经验。':q.globalLeft===0?'今日全服已达上限。':
+        q.globalLeft>0?`网页全服剩余 ${q.globalLeft} 瓶。`:`${reasons[q.reason]}。`)+
       (q.blocked?'效率模式暂停新增探险；原召回、领取与其他发展继续。':'额度限制瓶数，不限制派遣次数。')+
-      '只统计脚本确认回执，未覆盖手动/旧版/丢失回执；滚动24小时不是游戏日额度，不据此停派。';
+      '本地只统计脚本确认回执，不含手动或未知掉落。';
   }
   function shelterResidentLevel(p) {
     return Number.isFinite(p?.xp)&&p.xp>=0?Math.min(50,1+Math.floor(Math.sqrt(p.xp/3))):null;
+  }
+  function shelterResidentProgress(model,previous) {
+    const {now,view:{vaultNo},state:{residents}}=model;
+    const validTime=at=>Number.isSafeInteger(at)&&at>=0&&at<8640000000000000-28800000;
+    const day=at=>Math.floor((at+28800000)/86400000),time=at=>new Date(at+28800000).toISOString().slice(11,16);
+    const wait={baseline:previous,summary:null,text:'今日练级实测：等待可核对的新快照。'};
+    if(!validTime(now)||!Number.isSafeInteger(vaultNo)||vaultNo<1||new Set(residents.map(person=>person.id)).size!==residents.length)return wait;
+    const adults=residents.filter(person=>person.deadAt===null&&person.adultAt<=now);
+    if(!adults.length||adults.length>200||adults.some(person=>!Number.isSafeInteger(person.id)||person.id<=0||shelterResidentLevel(person)===null))return wait;
+    const valid=previous?.vaultNo===vaultNo&&validTime(previous.at)&&validTime(previous.latest)&&previous.latest>=previous.at&&
+      day(previous.at)===day(previous.latest)&&Array.isArray(previous.roster)&&previous.roster.length>0&&previous.roster.length<=200&&
+      previous.roster.every(row=>Array.isArray(row)&&row.length===2&&Number.isSafeInteger(row[0])&&row[0]>0&&Number.isFinite(row[1])&&row[1]>=0&&row[1]<=7203)&&
+      new Map(previous.roster).size===previous.roster.length;
+    if(valid&&now<previous.latest)return wait;
+    const total=`全所满级成人 ${adults.filter(person=>person.xp>=7203).length}/${adults.length}（含外出）。`;
+    if(!valid||day(previous.at)!==day(now)){
+      const roster=adults.map(person=>[person.id,Math.min(7203,person.xp)]);
+      return {baseline:{vaultNo,at:now,latest:now,roster},summary:null,
+        text:`今日练级实测：北京时间 ${time(now)}，以 ${roster.length} 名成人为起点，下一轮对比。${total}`};
+    }
+    const start=new Map(previous.roster),summary={from:previous.at,at:now,initial:start.size,current:adults.length,
+      compared:0,leveled:0,levels:0,finishers:0,xp:0};
+    let learners=0,growing=0;
+    for(const person of adults){
+      const xp=start.get(person.id);
+      if(xp===undefined||person.xp<xp)continue;
+      summary.compared++;
+      if(xp<7203){learners++;if(person.xp>xp)growing++;}
+      summary.xp+=Math.min(7203,person.xp)-xp;
+      const current=shelterResidentLevel(person),gain=current-shelterResidentLevel({xp});
+      if(gain>0){summary.leveled++;summary.levels+=gain;if(current===50)summary.finishers++;}
+    }
+    const hours=(now-previous.at)/3600000;
+    if(hours>=1&&learners)summary.pace={learners,growing,perHour:Number((summary.xp/hours).toFixed(2))};
+    summary.xp=Number(summary.xp.toFixed(2));
+    const text=`今日练级实测（北京时间 ${time(previous.at)} → ${time(now)}）：同批 ${summary.compared} 人，${summary.leveled} 人升级，共升 ${summary.levels} 级，`+
+      `新增 ${summary.finishers} 人满级，有效经验 +${summary.xp}（含各来源，计至 50 级）。${total}`+
+      (summary.pace?`首检未满级的同批成人中 ${growing}/${learners} 人经验增长，合计平均 ${summary.pace.perHour} 点/小时。`:'')+
+      (summary.compared<Math.max(start.size,adults.length)?`首检 ${start.size} 人，当前 ${adults.length} 人；只比较两次都在且经验未回退的成人。`:'');
+    return {baseline:{...previous,latest:now},summary,text};
   }
   function shelterExploreGrowth(m,p,trip,combat,record={}) {
     const level=shelterResidentLevel(p),bonus=m.state.items.find(item=>item.id===p.outfitId)?.bonus?.int??0;
@@ -6811,30 +9919,40 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const intelligence=Math.min(17,p.stats.int+bonus),end=m.now+trip.hours*3600000;
     // Native events occur every twenty minutes. This is a surviving-trip estimate,
     // not a fabricated death probability; include return time and event boundaries.
-    let xp=0;
+    let hundredths=0;
     for(let at=m.now+1200000;at<=end;at+=1200000){
       const multiplier=Math.min(150,Math.max(100,...(m.view.env?.events||[]).filter(e=>
         e.kind==='xp'&&e.startsAt<=at&&at<e.endsAt&&Number.isFinite(e.percent)).map(e=>e.percent)))/100;
-      xp+=Math.round((1+trip.tier)*(1+.05*intelligence)*multiplier*100)/100;
+      hundredths+=Math.round((1+trip.tier)*(1+.05*intelligence)*multiplier*100);
     }
-    xp=Math.min(Math.max(0,7203-p.xp),xp);
+    const xp=Math.min(Math.max(0,7203-p.xp),hundredths/100);
     const visits=(record.levelingVisits||[]).filter(v=>v.id===p.id&&v.at<=m.now&&m.now-v.at<86400000);
-    return {id:p.id,level,combat,intelligence,xp,rate:xp/trip.cycleHours,
-      visits:visits.reduce((n,v)=>n+v.count,0),lastAt:Math.max(0,...visits.map(v=>v.at))};
+    const lastAt=Math.max(0,...visits.map(v=>v.at));
+    return {id:p.id,level,combat,intelligence,xp,rate:xp/trip.cycleHours,reachesMax:level<50&&p.xp+xp>=7203,
+      visits:visits.reduce((n,v)=>n+v.count,0),lastAt,waitCycles:visits.length?Math.floor((m.now-lastAt)/(trip.cycleHours*3600000)):null};
   }
   function shelterRankExplorers(m,people,trip,combat,record={},growth=false,loss=()=>0) {
-    const rows=people.map(p=>({p,combat:combat(p),growth:shelterExploreGrowth(m,p,trip,combat(p),record)}));
-    const strongest=Math.max(0,...rows.map(r=>r.combat));
+    const rows=people.map(person=>{
+      const strength=combat(person);
+      return {p:person,combat:strength,growth:shelterExploreGrowth(m,person,trip,strength,record)};
+    });
+    const strongest=Math.max(0,...rows.map(row=>row.combat));
     // Keep the existing strongest-first fallback. A 90% relative combat floor
     // only bounds the trade-off; it does not claim to establish survival odds.
-    const eligible=rows.filter(r=>r.combat>=strongest*.9&&r.growth?.level<50&&r.growth.rate>0);
-    const bestRate=Math.max(0,...eligible.map(r=>r.growth.rate));
-    const trainable=new Set(growth?eligible.filter(r=>r.growth.rate>=bestRate*.9).map(r=>r.p.id):[]);
+    const combatFloor=strongest*.9;
+    for(const row of rows){
+      row.combatFloor=combatFloor;
+      row.leveling=growth&&row.combat>=combatFloor&&row.growth?.level<50&&row.growth.rate>0;
+    }
+    const bestRate=Math.max(0,...rows.filter(row=>row.leveling&&!row.growth.reachesMax).map(row=>row.growth.rate));
+    const rotationRank=estimate=>estimate.rate<bestRate*.9?-1:estimate.waitCycles??Number.MAX_SAFE_INTEGER;
+    const compareGrowth=(left,right)=>Number(right.reachesMax)-Number(left.reachesMax)||
+      (left.reachesMax?0:rotationRank(right)-rotationRank(left))||right.rate-left.rate||left.lastAt-right.lastAt||
+      Number(left.level>=30)-Number(right.level>=30);
     const luck=p=>Math.min(17,(p.stats.lck||0)+(m.state.items.find(i=>i.id===p.outfitId)?.bonus?.lck||0));
-    return rows.sort((a,b)=>Number(trainable.has(b.p.id))-Number(trainable.has(a.p.id))||
-      (trainable.has(a.p.id)&&trainable.has(b.p.id)?a.growth.lastAt-b.growth.lastAt||
-        b.growth.rate-a.growth.rate||Number(a.growth.level>=30)-Number(b.growth.level>=30):0)||
-      b.combat-a.combat||luck(b.p)-luck(a.p)||loss(a.p)-loss(b.p)||a.p.id-b.p.id).map(r=>({...r,leveling:trainable.has(r.p.id),combatFloor:strongest*.9}));
+    return rows.sort((left,right)=>Number(right.leveling)-Number(left.leveling)||
+      (left.leveling?compareGrowth(left.growth,right.growth):0)||right.combat-left.combat||
+      luck(right.p)-luck(left.p)||loss(left.p)-loss(right.p)||left.p.id-right.p.id);
   }
   function shelterDismissalXpChoice(m,held=[],preferred=[]) {
     const s=m.state,pool=s.dismissalXp;
@@ -6855,29 +9973,173 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       from:best.p.roomId,xp:best.p.xp,level:best.level,nextLevel:best.next,
       reason:`将现有遣散经验 ${best.amount} 点分给 #${best.p.id} ${best.p.name}，预计 ${best.level}→${best.next} 级；不消耗废料`};
   }
-  function shelterProductionLeveling(m,pool) {
-    const s=m.state,groups=s.rooms.filter(r=>['power','diner','water','scrap'].includes(r.type)&&r.builtAt<=m.now&&
-      r.upgradeAt===null&&!r.incident&&!r.unpowered).map(r=>{
-      const row=m.rooms.find(row=>row.id===r.id),occupants=s.residents.filter(p=>p.deadAt===null&&p.adultAt<=m.now&&p.roomId===r.id);
-      const workers=occupants.filter(p=>p.away===null).slice(0,r.width*2);
-      return {r,row,workers,seats:r.width*2-occupants.length-(m.trainingDestinations||[]).filter(d=>d.room===r.id&&!occupants.some(p=>p.id===d.id)).length};
+  function shelterBatchPriority(model,ready,collection,reserve) {
+    if(collection.truncated||ready.length<2)return null;
+    const available=new Set(collection.rooms.filter(row=>row.reason==='ready').map(row=>row.id));
+    const first=ready.find(row=>available.has(row.id));
+    if(!first||!['scrap','food','water','power'].includes(first.resource))return null;
+    const ids=new Set(ready.filter(row=>row.resource===first.resource&&available.has(row.id)).map(row=>row.id));
+    const rows=collection.rooms.filter(row=>ids.has(row.id));
+    if(rows.length<2||rows.length!==ids.size)return null;
+    const space=rows[0].freeCapacity-(reserve?.[first.resource]||0);
+    if(!(space>0)||rows.reduce((sum,row)=>sum+row.projectedAmount,0)<=space)return null;
+    const rooms=new Map(model.state.rooms.map(room=>[room.id,room])),workers=new Map();
+    for(const person of model.state.residents){
+      if(!ids.has(person.roomId)||person.deadAt!==null||person.away!==null||person.adultAt>model.now)continue;
+      if(!workers.has(person.roomId))workers.set(person.roomId,[]);
+      workers.get(person.roomId).push(person);
+    }
+    const scores=new Map([[0,{xp:0,finishers:0,count:0,first:null}]]);
+    let maximum=0;
+    for(const row of rows){
+      const room=rooms.get(row.id),amount=row.projectedAmount,units=Math.round(amount*2),batches=Math.round(amount/row.batch);
+      if(!room||!['power','diner','water','scrap'].includes(room.type)||room.incident||room.unpowered||room.sleeping||room.damaged||
+        room.builtAt>model.now||room.upgradeAt!==null||room.upgradeQueuedAt!=null||row.automatic||row.projectionUncertain||
+        !(amount>0&&amount<=space&&room.stored>=amount&&batches>0)||!Number.isSafeInteger(units)||
+        Math.abs(units/2-amount)>1e-9||Math.abs(batches*row.batch-amount)>1e-9)return null;
+      let xp=0,finishers=0;
+      for(const person of (workers.get(row.id)||[]).slice(0,room.width*2)){
+        if(!Number.isFinite(person.xp)||person.xp<0||person.xp>=7203)continue;
+        const gap=7203-person.xp;
+        xp+=Math.min(gap,2*batches);
+        if(gap<=2*batches)finishers++;
+      }
+      for(const [used,previous] of [...scores]){
+        const total=used+units;
+        if(total/2>space)continue;
+        const old=scores.get(total),next={xp:previous.xp+xp,finishers:previous.finishers+finishers,
+          count:previous.count+1,first:previous.first??row.id};
+        if(old&&(old.finishers>next.finishers||old.finishers===next.finishers&&
+          (old.xp>next.xp||old.xp===next.xp&&old.count<=next.count)))continue;
+        scores.set(total,next);maximum=Math.max(maximum,total);
+      }
+      if(scores.size>4096)return null;
+    }
+    return maximum?{...scores.get(maximum),amount:maximum/2,resource:first.resource}:null;
+  }
+  function shelterBatchLearning(model,reserve=null) {
+    const {state,now}=model,hours=6,groups=new Map(),needed={},uncertain=new Set(),occupants=new Map();
+    const rooms=new Map(state.rooms.map(room=>[room.id,room]));
+    for(const person of state.residents)if(person.deadAt===null&&person.roomId!==null){
+      if(!occupants.has(person.roomId))occupants.set(person.roomId,[]);
+      occupants.get(person.roomId).push(person);
+    }
+    const batches=(row,rate)=>Math.floor((row.stored+hours*rate)/row.batch+1e-9);
+    const forecast=(row,workers,rate)=>{
+      const count=batches(row,rate),learners=workers.filter(person=>person.xp<7203);
+      let xp=0,finishers=0;
+      for(const person of learners){
+        const gap=Math.max(0,7203-person.xp-hours);
+        xp+=Math.min(count*2,gap);
+        if(gap>0&&count*2>=gap)finishers++;
+      }
+      return {xp,finishers,amount:count*row.batch,learners:learners.length,steady:2*rate/row.batch*learners.length};
+    };
+    for(const row of model.rooms){
+      const key=row.resource,room=rooms.get(row.id);
+      if(!['power','water','food','scrap'].includes(key)||!(row.batch>0))continue;
+      if(row.projectionUncertain)uncertain.add(key);
+      needed[key]=(needed[key]||0)+row.autoCollected+batches(row,row.rate)*row.batch;
+      if(!['power','water','diner','scrap'].includes(room.type)||room.builtAt>now||room.sleeping||room.damaged||room.unpowered||room.incident||
+        room.upgradeAt!==null||room.upgradeQueuedAt!=null||room.craft)continue;
+      const present=occupants.get(row.id)||[],workers=present.filter(person=>person.away===null&&person.adultAt<=now).slice(0,room.width*2);
+      if(!workers.length)continue;
+      const reserved=(model.trainingDestinations||[]).filter(destination=>destination.room===row.id&&!present.some(person=>person.id===destination.id));
+      groups.set(row.id,{room,row,workers,seats:room.width*2-present.length-reserved.length,...forecast(row,workers,row.rate)});
+    }
+    const summary={hours,learners:0,xp:0,finishers:0,blocked:[]},free={};
+    for(const key of Object.keys(needed)){
+      free[key]=model.caps[key]-state.resources[key]-(reserve?.[key]||0)-needed[key];
+      if(uncertain.has(key)||free[key]<-1e-9)summary.blocked.push({key,missing:uncertain.has(key)?null:Math.ceil(-free[key])});
+    }
+    for(const group of groups.values()){
+      summary.learners+=group.learners;
+      if(!uncertain.has(group.row.resource)&&free[group.row.resource]>=-1e-9){
+        summary.xp+=group.xp;summary.finishers+=group.finishers;
+      }
+    }
+    return {groups,forecast,free,uncertain,summary};
+  }
+  function shelterBatchLearningText(model,reserve) {
+    const {groups,summary:{hours,learners,xp,finishers,blocked}}=shelterBatchLearning(model,reserve);
+    const potential=new Map(blocked.filter(row=>row.missing!==null).map(row=>[row.key,{...row,xp:0,finishers:0}]));
+    const closest=[];
+    let maxed=0,duty=0,first=null;
+    for(const group of groups.values()){
+      const {row,room}=group;
+      const eligible=group.finishers>0&&!blocked.some(item=>item.key===row.resource);
+      for(const person of group.workers){
+        if(person.xp>=7203)maxed++;
+        else{
+          const gap=7203-person.xp;
+          if(gap<=hours)duty++;
+          closest.push({id:person.id,gap,group});
+          if(!eligible||gap<=hours||gap>hours+2*Math.round(group.amount/row.batch))continue;
+          for(let tick=row.automatic?1:0;tick<=hours*6;tick++){
+            const at=tick?row.nextTickAt+(tick-1)*600000:model.now;
+            if(!Number.isSafeInteger(at)||at<model.now||at>model.now+hours*3600000||first&&at>first.at)break;
+            const stored=tick?row.stored+row.rate*tick/6:Math.min(room.stored,row.stored);
+            const batches=Math.floor(stored/row.batch+1e-9);
+            if(tick/6+2*batches<gap)continue;
+            if(!first||at<first.at||person.id<first.id)first={at,id:person.id,row,batches};
+            break;
+          }
+        }
+      }
+      const item=potential.get(group.row.resource);
+      if(item){item.xp+=group.xp;item.finishers+=group.finishers;}
+    }
+    const priority=[...potential.values()].filter(row=>row.xp>0).sort((left,right)=>
+      right.finishers-left.finishers||right.xp-left.xp||left.missing-right.missing)[0];
+    const gaps=blocked.map(({key,missing})=>shelterResources[key]+(missing===null?' 待核对':` 差 ${missing}`));
+    let milestone='';
+    if(first&&first.at<8640000000000000-28800000){
+      const stamp=new Date(first.at+28800000).toISOString().slice(5,16).replace('T',' ');
+      const when=first.at===model.now?'当前存量已够，待收取核对':`预计北京时间 ${stamp}`;
+      milestone=`\n收取冲满级（仅比较可计入且只值班不够的岗位）：最快 #${first.id}，${shelterResources[first.row.resource]}房 #${first.row.id}，`+
+        `${when}，按累计${first.row.automatic?'机器人代收':'收取'} ${first.batches} 批估算。`;
+    }
+    const shortlist=closest.sort((left,right)=>left.gap-right.gap||left.id-right.id).slice(0,3).map(({id,gap,group})=>{
+      const {row}=group,required=Math.max(0,Math.ceil((gap-hours)/2)),projected=Math.round(group.amount/row.batch);
+      const prefix=`#${id} ${shelterResources[row.resource]}房 #${row.id}，差 ${Math.ceil(gap)} 点`;
+      if(!required)return `${prefix}，预计只值班即可满级`;
+      const block=blocked.find(item=>item.key===row.resource);
+      const estimate=block?(block.missing===null?'产量待核对':'仓容不足，收取批数未计入'):
+        `预计 ${projected} 批，${projected>=required?'可满级':`仍差 ${Math.ceil(gap-hours-projected*2)} 点`}`;
+      return `${prefix}，值班外还需 ${required} 批；${estimate}`;
     });
-    const experience=(g,workers)=>g.row.batch>0?2*workers.reduce((n,p)=>n+shelterWorkerRate(s,m.now,m.view.env,p,g.r),0)/g.row.batch*
-      workers.filter(p=>shelterResidentLevel(p)<50).length:0;
+    return `基础生产练级：未满级在岗 ${learners} 人，按当前产速、及时收取整批，未来 ${hours} 小时预计合计 ${Number(xp.toFixed(2))} 收取经验。`+
+      `在岗已满级 ${maxed} 人，只值班预计再满级 ${duty} 人。比只值班预计多 ${finishers} 人达到 50 级。`+
+      `经验不含值班和经验加成，不预支未来消耗腾出的空间。`+(gaps.length?`未计入：${gaps.join('、')}。`:'')+
+      (priority?`\n练级优先核对${shelterResources[priority.key]}：若能腾出 ${priority.missing} 容量并收齐整批，`+
+        `可计入约 ${Number(priority.xp.toFixed(2))} 点收取经验${priority.finishers?`，预计比只值班多 ${priority.finishers} 人满级`:''}。`:'')+
+      milestone+(shortlist.length?`\n在岗最接近满级（按 ${hours} 小时估算，同房共享批次）：\n${shortlist.join('\n')}`:'');
+  }
+  function shelterProductionLeveling(model,pool,reserve=null) {
+    if(!pool.length)return null;
+    const {state,now}=model,climate=model.worldPreview?shelterClimate(state,now):null;
+    const {groups,forecast,free,uncertain,summary:{hours}}=shelterBatchLearning(model,reserve);
     let best=null;
-    for(const p of pool){
-      if(p.locked)continue;
-      const from=groups.find(g=>g.r.id===p.roomId&&g.workers.some(w=>w.id===p.id));
-      if(!from||from.row.stored>=from.row.batch)continue;
-      for(const to of groups){
-        if(to===from||to.r.type!==from.r.type||to.r.level!==from.r.level||to.seats<=0||!to.workers.length)continue;
-        const resource=to.row.resource;
-        if(s.resources[resource]>=.9*m.caps[resource])continue;
-        const gain=experience(from,from.workers.filter(w=>w.id!==p.id))+experience(to,[...to.workers,p])-
-          experience(from,from.workers)-experience(to,to.workers);
-        if(gain<.25||best&&gain<=best.experienceGain)continue;
-        best={id:p.id,name:p.name,from:p.roomId,room:to.r.id,experienceGain:gain,
-          reason:`集中同类同级生产岗位，保持产量，按当前产速和可收取条件预计全房合计多 ${gain.toFixed(2)} 经验/小时`};
+    for(const person of pool){
+      const from=groups.get(person.roomId);
+      if(person.locked||!from||!from.workers.some(worker=>worker.id===person.id)||from.row.stored>=from.row.batch||
+        from.workers.length===1&&from.row.stored>1e-9)continue;
+      const key=from.row.resource;
+      if(uncertain.has(key)||free[key]<-1e-9||state.resources[key]>=.9*model.caps[key])continue;
+      const rate=shelterWorkerRate(state,now,model.view.env,person,from.room,climate);
+      const left=forecast(from.row,from.workers.filter(worker=>worker.id!==person.id),Math.max(0,from.row.rate-rate));
+      for(const to of groups.values()){
+        if(to===from||to.room.type!==from.room.type||to.room.level!==from.room.level||to.seats<=0||to.row.stored>=to.row.batch)continue;
+        const nextRate=shelterWorkerRate(state,now,model.view.env,person,to.room,climate);
+        if(nextRate<rate)continue;
+        const right=forecast(to.row,[...to.workers,person],to.row.rate+nextRate);
+        if(left.amount+right.amount-from.amount-to.amount>free[key]+1e-9||left.steady+right.steady-from.steady-to.steady<.25)continue;
+        const extra=left.xp+right.xp-from.xp-to.xp,gain=extra/hours;
+        const finishers=left.finishers+right.finishers-from.finishers-to.finishers;
+        if(gain<.25||finishers<0||best&&(finishers<best.finishers||finishers===best.finishers&&gain<=best.experienceGain))continue;
+        best={id:person.id,name:person.name,from:person.roomId,room:to.room.id,experienceGain:gain,finishers,
+          reason:`集中同类同级生产岗位，保持产量，按当前产速收取整批，${hours} 小时预计两房合计多 ${Number(extra.toFixed(2))} 经验（${gain.toFixed(2)} 经验/小时）`+
+            (finishers?`，多 ${finishers} 人达到 50 级`:'')};
       }
     }
     return best;
@@ -6901,6 +10163,19 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       .sort((a,b)=>a.stats-b.stats||a.lostScrap-b.lostScrap||b.points-a.points||a.id-b.id).slice(0,3);
     return {automatic:false,productionPerk:perk,nextCost:perk+1,points:Number.isSafeInteger(points)?points:null,candidates};
   }
+  function shelterSodaPermille(drops,tier,minutes) {
+    const rules=drops?.rules;
+    if(!rules||!['minExpeditionMinutes','baseChancePermille','perTenFloorsPermille','maxChancePermille'].every(key=>
+      Number.isSafeInteger(rules[key])&&rules[key]>=0&&rules[key]<=1440)||rules.maxChancePermille>1000||
+      rules.minExpeditionMinutes!==drops.minMinutes||!Number.isFinite(rules.multiplier)||rules.multiplier<0||rules.multiplier>100||
+      !Number.isSafeInteger(tier)||tier<0||tier>100||!Number.isFinite(minutes))return null;
+    if(minutes<rules.minExpeditionMinutes)return 0;
+    const steps=Math.floor((minutes-rules.minExpeditionMinutes)/120);
+    const tenths=(rules.baseChancePermille+tier*rules.perTenFloorsPermille)*4+220*steps;
+    const scale=1000000,multiplier=Math.round(rules.multiplier*scale);
+    if(multiplier/scale!==rules.multiplier)return null;
+    return Math.min(rules.maxChancePermille,Math.floor(tenths*multiplier/(10*scale)));
+  }
   function shelterExploreEfficiency(m,cfg) {
     const drops=m.view.drops;
     if(drops?.enabled!==true||!Number.isFinite(drops.minMinutes)||drops.minMinutes<0||
@@ -6910,7 +10185,119 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const hours=cfg.sodaEfficiency?Math.max(.5,drops.minMinutes/60):Math.max(cfg.hours,drops.minMinutes/60);
     if(!Number.isFinite(hours)||hours>24)return null;
     const unlocked=Math.floor(m.state.depth/10),tier=Math.min(unlocked,cfg.tier||unlocked);
-    return {hours,tier,probability:drops.tierPermille[Math.min(tier,drops.tierPermille.length-1)]/1000,cycleHours:hours*1.5};
+    const permille=shelterSodaPermille(drops,tier,hours*60)??drops.tierPermille[Math.min(tier,drops.tierPermille.length-1)];
+    return {hours,tier,probability:permille/1000,cycleHours:hours*1.5};
+  }
+  function shelterScoutKey(row) {
+    return `${row.vaultNo}:${row.explorerId}:${row.residentId}:${row.startedAt}`;
+  }
+  function validShelterScoutHistory(rows) {
+    return Array.isArray(rows)&&rows.length<=360&&rows.every(row=>objectState(row)&&
+      ['vaultNo','explorerId','residentId'].every(key=>Number.isSafeInteger(row[key])&&row[key]>0)&&
+      Number.isSafeInteger(row.tier)&&row.tier>=0&&row.tier<=100&&Number.isFinite(row.startedAt)&&row.startedAt>=0&&
+      Number.isFinite(row.at)&&row.at>=row.startedAt&&['down','hurt','safe'].includes(row.outcome)&&
+      (row.drop==null||row.drop===0||row.drop===1)&&Number.isInteger(row.minutes)&&row.minutes>=0&&row.minutes<=1440)&&
+      new Set(rows.map(shelterScoutKey)).size===rows.length;
+  }
+  function shelterScoutSample(m,entry,record,returning=false) {
+    if(entry?.abyss!==false||entry.commission||entry.rushed||!Number.isFinite(entry.startedAt)||entry.startedAt>m.now||
+      !record.campaign?.trips.some(trip=>trip.id===entry.id&&trip.resident===entry.residentId&&trip.startedAt===entry.startedAt&&
+        trip.vaultNo===m.view.vaultNo&&trip.tier===entry.tier&&trip.source===undefined))return null;
+    const person=m.state.residents.find(row=>row.id===entry.residentId),hp=person&&shelterHealth(person);
+    const end=entry.recalledAt??m.now;
+    if(!person||!Number.isFinite(end)||end<entry.startedAt||end>m.now)return null;
+    const down=Number.isFinite(person.deadAt)&&person.deadAt>=entry.startedAt&&person.deadAt<=m.now;
+    if(!down&&(!hp||person.deadAt!==null||person.away?.kind!=='explore'))return null;
+    const outcome=down?'down':hp.hp<.6*hp.max?'hurt':'safe';
+    if(!returning&&outcome==='safe')return null;
+    const minutes=Math.min(1440,Math.floor((end-entry.startedAt)/60000));
+    const quota=shelterSodaQuota(m,record.sodaReceipts);
+    const comparable=returning&&Number.isFinite(entry.recalledAt)&&m.view.drops?.minMinutes===120&&m.view.drops.enabled&&
+      !quota.blocked&&!quota.full&&minutes>=120&&minutes<240;
+    return {vaultNo:m.view.vaultNo,explorerId:entry.id,residentId:person.id,startedAt:entry.startedAt,tier:entry.tier,
+      at:m.now,minutes,outcome,comparable};
+  }
+  function shelterScoutLedger(rows=[],sample,receipt=null) {
+    if(!sample)return rows;
+    const key=shelterScoutKey(sample),previous=rows.find(row=>shelterScoutKey(row)===key);
+    if(previous&&(!receipt&&!(sample.outcome==='down'&&previous.outcome==='hurt')||previous.drop!=null))return rows;
+    const {comparable,...row}=sample;
+    if(previous&&previous.outcome!=='safe'&&row.outcome!=='down')row.outcome=previous.outcome;
+    if(comparable&&receipt&&receipt.vaultNo===row.vaultNo&&receipt.explorerId===row.explorerId&&receipt.residentId===row.residentId&&
+      receipt.at>=row.at&&shelterSodaDay(receipt.at)===shelterSodaDay(row.at)&&[0,1].includes(receipt.amount))row.drop=receipt.amount;
+    const next=[...rows.filter(item=>shelterScoutKey(item)!==key&&row.at-item.at<7*86400000),row].slice(-360);
+    return validShelterScoutHistory(next)?next:rows;
+  }
+  function shelterScoutRegion(m,rows=[],cap) {
+    const recent=rows.filter(row=>row.vaultNo===m.view.vaultNo&&row.at<=m.now&&m.now-row.at<7*86400000).sort((left,right)=>right.at-left.at);
+    const zone=tier=>recent.filter(row=>row.tier===tier);
+    const risk=tier=>{
+      const batch=zone(tier).filter(row=>m.now-row.at<48*3600000).slice(0,8);
+      const injuries=batch.filter(row=>row.outcome!=='safe');
+      if(!injuries.length||injuries.length<2&&!injuries.some(row=>row.outcome==='down'))return false;
+      const recovery=recent.filter(row=>row.at>injuries[0].at&&row.tier<=tier).slice(0,6);
+      return recovery.length<6||recovery.some(row=>row.outcome!=='safe'||row.minutes<120);
+    };
+    let tier=cap;
+    while(tier>0&&risk(tier))tier--;
+    if(tier<cap||risk(tier))return {tier,danger:true,reason:`近期倒下或多次低血，${tier<cap?'从区域'+cap+'降档':'已在最低区'}，暂不延长行程`};
+    const comparable=level=>zone(level).filter(row=>row.drop!=null).slice(0,48);
+    const current=comparable(tier),lower=comparable(tier-1);
+    const interval=samples=>{
+      const count=samples.length,rate=samples.reduce((total,row)=>total+row.drop,0)/count;
+      const spread=2*Math.sqrt(count*rate*(1-rate)+1);
+      return [(rate*count+2-spread)/(count+4),(rate*count+2+spread)/(count+4)];
+    };
+    if(tier>0&&!risk(tier-1)&&current.length>=24&&lower.length>=24&&m.now-current[0].at<12*3600000&&
+      interval(lower)[0]>interval(current)[1])return {tier:tier-1,reason:`相邻浅区可比掉落明显较高（${lower.length} 对 ${current.length} 次），短期降一档`};
+    return {tier,reason:`可比回执 ${current.length} 次，未达到降档条件`};
+  }
+  function shelterWorldExpedition(m,cfg,record) {
+    const plan=shelterExploreEfficiency(m,cfg);
+    if(!plan||!cfg.sodaEfficiency||!plan.probability)return plan;
+    const drops=m.view.drops,quota=shelterSodaQuota(m,record.sodaReceipts),notes=[];
+    const selected=cfg.sodaAdaptive||cfg.sodaOvernight?shelterScoutRegion(m,record.scoutHistory,plan.tier):null;
+    if(cfg.sodaAdaptive){
+      if(selected.tier!==plan.tier){
+        plan.adaptiveCap=plan.tier;plan.tier=selected.tier;
+        plan.probability=(shelterSodaPermille(drops,plan.tier,plan.hours*60)??drops.tierPermille[Math.min(plan.tier,drops.tierPermille.length-1)])/1000;
+      }
+      notes.push(`区域${plan.tier}：${selected.reason}`);
+    }
+    if(cfg.sodaOvernight&&quota.full&&!quota.blocked&&drops.minMinutes===120&&cfg.stimpaks>0&&!selected.danger&&plan.probability>0){
+      const midnight=(shelterSodaDay(m.now)+1)*86400000-8*3600000;
+      const budget=midnight-m.now-5*60000;
+      const maxHours=Math.min(16,2*Math.floor(budget/(3*3600000)));
+      if(maxHours>=2){
+        plan.claimAt=midnight;
+        for(let hours=2;hours<=maxHours;hours+=2){
+          plan.hours=hours;
+          const chance=shelterSodaPermille(drops,plan.tier,hours*60);
+          if(chance!==null&&chance>=drops.rules.maxChancePermille)break;
+        }
+        plan.cycleHours=plan.hours*1.5;
+        notes.push('达额跨日，正常归队且健康时等次日北京时间零点领取');
+      }
+    }
+    const chance=shelterSodaPermille(drops,plan.tier,plan.hours*60);
+    if(chance!==null){plan.probability=chance/1000;notes.push(`有额度时预计单次 ${chance/10}%`);}
+    plan.detail=notes.join('；');
+    return plan;
+  }
+  function validShelterOvernight(start,hours,claimAt) {
+    return Number.isFinite(start)&&Number.isInteger(hours)&&hours>=2&&hours<=16&&hours%2===0&&
+      claimAt===(shelterSodaDay(start)+1)*86400000-8*3600000&&start+hours*5400000<=claimAt;
+  }
+  function shelterOvernightWait(m,entry,trips=[],cfg,quota) {
+    if(!cfg?.explore||!cfg.sodaEfficiency||!cfg.sodaOvernight||!quota?.full||quota.blocked||m.view.drops?.enabled!==true||
+      entry?.abyss!==false||entry.commission||entry.rushed||!Number.isFinite(entry.returnAt)||entry.returnAt>m.now||
+      !Number.isFinite(entry.recalledAt)||entry.recalledAt>entry.returnAt)return null;
+    const trip=trips.find(row=>row.id===entry.id&&row.resident===entry.residentId&&row.vaultNo===m.view.vaultNo&&
+      row.startedAt===entry.startedAt&&row.tier===entry.tier&&row.recalledAt===entry.recalledAt);
+    if(!trip||!validShelterOvernight(trip.startedAt,trip.hours,trip.claimAt)||m.now>=trip.claimAt||
+      entry.recalledAt<trip.startedAt+trip.hours*3600000)return null;
+    const person=m.state.residents.find(row=>row.id===entry.residentId),health=person&&shelterHealth(person);
+    return health&&person.deadAt===null&&health.hp>=.9*health.max?trip.claimAt:null;
   }
   function shelterTripEvidence(m,e,events) {
     if(e.abyss!==false||!Number.isFinite(e.startedAt)||e.startedAt>m.now||m.now-e.startedAt>7*86400000)return null;
@@ -6932,7 +10319,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const network=events.filter(x=>x.type==='request-result'&&x.pageId===event.pageId&&x.data?.path==='/api/shelter/action'&&
       Math.abs(x.data.startedAt-submitted[0].at)<=100&&x.data.status>=200&&x.data.status<300&&x.data.outcome==='ok'&&!x.data.redirected);
     if(network.length!==1)return null;
-    return {id:e.id,resident:e.residentId,at:d.at,hours,startedAt:e.startedAt,vaultNo:m.view.vaultNo};
+    return {id:e.id,resident:e.residentId,at:d.at,hours,startedAt:e.startedAt,vaultNo:m.view.vaultNo,
+      ...(d.trip?.vaultNo===m.view.vaultNo&&d.trip.tier===e.tier&&validShelterOvernight(e.startedAt,hours,d.trip.claimAt)?{tier:e.tier,claimAt:d.trip.claimAt}:{})};
   }
   function shelterExistingTrip(m,e,hours) {
     const p=m.state.residents.find(p=>p.id===e.residentId),positive=n=>Number.isSafeInteger(n)&&n>0;
@@ -6952,7 +10340,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const trip=shelterExistingTrip(m,e,previous?Math.min(previous.hours,plan.hours):plan.hours);
     return trip?{...trip,at:previous?.at??trip.at,durationPolicy:1}:null;
   }
-  function shelterDefenseEnabled(cfg) { return cfg.defense??['explore','quests','training','medical','radio','combatGear'].some(k=>cfg[k]); }
+  function shelterDefenseEnabled(cfg,model) {
+    return cfg.defense??(!model?.worldPreview&&['explore','quests','training','medical','radio','combatGear'].some(k=>cfg[k]));
+  }
   function shelterLocalIncident(room) { return ['fire','rats','leak','beast'].includes(room.incident?.kind); }
   function shelterDefensePower(s,p) {
     if(shelterCombat(s,p)===null)return null;
@@ -7060,11 +10450,16 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       recovery:{original:entry.from,destination:best.room,trainingFinished:Boolean(trainingFinished),
         demand,productionBefore:{...m.production},productionAfter:best.production}};
   }
+  function shelterRescueManualRisk(m,room,record) {
+    const manual=record?.defenseManual;
+    return Boolean(manual?.length&&m.state.residents.some(person=>manual.includes(person.id)&&person.roomId!==room&&
+      person.deadAt===null&&person.away===null&&person.adultAt<=m.now&&person.hp>0));
+  }
   function shelterDefensePlan(m,cfg,record={}) {
     const s=m.state,now=m.now,actions=[],notes=[],settled=[],reserved=new Set(),journal=record.defense||[];
     const assignmentHeld=new Set(shelterOperationHeld(record,s));
     const raids=s.rooms.filter(r=>r.incident?.kind==='raiders'),local=s.rooms.filter(shelterLocalIncident),active=raids.length>0||local.length>0;
-    const enabled=shelterDefenseEnabled(cfg),name=p=>String(p.name).normalize('NFKC').replace(/\s+/g,' ').trim();
+    const enabled=shelterDefenseEnabled(cfg,m),name=p=>String(p.name).normalize('NFKC').replace(/\s+/g,' ').trim();
     if(!enabled)return {active,busy:false,actions,notes,settled,reserved:journal.map(r=>r.id)};
     const home=p=>p.deadAt===null&&p.away===null&&p.adultAt<=now&&Boolean(shelterResidentIdentity(s,p));
     const assign=(p,room,role,from)=>({kind:'assign',id:p.id,name:name(p),room,from:p.roomId,targets:[p.id,room],role,original:from,
@@ -7076,6 +10471,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       for(const room of rooms){
         const present=adults.filter(p=>p.roomId===room.id);
         for(const person of present)reserved.add(person.id);
+        if(shelterRescueManualRisk(m,room.id,record)){
+          notes.push(`房间${room.id}一键救援无法排除人工调走的居民，暂缓该批次。`);continue;
+        }
         if(!record.pending&&!assignmentHeld.size&&present.length<101&&available&&
             !record.rescueSkipped?.includes(`${room.id}:${room.incident.kind}`))actions.push({kind:'rescue',room:room.id,targets:[room.id],
           incidentKind:room.incident.kind,present:present.length,reason:`房间${room.id}一键救援：在场${present.length}/101，原生每批最多3人`});
@@ -7130,6 +10528,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   function shelterParentCohorts(record) {
     return [...(record?.ready||[]),...(record?.pairs||[])];
   }
+  function shelterFamilyPresent(state,family) {
+    return [family.a,family.b].every(id=>state.residents.some(person=>person.id===id&&person.deadAt===null&&person.away===null));
+  }
   function shelterParentPrepared(m,f) {
     return ['a','b'].every(k=>{const p=m.state.residents.find(p=>p.id===f[k]);
       return p&&['str','per','end','cha','int','agi','lck'].every(stat=>Number.isFinite(p.stats[stat])&&p.stats[stat]>=10);});
@@ -7174,7 +10575,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       return;
     }
     const s=m.state,previous=shelterState.parentPreparation,unrelated=shelterParentKinship(s);
-    if(shelterGrowthNeeds(m).futureMouths>=Math.min(200,shelterPopulationTarget))return;
+    const growth=shelterGrowthNeeds(m),target=Math.min(200,shelterPopulationTarget);
+    if(growth.futureMouths>=target)return;
     const families=shelterState.families||[],ready=[];
     const retained=[...(previous?.pairs||[]),...(previous?.ready||[]).filter(f=>shelterParentPrepared(m,f))].filter(f=>{
       const pair=[f.a,f.b].map(id=>s.residents.find(p=>p.id===id));
@@ -7191,11 +10593,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const unavailable=new Set(s.residents.filter(person=>busy.has(person.id)||person.away!==null||
       s.rooms.some(room=>room.id===person.roomId&&room.incident)).map(person=>person.id));
     const baseLimit=shelterParentPreparationLimit(s),limit=Math.min(12,baseLimit+pairs.filter(pair=>[pair.a,pair.b].every(id=>unavailable.has(id))).length),full=pairs.length>=limit;
-    const readyLimit=Math.min(baseLimit,Math.max(0,Math.min(200,shelterPopulationTarget,m.populationCap)-shelterGrowthNeeds(m).futureMouths));
+    const readyLimit=Math.min(baseLimit,Math.max(1,Math.min(target,m.populationCap)-growth.futureMouths));
     if(full&&ready.length>=readyLimit&&JSON.stringify(previous)===JSON.stringify(snapshot()))return;
     const roles=shelterState.campaign?.roles||[];
     const protectedIds=new Set([...shelterOperationHeld(shelterState.campaign,s),...(shelterState.campaign?.defense||[]).map(r=>r.id),...retained.flatMap(f=>[f.a,f.b])]);
-    for(const f of families)if(shelterParentPrepared(m,f)&&unrelated(...[f.a,f.b].map(id=>s.residents.find(person=>person.id===id)))||
+    for(const f of families)if(!shelterFamilyPresent(s,f)||
+        shelterParentPrepared(m,f)&&unrelated(...[f.a,f.b].map(id=>s.residents.find(person=>person.id===id)))||
         [f.a,f.b].some(id=>{const p=s.residents.find(p=>p.id===id);
       return p&&(p.roomId===f.room||s.rooms.some(r=>r.id===p.roomId&&r.type==='training'));})){
       protectedIds.add(f.a);protectedIds.add(f.b);
@@ -7205,7 +10608,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       for(const id of parents||families.filter(f=>f.room===b.roomId).flatMap(f=>[f.a,f.b]))protectedIds.add(id);
       if(!parents)for(const p of s.residents.filter(p=>p.roomId===b.roomId))protectedIds.add(p.id);}
     const active=r=>r&&r.builtAt<=m.now&&r.upgradeAt===null&&!r.incident&&!r.unpowered;
-    const demand=shelterGrowthNeeds(m).demand,evaluate=shelterProductionEvaluator(m);
+    const demand=growth.demand,evaluate=shelterProductionEvaluator(m);
     const candidates=s.residents.filter(p=>{
       const room=s.rooms.find(r=>r.id===p.roomId),health=shelterHealth(p);
       return !protectedIds.has(p.id)&&p.deadAt===null&&p.away===null&&p.adultAt<=m.now&&
@@ -7619,6 +11022,16 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     return {...continued,purpose:'current'};
   }
+  function shelterRecyclingCovered(m,room,role,destination,timing,until) {
+    const start=Math.max(role.at,role.upgradeUntil||0);
+    if(role.stat!=='end'||role.base>=10||role.at>m.now||until<=start||until-start>((role.base+1)*6+2)*600000||
+        room.type!=='training'||destination?.type!=='scrap'||
+        [room,destination].some(entry=>entry.sleeping||entry.damaged||entry.upgradeQueuedAt!=null))return false;
+    if(timing){
+      if(!timing.missingProgress&&(timing.reason!==null||timing.finishAt>until))return false;
+    }else if(!(room.upgradeAt>m.now&&role.upgradeUntil===room.upgradeAt))return false;
+    return m.rooms.some(row=>row.id===destination.id&&row.workers===destination.width*2&&row.rate>0);
+  }
   function shelterTrainingPurpose(m,p,room) {
     const resource={str:'power',per:'water',end:'scrap',agi:'food',int:'parts'}[room?.trainStat];
     const original=m.state.rooms.find(r=>r.id===p?.roomId),oldResource=shelterRooms[original?.type]?.[1];
@@ -7654,15 +11067,17 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         !Number.isInteger(base)||base<0||base>10)return result;
     if(base===10)return {...result,reason:'attribute-maxed'};
     const incumbent=p.roomId===room.id,progress=shelterTrainingValue(p,stat,incumbent),perk=s.legacy?.perks?.training??0;
-    if(!Number.isFinite(progress)||progress<0||progress>1||!Number.isInteger(perk)||perk<0||perk>10||
+    if(!Number.isInteger(perk)||perk<0||perk>10||
         !Number.isInteger(room.level)||room.level<1||room.level>3)return result;
     if(p.deadAt!==null||p.away!==null||p.adultAt>now)return {...result,reason:'resident-unavailable'};
     const occupants=s.residents.filter(q=>q.deadAt===null&&q.adultAt<=now&&q.roomId===room.id);
     if(incumbent?!occupants.slice(0,room.width*2).some(q=>q.id===p.id):occupants.length>=room.width*2)
       return {...result,reason:'training-capacity'};
+    if(incumbent&&(!Number.isFinite(s.lastSettledAt)||s.lastSettledAt>now))return result;
+    if(incumbent&&progress==null)return {...result,missingProgress:true};
+    if(!Number.isFinite(progress)||progress<0||progress>1)return result;
     // 原生进度每十分钟结算；新入室多留一轮调岗/结算余量，既有进度按最近结算时点推进。
     const ticks=Math.ceil(Math.max(0,1-progress)*(base+1)/(room.level*(1+.05*perk))*6-1e-9);
-    if(incumbent&&(!Number.isFinite(s.lastSettledAt)||s.lastSettledAt>now))return result;
     const settled=incumbent?s.lastSettledAt:now;
     const anchor=incumbent?settled+Math.ceil((Math.max(settled,room.builtAt,p.adultAt)-settled)/600000)*600000:now;
     const finishAt=anchor+(ticks+(incumbent?0:1))*600000;
@@ -7831,7 +11246,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       return s.residents.filter(p=>p.deadAt===null&&p.adultAt<=now&&p.roomId===r.id).length<room.width*2;
     }).slice(0,1);
     const roomFeed=r=>Math.max(0,Math.ceil(shortage/r.batch)*r.batch-(r.stored-Math.floor(r.stored/r.batch+1e-9)*r.batch));
-    const feed=shortage>0?6*(feeding.length?feeding.reduce((n,r)=>n+roomFeed(r),0):Math.ceil(shortage/3)*3):0;
+    const feed=shortage>0?(feeding.length?feeding.reduce((n,r)=>n+(r.unitCost??6)*roomFeed(r),0):6*Math.ceil(shortage/3)*3):0;
     const nextTickStock=s.resources.parts+working.reduce((n,r)=>n+Math.floor((r.stored+r.rate/6)/r.batch+1e-9)*r.batch,0);
     return {shortage,working,feeding,roomFeed,feed,nextTickStock};
   }
@@ -7850,6 +11265,42 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const observed=record.exploreSlots,depth=m.state.depth;
     if(observed&&observed.depth===depth&&Number.isSafeInteger(observed.limit)&&observed.limit>0)return observed.limit;
     return Number.isInteger(depth)&&depth>=1?Math.min(6,1+Math.floor(depth/8)):0;
+  }
+  function shelterWorldExplorePlan(model,config,record,target) {
+    const {tier,hours,stimpaks,reserve,sodaEfficiency,guardResidents,guardPowerPercent}=config;
+    const settings={...campaignDefaults,explore:config.explore,tier,hours,stimpaks,reserve,sodaEfficiency,guardResidents,guardPowerPercent,
+      defense:shelterDefenseEnabled(config),runtimeSimple:true,worldExploreOnly:true,worldLeveling:config.worldLeveling===true};
+    const duty=new Set(model.state.rooms.filter(room=>room.sleeping||room.damaged||shelterRooms[room.type]?.[4]).map(room=>room.id));
+    for(const room of model.rooms)if(room.workers===1&&room.resource)duty.add(room.id);
+    const familyReserved=[...(record.familyReserved||[]),...(record.roles||[]).map(role=>role.id),
+      ...shelterParentCohorts(record.parentPreparation).flatMap(pair=>[pair.a,pair.b]),
+      ...model.state.residents.filter(person=>duty.has(person.roomId)).map(person=>person.id)];
+    const disaster=model.view.env?.disaster,demand={...model.demand};
+    settings.worldExpedition=shelterWorldExpedition(model,config,record);
+    const horizon=settings.worldExpedition?.claimAt??model.now+(settings.worldExpedition?.cycleHours??0)*3600000;
+    if(disaster?.prepEndsAt<horizon&&disaster.peakEndsAt>model.now){
+      if(disaster.type==='acid_rain')demand.water*=1.8;
+      if(disaster.type==='deep_freeze')demand.power*=shelterPowerFactor(model.view.env,disaster.prepEndsAt);
+    }
+    const plan=shelterCampaignPlan({...model,demand},settings,{...record,familyReserved},target);
+    const recall=plan.actions.find(action=>action.kind==='explore-recall');
+    const start=!plan.defense?.busy&&plan.actions.find(action=>action.kind==='explore-start');
+    return {choice:recall||start||null,notes:plan.notes};
+  }
+  function shelterWorldTripDelay(model,trips,manage,cfg,quota) {
+    let delay=Infinity;
+    if(!Array.isArray(model.state.explorers))return delay;
+    for(const entry of model.state.explorers){
+      if(entry?.abyss!==false||entry.commission)continue;
+      let at=shelterOvernightWait(model,entry,trips,cfg,quota)??entry.returnAt;
+      if(manage&&entry.recalledAt===null&&at===null&&Number.isFinite(entry.startedAt)){
+        const trip=trips.find(row=>row.id===entry.id&&row.resident===entry.residentId&&
+          (row.startedAt===undefined||row.startedAt===entry.startedAt)&&(row.vaultNo===undefined||row.vaultNo===model.view.vaultNo));
+        if(trip)at=entry.startedAt+trip.hours*3600000;
+      }
+      if(Number.isFinite(at)&&at>model.now)delay=Math.min(delay,at-model.now);
+    }
+    return delay;
   }
   function shelterQuestText(value) {
     return typeof value==='string'?value.normalize('NFKC').replace(/\s+/g,' ').trim():'';
@@ -7945,6 +11396,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       for(const f of record.families||[])if(f.room===b.roomId){protectedIds.add(f.a);protectedIds.add(f.b);}
     }
     for(const id of record.familyReserved||[])protectedIds.add(id);
+    // 锁定后保留原工坊岗位，缺供和备齐材料两条释放路径都要遵守。
+    for(const p of s.residents)if(p.locked&&s.rooms.some(r=>r.id===p.roomId&&r.type==='workshop'))protectedIds.add(p.id);
     const purposeProtectedIds=new Set(protectedIds);
     for(const id of cfg.workshopFamilyReady||[])if(!roles.some(r=>r.id===id&&r.purpose==='parent'))protectedIds.add(id);
     if(daily){
@@ -8126,10 +11579,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     // Current historical training needs its return seat before fast employment
     // can consume it. Trips/healing still leave here without that assessment.
-    if(cfg.maintenanceOnly&&(!historicalTraining.length||actions.length||healing)){
+    const departuresOnly=cfg.maintenanceOnly==='departures';
+    if(cfg.maintenanceOnly&&!departuresOnly&&(!historicalTraining.length||actions.length||healing)){
       result.healing=healing;result.reserved=[...reserved];result.choice=actions[0]||null;return result;
     }
     if(healing)actions.push(healing);
+    const coveredRecyclers=new Set();
     let trainingScrapReserved=0,trainingPartsReserved=0,trainingLaborActive=false;
     const trainingCommitments=(extra={})=>({destinations:result.trainingDestinations,departures:projectedIds(),demand:committedDemand,partsTarget:cfg.partsTarget,
       labor:cfg.optimize===true,laborActive:trainingLaborActive,
@@ -8140,10 +11595,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       trainingScrapReserved+=assessment?.best?.scrapFeed||0;trainingPartsReserved+=assessment?.best?.partsCommitment||0;
       if(assessment?.best?.labor)trainingLaborActive=true;
     };
-    const finishTraining=(p,room,role,assessment)=>{
+    const finishTraining=(p,room,role,assessment,coveredScrap)=>{
       if(!healthy(p)||!trainingSafe([...projectedIds(),p.id]))return false;
       const finish=shelterTrainingFinish(m,p,room,cfg,record,role,assessment);if(!finish)return false;
-      adoptTraining(finish);
+      if(coveredScrap&&finish.purpose==='current'){
+        coveredRecyclers.add(coveredScrap);adoptTraining({...finish,coveredScrap});
+      }else adoptTraining(finish);
       reserve(p);
       if(finish.destination)reserveTraining(p.id,finish.destination,assessment);
       result.events.push(finish.until-now);
@@ -8180,7 +11637,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       actions.push(assign(p,assessment.best?s.rooms.find(r=>r.id===assessment.best.room):null,'training-release',
         `历史训练重新评估：${assessment.reason}，结束当前用途并交回生产与人口调度`));
     }
-    if(cfg.maintenanceOnly){
+    if(cfg.maintenanceOnly&&!departuresOnly){
       for(const role of result.adoptions){
         const p=s.residents.find(p=>p.id===role.id);if(p)reserve(p);
         if(role.destination)reserveTraining(role.id,role.destination);
@@ -8212,6 +11669,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         if(upgrading){
           if(upgrading!==role)adoptTraining(upgrading);
           reserve(p);if(upgrading.destination)reserveTraining(p.id,upgrading.destination);
+          const sourceId=upgrading.purpose==='production'?upgrading.destination:upgrading.coveredScrap;
+          const source=sourceId&&s.rooms.find(room=>room.id===sourceId);
+          if(active(source)&&occupied(source)===source.width*2&&
+              shelterRecyclingCovered(m,r,upgrading,source,null,Math.min(upgrading.until,upgrading.windowEnd??Infinity)))
+            coveredRecyclers.add(source.id);
           result.events.push(r.upgradeAt-now);continue;
         }
         if(role.purpose==='production'){
@@ -8234,8 +11696,19 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
             if(cfg.training&&cfg.development&&(seat||upgradingDestination)&&r?.trainStat===role.stat&&active(r)&&
                 now<role.windowEnd&&assessment.eligible&&finishTraining(p,r,role,assessment))continue;
             if(!seat&&!upgradingDestination&&active(r)&&r.trainStat===role.stat&&p.stats[role.stat]===role.base&&
-                !expired&&now<role.windowEnd&&finishTraining(p,r,{...role,until:Math.min(role.until,role.windowEnd)},
-                  shelterTrainingProgress(m,p,r)))continue;
+                !expired&&now<role.windowEnd){
+              const until=Math.min(role.until,role.windowEnd),timing=shelterTrainingProgress(m,p,r);
+              const covered=active(destination)&&occupied(destination)===destination.width*2&&
+                shelterRecyclingCovered(m,r,role,destination,timing,until);
+              if(finishTraining(p,r,{...role,until},timing,covered?destination.id:undefined))continue;
+              if(covered&&!role.finishCurrent&&cfg.training&&cfg.development&&!record.pending&&healthy(p)&&
+                  trainingSafe([...projectedIds(),p.id])){
+                coveredRecyclers.add(destination.id);
+                reserve(p);result.events.push(until-now);
+                notes.push(`${normalized(p.name)}原回收岗已满员生产，保留当前训练格和原期限，不占用返岗席位。`);
+                continue;
+              }
+            }
             if(completed&&!seat&&active(r)&&finishTraining(p,r,role,null))continue;
             actions.push(assign(p,seat?destination:null,'training-release',completed?'生产训练完成一格，按实际供给与空岗返岗':
               expired?'生产训练到达最晚返岗时间，结束本轮投入并重评':
@@ -8250,11 +11723,18 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         }
         const parent=role.purpose==='parent',preparing=parent&&role.preparation===true;
         const current=role.purpose==='current';
+        const source=current&&role.coveredScrap&&s.rooms.find(room=>room.id===role.coveredScrap);
+        const recycling=active(source)&&source.type==='scrap'&&!source.sleeping&&!source.damaged&&source.upgradeQueuedAt==null;
         const due=current&&(!cfg.training||!cfg.development||now>=role.until)||parent&&(!cfg.training||!cfg.parentTraining||!parentIds.has(p.id)||home(p).hp<.6*home(p).max||now>=role.until||
           (preparing?!preparationOf(p):!role.finishCurrent&&!(p.familyCooldownUntil>now)));
         if(due||p.stats[role.stat]>role.base||r?.trainStat!==role.stat||!role.finishCurrent&&p.stats[role.stat]>=(preparing?10:parent?cfg.trainTarget:daily?.goals.some(g=>g.key==='train'&&!g.claimed&&g.remaining)?10:cfg.trainTarget)||!active(r)||!trainingSafe([p.id])){
-          if(!preparing&&(current||parent&&cfg.parentTraining&&parentIds.has(p.id))&&active(r)&&r.trainStat===role.stat&&
-              finishTraining(p,r,role))continue;
+          if((!role.coveredScrap||p.stats[role.stat]>role.base)&&!preparing&&(current||parent&&cfg.parentTraining&&parentIds.has(p.id))&&active(r)&&r.trainStat===role.stat&&
+              finishTraining(p,r,role,null,recycling&&occupied(source)===source.width*2?source.id:undefined))continue;
+          if(recycling&&cfg.training&&cfg.development&&!record.pending&&healthy(p)&&!p.romance&&!expecting.has(p.id)&&
+              active(r)&&r.trainStat===role.stat&&p.stats[role.stat]>role.base&&trainingSafe([p.id])&&
+              occupied(source)<shelterStaffCapacity({...m,trainingDestinations:result.trainingDestinations},source,p.id)){
+            actions.push(assign(p,source,'training-release','本格已完成，原回收站现有空位，直接返岗'));continue;
+          }
           const destination=parent&&s.rooms.find(d=>d.id===role.destination),hp=shelterHealth(p);
           // Only a recorded real job may be promised. Near family readiness,
           // retain the original population handoff instead of a short round trip.
@@ -8264,7 +11744,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           actions.push(assign(p,returnJob?destination:null,'training-release',returnJob?(preparing?'候选父母本格训练结束，回当前可用生产岗后继续核对全项10目标':'父母本格训练结束，直接回到当前可用生产岗，保留原家庭和冷却期限'):!trainingSafe([p.id])?'训练期间真实供应或两小时储备不足，返岗补供给':role.finishCurrent?'当前训练格已完成、到达固定期限或供应变化，结束收尾并返岗':
             parent?'父母本轮训练完成、冷却到期或供应变化，交回人口与生产调度':'训练轮次结束，释放人选回到探险和生产候选池'));
         }
-        else {reserve(p);if(parent||current)result.events.push(role.until-now);}
+        else {
+          reserve(p);if(parent||current)result.events.push(role.until-now);
+          if(recycling&&p.stats[role.stat]===role.base&&occupied(source)===source.width*2)coveredRecyclers.add(source.id);
+        }
       }
       else if(role.role==='craftDaily'){
         if(p.locked){reserve(p);continue;}
@@ -8313,10 +11796,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const slots=shelterExploreSlots(m,record);
     const drops=m.view.drops,dropsOK=drops?.enabled===true&&Number.isFinite(drops.minMinutes)&&drops.minMinutes>=0&&
       Array.isArray(drops.tierPermille)&&drops.tierPermille.length>0&&drops.tierPermille.every(n=>Number.isFinite(n)&&n>=0&&n<=1000);
-    const expedition=shelterExploreEfficiency(m,cfg),free=Math.max(0,slots-s.explorers.length),tripHours=expedition?.hours??Infinity;
+    const expedition=cfg.worldExploreOnly?cfg.worldExpedition:shelterExploreEfficiency(m,cfg),free=Math.max(0,slots-s.explorers.length),tripHours=expedition?.hours??Infinity;
     const sodaQuota=shelterSodaQuota(m,record.sodaReceipts),quotaBlocked=Boolean(cfg.sodaEfficiency&&sodaQuota.blocked);
     result.sodaQuota=sodaQuota;
     if(cfg.explore&&cfg.sodaEfficiency)notes.push(shelterSodaQuotaText(sodaQuota));
+    if(expedition?.detail)notes.push(expedition.detail);
     const supplyTrips=cfg.explore&&expedition&&!quotaBlocked&&(!cfg.sodaEfficiency||expedition.probability>0);
     // 保留线本身不能用于治疗，至少补到保留线以上一针；只有有效外出才准备两次携针。
     const requestedMedicalTarget=cfg.reserve+Math.max(1,supplyTrips?2*cfg.stimpaks:0);
@@ -8329,6 +11813,14 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       // 只差一个零件也要把所在房间凑满一批；同一轮保留的工坊均需有完批供料。
       const {shortage,working,feeding,roomFeed,feed,nextTickStock}=shelterWorkshopFeeding(m,cfg.partsTarget);
       const funded=s.resources.scrap+1e-9>=(cfg.workshopScrapReserve||0)+feed;
+      const handoff=cfg.workshopHandoff;
+      const familyAbsent=shortage>0&&funded&&handoff&&![handoff.pair.a,handoff.pair.b].some(id=>reserved.has(id)||result.dailyReserved.includes(id))?
+        [...handoff.supply.reservedResidents,...projectedIds()]:null;
+      const keepsSupply=ids=>{
+        const output=projection(ids);
+        return Object.entries(handoff.supply.demand).every(([key,need])=>output[key]>=need*1.2-1e-9);
+      };
+      const protectFamily=familyAbsent&&keepsSupply(familyAbsent);
       // 下一生产刻即可凑齐整批时保持现岗；否则利用现有工坊的空位缩短备料等待。
       // 不为补员另开工坊，仍共享整批供料、本金保留及联合离岗供应检查。
       const preservesProject=(p,targetRoom)=>{
@@ -8339,7 +11831,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           // 新开值班房的完整供料另留；不足只阻止新增，不撤掉已具备供料的原房人员。
           if(!row||s.resources.scrap+1e-9<(cfg.workshopScrapReserve||0)+feed+6*roomFeed(row))return false;
         }
-        if(cfg.workshopFamilyReady?.includes(p.id))return false;
+        if(cfg.workshopFamilyReady?.includes(p.id)||protectFamily&&!keepsSupply([...familyAbsent,p.id]))return false;
         const room=s.rooms.find(r=>r.id===cfg.workshopProject);if(!room||p.roomId!==room.id)return true;
         const absent=new Set([...projectedIds(),p.id]);
         return s.residents.filter(other=>home(other)&&other.roomId===room.id&&!absent.has(other.id)).slice(0,room.width*2)
@@ -8512,7 +12004,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         // 初轮只用已有房间；需要新建/升级的成本交由发展路线统一比较。
         // A confirmed return must reach a new settlement before another investment.
         // Reading the same positions again (or refreshing) is not productive work.
-        const candidates=fighters().filter(p=>!p.locked&&!(record.trainingRest||[]).some(r=>r.id===p.id&&
+        const candidates=fighters().filter(p=>!p.locked&&!coveredRecyclers.has(p.roomId)&&!(record.trainingRest||[]).some(r=>r.id===p.id&&
           (!Number.isFinite(s.lastSettledAt)||s.lastSettledAt<=r.at))&&safe([...projectedIds(),p.id]));
         const rooms=s.rooms.filter(room=>room.type==='training'&&active(room)&&occupied(room)+(trainingSeats.get(room.id)||0)<room.width*2);
         const commitments=trainingCommitments();
@@ -8580,10 +12072,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       else if(quotaBlocked){/* 保留原行程处理，仅停止按汽水目标追加人员和补给。 */}
       else if(cfg.sodaEfficiency&&expedition.probability===0)notes.push('当前可用区域汽水概率为0，效率模式不占用探险人手和治疗针，继续生产、训练与周任务。');
       else if(s.resources.stimpak<cfg.stimpaks+cfg.reserve)notes.push('治疗针不足携带量及保留量，先补充医务室产出。');
-      else for(let i=0;i<free;i++){
+      else for(let i=0;i<(cfg.worldExploreOnly?Math.min(1,free):free);i++){
         const effectiveLuck=p=>{const outfit=s.items.find(i=>i.id===p.outfitId);return Math.min(17,(p.stats.lck||0)+(outfit?.bonus?.lck||0));};
         const available=fighters(true).filter(p=>!p.locked&&nameOK(p)&&mayExplore('explore-start',p.id)&&safe([...projectedIds(),p.id]));
-        const ranked=shelterRankExplorers(m,available,expedition,combat,record,Boolean(cfg.development),p=>loss([p.id]));
+        const ranked=shelterRankExplorers(m,available,expedition,combat,record,Boolean(cfg.development||cfg.worldLeveling),p=>loss([p.id]));
         const selected=ranked.find(row=>guarded([row.p],loadout([row.p]))),p=selected?.p;if(!p)break;
         if(s.resources.stimpak-cfg.stimpaks*i<cfg.stimpaks+cfg.reserve)break;
         reserve(p);
@@ -8598,13 +12090,20 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         departing.push(p.id);departureGear.push(...gear.changes);equip(gear);
         const tier=expedition.tier;
         actions.push({kind:'explore-start',targets:[p.id,tier,cfg.stimpaks],id:p.id,name:normalized(p.name),hours:tripHours,
+          ...(expedition.claimAt?{claimAt:expedition.claimAt}:{}),...(expedition.adaptiveCap!==undefined?{adaptiveCap:expedition.adaptiveCap}:{}),
           ...(selected.leveling?{growth:{...selected.growth,combatFloor:selected.combatFloor}}:{}),
-          reason:`普通探险区域${tier}，计划${tripHours}小时；网页汽水概率约${Number((expedition.probability*100).toFixed(1))}%，含返程至少占用${expedition.cycleHours}小时（未计疗伤）；`+
-            (selected.leveling?`练级轮换：${selected.growth.level}级，完整存活预计${selected.growth.rate.toFixed(2)}经验/小时；战力不低于可离岗最强者90%，收益接近时优先较久未出发者，此门槛不保证存活；`:
-              `当前按战力及幸运${effectiveLuck(p)}选择；`)+`不加速、不进入深渊`});
+          reason:`普通探险区域${tier}，计划${tripHours}小时；含返程至少占用${expedition.cycleHours}小时（未计疗伤），领取时按实际时长、区域、倍率和额度判定汽水；`+
+            (selected.leveling?`练级轮换：${selected.growth.level}级，智力${selected.growth.intelligence}，完整存活预计${Number(selected.growth.xp.toFixed(2))}经验（${selected.growth.rate.toFixed(2)}经验/小时）；`+
+              (selected.growth.reachesMax?'本趟预计可达50级，归队后按实际经验换人；':
+                selected.growth.waitCycles===null?'近24小时无已确认出发；':`距上次出发已过${selected.growth.waitCycles}个完整往返周期；`)+
+              '战力不低于可离岗最强者90%，此门槛不保证存活；':
+              `当前按战力及幸运${effectiveLuck(p)}选择；`)+`不加速、不用深渊门票`});
       }
       if(free&&!quotaBlocked&&(!cfg.sodaEfficiency||expedition?.probability>0)&&!actions.some(a=>a.kind==='explore-start'))notes.push('尚无血量90%以上且整组离岗后仍能保住供应的探险人选。');
     }
+    result.departureResidents=actions.filter(action=>action.kind==='explore-start').map(action=>action.id);
+    if(departuresOnly)return {departureResidents:result.departureResidents};
+    if(cfg.worldExploreOnly)return result;
     // Settle this plan's actual needle commitments before releasing a nurse.
     // A returned trip's needles may be carried straight back out on the next trip.
     let fundedDigDuty=false;
@@ -8710,7 +12209,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if(dropsOK&&cfg.tier>=next&&next<drops.tierPermille.length&&drops.tierPermille[next]>currentDrop&&(depart||trip)&&
           s.resources.stimpak>=cfg.reserve+cfg.stimpaks){
         const milestone=next*10;goals.push({person:depart?.id??trip.residentId,milestone,purpose:'region',totalScrap:total(milestone),
-          benefit:`在设置的区域上限内解锁区域${next}；网页汽水概率由${currentDrop/10}%到${drops.tierPermille[next]/10}%，更高区域的伤害收益尚未核实`});
+          benefit:`在设置的区域上限内解锁区域${next}；区域汽水参数提高，实际掉落还取决于时长、倍率和额度，更高区域的伤害收益尚未核实`});
       }
       const goal=goals.sort((a,b)=>a.totalScrap-b.totalScrap||a.milestone-b.milestone)[0];
       if(goal)projects.push({...goal,type:'elevator',priority:40,
@@ -8721,7 +12220,6 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     // Keep these proposals identifiable even when family planning defers the actions.
     // An idle adult has not started training and can first fill a real production seat.
     result.idleTraining=actions.filter(a=>a.kind==='assign'&&a.role==='training'&&a.purpose==='production'&&a.from===null).map(a=>a.id);
-    result.departureResidents=actions.filter(a=>a.kind==='explore-start').map(a=>a.id);
     result.reserved=[...reserved];
     if(fundedDigDuty&&cfg.populationGrowth&&newStaffing&&!record.pending&&!healing&&!wounded.some(p=>shelterHealth(p).critical)&&
         !s.rooms.some(r=>r.incident)&&roles.some(r=>r.role==='medical'&&!r.historical&&parentIds.has(r.id))){
@@ -8849,6 +12347,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         (r.upgradeUntil===undefined||r.role==='training'&&at(r.upgradeUntil)&&r.upgradeUntil>r.at&&r.until>r.upgradeUntil)&&
         (r.preparation===undefined||r.preparation===true&&r.role==='training'&&r.purpose==='parent'&&r.base<10)&&
         (r.existingTraining===undefined||r.existingTraining===true&&r.role==='training'&&r.purpose==='current'&&r.finishCurrent===true)&&
+        (r.coveredScrap===undefined||positive(r.coveredScrap)&&r.role==='training'&&r.purpose==='current'&&r.stat==='end'&&r.finishCurrent===true)&&
         (r.finishCurrent===undefined||r.finishCurrent===true&&r.role==='training'&&['parent','production','current'].includes(r.purpose)&&
           Number.isInteger(r.base)&&r.base<10&&r.until-Math.max(r.at,r.upgradeUntil||0)<=(r.existingTraining||r.preparation?(r.base+1)*60+20:130)*60000)&&
         (r.role!=='training'||(r.purpose==='production'?['str','per','end','agi','int'].includes(r.stat)&&at(r.until)&&r.until>r.at&&
@@ -8859,6 +12358,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       new Set(v.roles.map(r=>r.id)).size===v.roles.length&&
       v.trips.every(r=>positive(r.id)&&positive(r.resident)&&at(r.at)&&Number.isFinite(r.hours)&&r.hours>=0&&r.hours<=24&&
         (r.startedAt===undefined||at(r.startedAt))&&(r.vaultNo===undefined||positive(r.vaultNo))&&
+        (r.tier===undefined||Number.isInteger(r.tier)&&r.tier>=0&&r.tier<=100)&&
+        (r.claimAt===undefined||r.source===undefined&&positive(r.vaultNo)&&r.tier!==undefined&&validShelterOvernight(r.startedAt,r.hours,r.claimAt))&&
+        (r.recalledAt===undefined||at(r.recalledAt)&&r.recalledAt>=r.startedAt)&&
         (r.durationPolicy===undefined||r.durationPolicy===1&&r.source==='existing-state'))&&
       v.attempts.every(r=>typeof r.operation==='string'&&typeof r.week==='string'&&typeof r.quest==='string'&&at(r.at))&&
       [...v.heals,...v.trainingRest].every(r=>positive(r.id)&&at(r.at));
@@ -8872,6 +12374,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       !(choice.materials===undefined||choice.role==='workshop'&&validShelterMaterials(choice.materials)))return false;
     const t=p.targets;
     if(p.kind==='explore-start')return t.length===3&&positive(t[0])&&Number.isInteger(t[1])&&t[1]>=0&&t[1]<=100&&
+      (choice.claimAt===undefined||validShelterOvernight(p.before.serverTime,choice.hours,choice.claimAt))&&
       Number.isInteger(t[2])&&t[2]>=0&&t[2]<=10&&Number.isFinite(choice.hours)&&choice.hours>=.5&&choice.hours<=24;
     if(p.kind==='quest-start')return t.length>=2&&t.length<=4&&typeof t[0]==='string'&&t[0].length>0&&t.slice(1).every(positive)&&
       new Set(t.slice(1)).size===t.length-1&&typeof choice.week==='string'&&choice.week.length>0;
@@ -8959,9 +12462,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       .flatMap(r=>r.builtAt>m.now?[{at:r.builtAt,gain:r.width*r.level}]:r.upgradeAt!==null?[{at:r.upgradeAt,gain:r.width}]:[]),
       ...(m.state.digging?[{at:m.state.digging.doneAt,gain:3}]:[])].filter(e=>Number.isFinite(e.at)).sort((a,b)=>a.at-b.at);
   }
-  function shelterPlanningStock(m) {
-    return {hours:0,resources:{...m.state.resources},caps:{...m.caps},demand:{...shelterGrowthNeeds(m).demand},
-      rooms:m.rooms.filter(r=>r.batch>0).map(r=>({id:r.id,resource:r.resource,rate:r.rate,batch:r.batch,stored:r.stored,
+  function shelterPlanningStock(m,demand=shelterGrowthNeeds(m).demand) {
+    return {hours:0,resources:{...m.state.resources},caps:{...m.caps},demand:{...demand},
+      rooms:m.rooms.filter(r=>r.batch>0).map(r=>({id:r.id,resource:r.resource,rate:r.rate,batch:r.batch,stored:r.stored,unitCost:r.unitCost,
         automatic:r.automatic,tick:Math.max(0,(r.nextTickAt-m.now)/3600000)}))};
   }
   function shelterPlanningProductionFactor(m) {
@@ -8974,9 +12477,25 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const initial=boostAt(0);
     return hours=>boostAt(hours)/initial;
   }
+  function shelterPlanningOutput(room,factor) {
+    return Math.max(0,Math.min(room.rate*factor/6,16*room.batch-room.stored));
+  }
+  function shelterCollectPlanningBatch(room,space,industry,hours) {
+    const amount=Math.floor((room.stored+1e-9)/room.batch)*room.batch;
+    const available=Math.max(0,space);
+    const take=room.automatic?Math.min(amount,Math.floor(available)):amount<=available+1e-9?amount:0;
+    if(industry&&room.resource==='parts'&&amount>take+1e-9)industry.blockedAt??=hours;
+    room.stored=Math.max(0,room.stored-take);
+    return take;
+  }
+  function shelterTakePlanningBatch(stock,room) {
+    if(room.holdManual&&!room.automatic)return;
+    const space=stock.caps[room.resource]-stock.resources[room.resource];
+    stock.resources[room.resource]+=shelterCollectPlanningBatch(room,space,stock.industry,stock.hours);
+  }
   function shelterAdvancePlanningStock(m,p,hours,paused=null,productionFactor=null) {
     // 以整批领取估算攒料；现有在建工程未来增产暂不提前计入，避免拿未兑现产能支付下一笔。
-    const end=p.hours+hours,{min,max,floor}=Math,demandKeys=Object.keys(p.demand),resourceKeys=Object.keys(p.resources);
+    const end=p.hours+hours,{min,max}=Math,demandKeys=Object.keys(p.demand),resourceKeys=Object.keys(p.resources);
     while(p.hours<end-1e-9){
       let next=end;
       for(const r of p.rooms)next=min(next,r.tick>p.hours+1e-9?r.tick:p.hours+1/6);
@@ -8989,15 +12508,21 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         if(r.tick>next+1e-9)continue;
         r.tick=next+1/6;
         if(r.id!==paused){
-          let made=max(0,min(r.rate*factor/6,16*r.batch-r.stored));
-          if(r.resource==='parts'){made=min(made,max(0,p.resources.scrap)/6);p.resources.scrap-=6*made;}
+          let made=shelterPlanningOutput(r,factor);
+          if(r.resource==='parts'){
+            const cost=r.unitCost??6;
+            if(p.industry&&cost*made>p.resources.scrap+1e-9)p.industry.starved=true;
+            made=min(made,max(0,p.resources.scrap)/cost);p.resources.scrap-=cost*made;
+            if(p.industry){
+              p.industry.feed+=cost*made;
+              p.industry.beforeCollection=p.resources.scrap;
+              p.industry.minimum=min(p.industry.minimum,p.resources.scrap);
+            }
+          }
           r.stored+=made;
         }
-        const amount=floor((r.stored+1e-9)/r.batch)*r.batch;
         // 手动收取不能拆批；已有管家按公开规则只代收整数空位，仍共享同一份库存容量。
-        const available=max(0,p.caps[r.resource]-p.resources[r.resource]);
-        const take=r.automatic?min(amount,floor(available)):amount<=available+1e-9?amount:0;
-        p.resources[r.resource]+=take;r.stored=max(0,r.stored-take);
+        shelterTakePlanningBatch(p,r);
       }
       for(const k of resourceKeys)if(p.resources[k]<-.001){p.failure=`${shelterResources[k]}在等待期间不足`;return false;}
     }
@@ -9885,7 +13410,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     return best;
   }
   function shelterScrapPressure(m,capacity=m.caps.scrap) {
-    const stock=m.state.resources.scrap,net=m.production.scrap-6*m.production.parts;
+    const stock=m.state.resources.scrap,net=shelterNetScrap(m);
     return capacity>0&&net>0&&stock>=.95*capacity&&capacity-stock<=2*net;
   }
   function shelterLaborMaterialPreparation(m,c,campaign,policy,gain) {
@@ -9945,8 +13470,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   function shelterContinuousDigProject(m,config) {
     const s=m.state;
     if(!config?.dig||config.pending||s.digging!==null||!Number.isSafeInteger(s.depth)||s.depth<1||s.depth>=1000)return null;
-    const cost=Math.ceil(120*Math.pow(s.depth+1,1.4)),held=config.commitments?.scrap??0;
-    if(!Number.isSafeInteger(cost)||!Number.isSafeInteger(held)||held<0||!Number.isFinite(s.resources.scrap)||s.resources.scrap<cost+held)return null;
+    const cost=Math.ceil(120*Math.pow(s.depth+1,1.4)),{scrapReserve}=shelterReserves(m,config);
+    if(!Number.isSafeInteger(cost+scrapReserve)||!Number.isFinite(s.resources.scrap)||s.resources.scrap<cost+scrapReserve)return null;
     return {kind:'dig',type:'elevator',floor:s.depth+1,continuousDig:true,priority:-1,
       title:`持续下挖至第 ${s.depth+1} 层`,cost:{scrap:cost,parts:0},blocks:[],shortage:{scrap:0,parts:0},
       benefit:'按现有废料持续扩深；不需要新增居民，不等待楼层填满，不使用汽水加速'};
@@ -9998,7 +13523,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(pairs.size)notes.push(`已有 ${pairs.size} 对培养感情的家庭，另预留 ${pairs.size} 个出生名额、床位及成年口粮；转为待产后不重复预留。`);
     if(recovering)notes.push(`倒下居民 ${recovering} 人仍在名单中，已预留恢复后的床位与成年口粮；记录移除后才释放预留，当前产出和消耗不包含他们。`);
     const shortages=Object.keys(demand).filter(k=>m.production[k]<demand[k]*1.2-1e-9);
-    const netScrap=m.production.scrap-6*m.production.parts;
+    const netScrap=shelterNetScrap(m);
     if(campaign?.familySupplyPlanning){
       const reason=campaign.familySupplyPlanning.status==='running'||campaign.familySupplyPlanning.status==='queued'?
         '后台正在比较家庭接替与扩产；供给方案就绪后继续调岗和建设':
@@ -10961,6 +14486,19 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       next.reason=(missing.length?`尚缺 ${missing.join('、')}；`:'')+(budgetReady===null?
         '当前建设额度不足且没有可核对的恢复时间，等待账本或原操作确认后重评':
         `滚动建设额度约 ${budgetReady.toFixed(2)} 小时后恢复；材料同时积攒，开工前重新核对`);
+      if(budgetReady===null&&growthInvestmentReady&&policy&&!policy.pending&&rejectedLevel.length&&
+          (!levelSearch?.reason?.startsWith('background-')||levelSearch.reason==='background-ready')){
+        const ledger=shelterPlanningBudget(m,policy);
+        const alternative=rejectedLevel.find(({project})=>project.kind==='upgrade'&&policy.upgrade&&!project.blocks.length&&
+          project.levelGain>=levelProgress.targetScore-levelProgress.committed&&Number.isFinite(project.hours)&&
+          shelterPlanningBudgetReady(policy,ledger,project.cost)===0&&Object.values(project.shortage).some(value=>value>0)&&
+          Object.entries(shelterConstructionStockTarget(project.cost,policy)).every(([key,value])=>value<=m.caps[key]))?.project;
+        if(alternative){
+          const gap=Object.entries(alternative.shortage).filter(([,value])=>value>0).map(([key,value])=>`${value} ${shelterResources[key]}`);
+          next.reason+=`；当前额度内的达级备选「${alternative.title}」尚缺 ${gap.join('、')}`+
+            (policy.scrapReserve||policy.partsReserve?'（含建设保留量）':'')+'，库存到位后重新比较，不提前开工';
+        }
+      }
     }
     if(s.digging&&Number.isFinite(s.digging.doneAt)&&buildRequests.some(r=>r.employment)&&
         !candidates.some(c=>c.kind==='build'&&c.employment&&c.floor<=s.depth&&!c.blocks.length)&&
@@ -10995,7 +14533,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(continuousDig){
       candidates.unshift(continuousDig);
       next={kind:'dig',type:'elevator',title:continuousDig.title,project:continuousDig,status:'ready',
-        reason:'持续下挖已开启，现有废料足够；不受空位、用人需求、建房保留量或24小时建设额度限制'};
+        reason:'扣除保留量、工业备料及未决费用后仍够下挖；不受空位、用人需求或24小时建设额度限制'};
     }
     const preparation=campaign?.workshopPreparation;
     if(preparation&&next.project&&shelterConstructionSignature(next.project)===shelterConstructionSignature(preparation.original)){
@@ -11144,22 +14682,91 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     return held;
   }
-  function shelterConstructionAvailable(m,config,state,pending,now) {
-    const held=shelterConstructionCommitments(state,pending),spent=shelterConstructionSpent(state,pending,now);
+  function shelterConstructionBalance(m,config,reserve,spent,feed=0) {
     return Object.fromEntries(['scrap','parts'].map(k=>[k,
-      Math.min(shelterUsesStockBudget(config)?Infinity:config[k+'Limit']-spent[k],
-        m.state.resources[k]-config[k+'Reserve']-held[k])]));
+      Math.min(shelterUsesStockBudget(config)?Infinity:config[k+'Limit']-(spent?.[k]??0)-(reserve.sodaBudget?.[k]??0),
+        m.state.resources[k]-reserve[k+'Reserve']-(k==='scrap'?feed:0))]));
   }
-  function shelterConstructionPolicy(config,state,pending,localNow,serverNow) {
+  function shelterConstructionAvailable(m,config,state,pending,now) {
+    const reserve=shelterReserves(m,config,shelterConstructionCommitments(state,pending)),spent=shelterConstructionSpent(state,pending,now);
+    return shelterConstructionBalance(m,config,reserve,spent);
+  }
+  function shelterConstructionPolicy(config,state,pending,localNow,serverNow,model) {
     const commitments=shelterConstructionCommitments(state,pending);
     return {...config,...(state.hiddenUpgradeRetryAt>localNow&&typeof document!=='undefined'&&document.visibilityState==='hidden'?{upgrade:false,hiddenUpgradeWait:true}:{}),budgetMode:shelterUsesStockBudget(config)?'stock':'daily',commitments,
-      scrapReserve:config.scrapReserve+commitments.scrap,partsReserve:config.partsReserve+commitments.parts,
+      ...shelterReserves(model,config,commitments),
       spent:shelterConstructionSpent(state,pending,localNow),
       budgetReleases:shelterConstructionBudgetCalendar(state,localNow,serverNow)};
   }
   function shelterConstructionBudgetCalendar(state,localNow,serverNow) {
     return (state.constructionLedger||[]).filter(e=>localNow-e.at<86400000).map(e=>({
       at:serverNow+(e.at+86400000-localNow),localReleaseAt:e.at+86400000,scrap:e.scrap,parts:e.parts}));
+  }
+  function shelterSodaOffer(offers) {
+    const orders=offers.filter(row=>row.difficulty===3);
+    if(orders.length!==1||offers.some(row=>!Number.isInteger(row.difficulty)||row.difficulty<1||row.difficulty>3))return null;
+    const {slot,scrap,parts,delivered,supplies,canChooseSupplies}=orders[0];
+    if(delivered===true)return {slot,delivered:true};
+    if(delivered!==false||!Number.isSafeInteger(scrap)||scrap<=0||!Number.isSafeInteger(parts)||parts<=0||
+      supplies?.boundSoda!==1||!Number.isSafeInteger(supplies.itemTier)||supplies.itemTier<1)return null;
+    return {slot,scrap,parts,itemTier:supplies.itemTier,available:canChooseSupplies===true&&supplies.available!==false};
+  }
+  function shelterSodaTrade(m,config,state,now) {
+    const order=m.sodaOrder;
+    if(!order||order.delivered||state.caravan?.pending||!order.available)return '订单不可交付或补给暂不可接收';
+    if(shelterStoredItems(m.state)+1>m.itemCap||!Number.isFinite(m.itemCap))return '请先腾出装备仓位';
+    // Only flexible production may yield to today's authorized order.
+    const policy=shelterIndustryEnabled(m,config)?{...config,worldIndustry:false,steelTarget:0,coreTarget:0,machineTarget:0}:config;
+    const available=shelterConstructionAvailable({...m,sodaOrder:null},policy,state,null,now);
+    if(!(available.scrap>=order.scrap+(m.projection?.scrapConsumedUpper??0)&&available.parts>=order.parts))
+      return '库存、建设预算或工业留底不足';
+    return '';
+  }
+  function shelterCaravanAdvice(model,policy,offers,growth,forecast) {
+    const {state,caps,sodaOrder}=model,stock=state.resources;
+    const rows=offers.filter(row=>row.difficulty===1||row.difficulty===2);
+    if(!rows.length)return '';
+    const prefix='一、二星 · 只读补给建议：';
+    if(!sodaOrder.delivered)return prefix+'先交三星，再按实际库存复核，不预支返还。';
+    if(rows.every(row=>row.delivered))return prefix+'已交付。';
+    if(!growth?.available||growth.queued||growth.choice&&!growth.choice.cost||!Number.isFinite(forecast?.day)||
+      !Number.isFinite(forecast.dayMinimumScrap)||forecast.reason==='废料曾断供'||
+      Object.entries(shelterWorldDemand(model)).some(([key,value])=>model.production[key]<value))
+      return prefix+'先复核保供、调岗和工程，暂缓兑换。';
+    if(!(shelterStoredItems(state)+state.rooms.filter(room=>room.craft).length<model.itemCap))return prefix+'装备仓位不足，跳过。';
+    const project=growth.choice?.cost??{scrap:0,parts:0};
+    let scrapCost=project.scrap;
+    if(policy.worldPriority&&growth.choice?.type!==policy.worldPriority&&!state.rooms.some(room=>room.type===policy.worldPriority))
+      scrapCost+=shelterWorldRules()[policy.worldPriority][0];
+    if(!growth.choice&&policy.dig&&growth.target>growth.progress.level&&!state.digging&&state.depth<1000)
+      scrapCost+=Math.ceil(120*(state.depth+1)**1.4);
+    const principal=policy.scrapReserve-policy.industrial.feed;
+    const scrap=Math.max(0,Math.floor(Math.min(growth.available.scrap,forecast.dayMinimumScrap-principal)-scrapCost));
+    const parts=Math.max(0,Math.floor(growth.available.parts-project.parts));
+    const result=[`${prefix}扣工程及留底后可用 ${scrap} 废料、${parts} 零件，原班 24 小时预计入仓 ${Math.floor(forecast.day)} 零件（不预支）。`];
+    const partsFull=stock.parts-policy.partsReserve-project.parts>=caps.parts*.9;
+    const crowded=partsFull&&stock.scrap-policy.scrapReserve-model.projection.scrapConsumedUpper-scrapCost>=caps.scrap*.9;
+    const adults=state.residents.filter(person=>person.deadAt===null&&person.adultAt<=model.now).length;
+    const gearKnown=state.items.every(item=>['weapon','outfit'].includes(item.slot)&&Number.isSafeInteger(item.tier)&&item.tier>=0);
+    const first=rows.filter(row=>row.difficulty===1);
+    for(const star of [1,2]){
+      const same=rows.filter(row=>row.difficulty===star),row=same[0],name=star===1?'一星':'二星';
+      if(!row)continue;
+      const tier=row.supplies?.itemTier;
+      if(same.length!==1||!row.delivered&&(!Number.isSafeInteger(tier)||tier<1||row.canChooseSupplies!==true||
+          row.supplies?.available===false||![row.scrap,row.parts].every(value=>Number.isSafeInteger(value)&&value>0))){
+        result.push(`${name}：报价或补给不可核对，跳过。`);continue;
+      }
+      if(row.delivered){result.push(`${name}：已交付。`);continue;}
+      const gap=['weapon','outfit'].reduce((sum,slot)=>sum+Math.max(0,adults-state.items.filter(item=>item.slot===slot&&item.tier>=tier).length),0);
+      const reason=row.scrap>scrap||row.parts>parts?`全额还差 ${Math.max(0,row.scrap-scrap)} 废料、${Math.max(0,row.parts-parts)} 零件，跳过`:
+        !gearKnown?'装备档次不明，暂缓':!gap?'已够成人配装，跳过':
+        star===2&&(first.length!==1||!first[0].delivered||!crowded)?'仅一星已交且两仓均达九成再考虑，跳过':
+        !partsFull&&forecast.day<row.parts?'原班 24 小时入仓不足以补回全额零件，暂缓':
+        `成人同档以上装备缺 ${gap} 件，可手动考虑`;
+      result.push(`${name} ≥${tier} 档（交 ${row.scrap} 废料、${row.parts} 零件）：${reason}。`);
+    }
+    return result.join('\n');
   }
   function shelterCaravanPlan(m,goal,offers,config,state,pending,now,project=null) {
     const available=offers.filter(o=>!o.delivered).sort((a,b)=>a.scrap+6*a.parts-b.scrap-6*b.parts||a.slot-b.slot);
@@ -11190,20 +14797,23 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   }
   function shelterConstructionAllowance(c,m,config,state,pending,now) {
     if(!c||!['build','upgrade','dig'].includes(c.kind))return '当前规划没有可自动开工的项目';
+    if(c.worldGrowth&&!config.worldGrowth)return '大世界持续发展未授权';
     if(!config[c.kind])return `下一步${{build:'建造',upgrade:'升级',dig:'下挖'}[c.kind]}未开启，保留规划顺序`;
     if(c.blocks?.length||c.priority>=70)return '当前项目尚未满足开工条件';
     if(pending)return '原操作仍待核对，保留建设额度';
     if(c.kind==='dig'&&c.continuousDig){
       const current=shelterContinuousDigProject(m,{...config,commitments:shelterConstructionCommitments(state,pending)});
-      return current&&current.floor===c.floor&&JSON.stringify(current.cost)===JSON.stringify(c.cost)?'':'下挖已开始、费用变化或现有废料不足，重新核对';
+      return current&&current.floor===c.floor&&JSON.stringify(current.cost)===JSON.stringify(c.cost)?'':'下挖已开始、费用变化或扣除预留后废料不足，重新核对';
     }
     const used=shelterConstructionSpent(state,pending,now),held=shelterConstructionCommitments(state,pending),stock=shelterUsesStockBudget(config);
+    const reserves=shelterReserves(m,config,held);
     for(const k of ['scrap','parts']){
-      const cost=c.cost?.[k],limit=config[`${k}Limit`],reserve=config[`${k}Reserve`];
+      const cost=c.cost?.[k],limit=config[`${k}Limit`],reserve=reserves[`${k}Reserve`];
       if(![cost,limit,reserve,used[k],held[k]].every(v=>Number.isSafeInteger(v)&&v>=0)||!Number.isFinite(m.state.resources[k]))return '建设费用或额度资料不可核对';
       if(!stock&&cost>limit)return `本项目单笔需 ${cost} ${shelterResources[k]}，超过24小时总额度 ${limit}；等待额度恢复也不足，需调整工程路线或由你修改额度`;
       if(!stock&&used[k]+cost>limit)return `本项目超过24小时${shelterResources[k]}剩余额度`;
-      if(m.state.resources[k]-cost<reserve+held[k])return `本项目会低于${shelterResources[k]}保留量或未决原单预留，先积攒资源`;
+      if(!stock&&cost>0&&used[k]+cost+(reserves.sodaBudget?.[k]??0)>limit)return `本项目会占用三星商队的24小时${shelterResources[k]}额度`;
+      if(!(c.worldGrowth&&cost===0)&&m.state.resources[k]-cost<reserve)return `本项目会低于${shelterResources[k]}保留量、工业备料或未决原单预留，先积攒资源`;
     }
     return '';
   }
@@ -11233,13 +14843,13 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       const feeding=working.length?working:m.rooms.filter(r=>r.resource==='parts'&&r.batch>0&&m.state.rooms.some(room=>
         room.id===r.id&&room.builtAt<=m.now&&room.upgradeAt===null&&!room.incident&&!room.unpowered));
       if(!feeding.length)return 0;
-      const held=shelterConstructionCommitments(state,pending),missing=Math.max(0,c.cost.parts+config.partsReserve+held.parts-m.state.resources.parts);
+      const reserve=shelterReserves(m,config,shelterConstructionCommitments(state,pending)),missing=Math.max(0,c.cost.parts+reserve.partsReserve-m.state.resources.parts);
       const roomFeed=feeding.map(r=>Math.max(0,Math.ceil(missing/r.batch)*r.batch-r.stored));
       // 已有生产按实际值班房预留；全部释放后只要求存在一间可供料工坊，不把所有空房当成同时开工。
       // 这里只保留发电前提，实际工坊安排仍逐次检查人选、整批供料及建设本金。
       const feed=6*(working.length?roomFeed.reduce((n,v)=>n+v,0):Math.min(...roomFeed));
-      if(m.state.resources.scrap<c.cost.scrap+config.scrapReserve+held.scrap+feed)return 0;
-      const funded={...m,state:{...m.state,resources:{...m.state.resources,parts:Math.max(m.state.resources.parts,c.cost.parts+config.partsReserve+held.parts)}}};
+      if(!reserve.industrial||m.state.resources.scrap<c.cost.scrap+reserve.scrapReserve+Math.max(0,feed-reserve.industrial.feed))return 0;
+      const funded={...m,state:{...m.state,resources:{...m.state.resources,parts:Math.max(m.state.resources.parts,c.cost.parts+reserve.partsReserve)}}};
       if(shelterConstructionAllowance({...c,blocks:[]},funded,config,state,pending,now))return 0;
     }
     const width=c.kind==='upgrade'?m.state.rooms.find(r=>r.id===c.id)?.width:1;
@@ -11394,7 +15004,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       const fields=objectState(body.result)?Object.keys(body.result)
         .filter(k=>/^[A-Za-z][A-Za-z0-9_]{0,47}$/.test(k)&&!/key|auth|secret|password|cookie|session|credential|signature|token|balance/i.test(k))
         .slice(0,24).map(name=>({name,type:body.result[name]===null?'null':Array.isArray(body.result[name])?'array':typeof body.result[name]})):[];
-      await log.add('shelter-income','避难所原领取回执记账',{kind:p.kind,source,reward,
+      const room=p.kind==='collect'&&p.targets.length===1?body.view.state.rooms.find(room=>room.id===p.targets[0]):null;
+      const industry=room&&['smelter','workshop','scrap'].includes(room.type)?{
+        room:room.id,floor:room.floor,type:room.type,confirmedAt:body.view.serverTime,
+        parts:reward['避难所零件']??null,scrap:reward['避难所废料']??null}:null;
+      await log.add('shelter-income','避难所原领取回执记账',{kind:p.kind,source,reward,...(industry?{industry}:{}),
         receipt:{message,fields,amountStatus:reward['避难所金额待核对']?'unknown-or-partial':'parsed',
           ...(reward['避难所金额待核对']?{reason:message?'原领取已确认，但成功提示不含当前可核对的资源数量':'原领取已确认，但响应缺少带数量的成功提示'}:{})}},true,receipt);
     }catch{log.add('shelter-income-error','原领取已确认，但收入回执无法保存，请核对本次金额');}
@@ -11409,7 +15023,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         !body.rewarded&&typeof body.reason!=='string')return null;
       return {'避难所废料':body.rewarded?body.scrap:0};
     }
-    if(kind!=='caravan'||Object.keys(request).sort().join(',')!=='idempotencyKey,slot'||
+    if(kind!=='caravan'||!(Object.keys(request).sort().join(',')==='idempotencyKey,slot'||
+      Object.keys(request).sort().join(',')==='idempotencyKey,rewardMode,slot'&&['supplies','tokens'].includes(request.rewardMode))||
       !Number.isSafeInteger(request.slot)||request.slot<0||!Number.isSafeInteger(body?.tokens)||body.tokens<0)return null;
     const reward={代币:body.tokens,'避难所商队代币':body.tokens},fallback=body.fallback;
     if(Number.isSafeInteger(fallback?.boundSoda)&&fallback.boundSoda>0)reward['避难所汽水']=fallback.boundSoda;
@@ -11478,14 +15093,17 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   }
   function shelterExplorerCandidates(m) {
     const s=m.state,ready=[],notes=[],positive=x=>Number.isSafeInteger(x)&&x>0;
+    const reserve={scrap:0,parts:0,stimpak:0,items:0};
     const normalize=x=>String(x??'').normalize('NFKC').replace(/\s+/g,' ').trim();
-    if(!Array.isArray(s.explorers))return {ready,notes:['探险资料不完整，本轮仍可处理其他避难所任务。']};
+    if(!Array.isArray(s.explorers))return {ready,reserve,notes:['探险资料不完整，本轮仍可处理其他避难所任务。']};
     if(s.explorers.some(e=>!e||!positive(e.id)||!positive(e.residentId))||
       new Set(s.explorers.map(e=>e.id)).size!==s.explorers.length||
       new Set(s.explorers.map(e=>e.residentId)).size!==s.explorers.length)
-      return {ready,notes:['探险编号或人员对应不唯一，保留归来奖励。']};
+      return {ready,reserve,notes:['探险编号或人员对应不唯一，保留归来奖励。']};
     for(const e of s.explorers) {
-      if(!Number.isFinite(e.returnAt)||e.returnAt>m.now)continue;
+      if(!Number.isFinite(e.returnAt))continue;
+      const pending=e.returnAt>m.now;
+      if(pending&&(!Number.isFinite(e.recalledAt)||e.recalledAt<e.startedAt||e.recalledAt>m.now))continue;
       const people=s.residents.filter(p=>p.id===e.residentId),p=people[0],loot=e.loot;
       if(people.length!==1||p.deadAt!==null||p.away?.kind!=='explore'||p.adultAt>m.now)continue;
       if(typeof p.name!=='string'||!normalize(p.name)||
@@ -11494,15 +15112,21 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         !Number.isFinite(e.stimpaks)||e.stimpaks<0||!loot||
         !['scrap','parts','stimpak'].every(k=>Number.isFinite(loot[k])&&loot[k]>=0)||!Array.isArray(loot.items)||
         Object.keys(loot).some(k=>!['scrap','parts','stimpak','items'].includes(k))) {
-        notes.push('归来探险的人员或背包资料无法完整核对，保留奖励。');continue;
+        if(!pending)notes.push('归来探险的人员或背包资料无法完整核对，保留奖励。');
+        continue;
       }
+      const reward={scrap:Math.ceil(loot.scrap),parts:Math.ceil(loot.parts),stimpak:Math.ceil(loot.stimpak+e.stimpaks)},items=loot.items.length;
+      if(!e.abyss&&!e.commission&&items<=m.itemCap&&Object.entries(reward).every(([key,amount])=>amount<=m.caps[key])){
+        for(const key of Object.keys(reward))reserve[key]+=reward[key];
+        reserve.items+=items;
+      }
+      if(pending)continue;
       const zone=['锈蚀街区','沉没港口','晶体平原','方舟残骸','静默高架'][e.tier]||`深渊裂谷 第 ${e.tier-4} 段`;
       ready.push({id:e.id,residentId:p.id,nativeIdRequired:s.residents.filter(o=>normalize(o.name)===normalize(p.name)).length!==1,title:normalize(`${p.name} · ${e.abyss?'深渊 ':''}${zone}`),
         before:{id:e.id,residentId:p.id,startedAt:e.startedAt,returnAt:e.returnAt},
-        // Conservative capacity reservation covers both loot and any unused carried stimpaks.
-        reward:{scrap:Math.ceil(loot.scrap),parts:Math.ceil(loot.parts),stimpak:Math.ceil(loot.stimpak+e.stimpaks)},items:loot.items.length});
+        reward,items});
     }
-    return {ready,notes};
+    return {ready,reserve,notes};
   }
   function shelterExplorerReleased(p,m) {
     return m.view.vaultNo===p.vaultNo&&Array.isArray(m.state.explorers)&&
@@ -11629,7 +15253,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(pending||m.view.switches?.frozen||m.view.nameRequired||!Array.isArray(m.state.explorers)||
       m.state.explorers.some(e=>!objectState(e)||!Number.isSafeInteger(e.id)||e.id<=0||
         !Number.isSafeInteger(e.residentId)||e.residentId<=0))return null;
-    const available=m.state.resources.scrap-(config.scrapReserve||0);
+    const available=m.state.resources.scrap-shelterReserves(m,config,shelterConstructionCommitments(state,pending)).scrapReserve;
     if(!Number.isFinite(available))return null;
     const candidates=m.state.residents.filter(p=>id===null||p.id===id).flatMap(p=>{
       if(!Number.isFinite(p.deadAt)||p.deadAt<0||p.deadAt>m.now||m.now>=p.deadAt+86400000||p.hp!==0||
@@ -11665,18 +15289,29 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       proof.residentId===c.id&&proof.deadAt===c.deadAt&&Number.isFinite(proof.at)&&
       proof.at>=p.before.serverTime&&m.now>=proof.at);
   }
-  function shelterRewardFitsStock(m,reward,items,automatic) {
-    return Object.entries(reward).every(([k,n])=>Number.isFinite(n)&&n>=0&&
-      m.state.resources[k]+(automatic[k]||0)+n<=m.caps[k])&&shelterStoredItems(m.state)+items<=m.itemCap;
+  function shelterRewardFitsStock(m,reward,items,automatic,reserve,shortages) {
+    let fits=true;
+    for(const [key,amount] of Object.entries(reward)){
+      if(!Number.isFinite(amount)||amount<0)return false;
+      const incoming=m.state.resources[key]+(automatic[key]||0)+amount+(amount>0?reserve?.[key]||0:0);
+      if(incoming<=m.caps[key])continue;
+      if(!shortages)return false;
+      shortages.push(`${shelterResources[key]} ${Math.ceil(incoming-m.caps[key])}`);
+      fits=false;
+    }
+    const slots=shelterStoredItems(m.state)+items+(items>0?reserve?.items||0:0);
+    if(slots<=m.itemCap)return fits;
+    shortages?.push(`装备 ${slots-m.itemCap} 格`);
+    return false;
   }
   function shelterCollectionHorizon() {
     return 10000+Math.max(0,Date.now()-(shelterRead?.at||Date.now()));
   }
-  function shelterRewardCapacity(m,horizon=10000) {
+  function shelterRewardCapacity(m,horizon=10000,reserve) {
     let automatic;
-    return (reward,items=0)=>{
+    return (reward,items=0,shortages)=>{
       automatic??=m.state.handies?.length?shelterFutureCollection(m,horizon).automatic:{};
-      return shelterRewardFitsStock(m,reward,items,automatic);
+      return shelterRewardFitsStock(m,reward,items,automatic,reserve,shortages);
     };
   }
   function shelterOperations(m,{medical=false,collectionHorizon=10000}={}) {
@@ -11758,7 +15393,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         const choice=returns.find(c=>c.id===e.id);
         if(!choice){messages.push(`${name}已到预计返程时间，行程、人员或背包资料仍需核对。`);continue;}
         counts.returned++;
-        if(!fitsReward(choice.reward,choice.items))messages.push(`${name}已归来，背包入库可能溢出，腾出库存后再领取。`);
+        const shortages=[];
+        if(!fitsReward(choice.reward,choice.items,shortages))messages.push(`${name}已归来，背包入库可能溢出，需腾出：${shortages.join('、')}。`);
         else messages.push(`${name}已归来，${choice.nativeIdRequired?'须在废土页核对居民 #'+p.id+' 和归家标记，':'去废土页'}领取后可重新安排岗位。`);
         continue;
       }
@@ -11822,10 +15458,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           log.add('shelter-dialog-observation','窗口仍由用户控制；只读核对，不操作也不结算原单',{
             snapshotAt:model.now,incidents:model.state.rooms.filter(room=>room.incident).length,births:model.state.births.length,explorers:Array.isArray(model.state.explorers)?model.state.explorers.length:null});return;
         }
+        if(shelterConstruction.worldGrowth&&Array.isArray(model.view.env?.unlockedTechs))model.worldPreview=true;
         shelterRead = { model, at:Date.now(), startedAt };
+        shelterRead.world=renderShelterWorld(model);
         if(trace){trace.readFinishedAt=shelterRead.at;trace.readMs=shelterRead.at-startedAt;
           trace.maxModelMs=Math.max(trace.maxModelMs,performance.now()-modelStarted);}
-        if(shelterDefenseEnabled(shelterCampaign))shelterObserveRaid(model,'shelter');
+        if(shelterDefenseEnabled(shelterCampaign,model))shelterObserveRaid(model,'shelter');
         shelterReadFailures=0;
         if (!shelterState.vaultNo) saveShelter({ ...shelterState, vaultNo:view.vaultNo });
       }).catch(error => {
@@ -12288,6 +15926,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         supplyGain:Object.keys(m.demand).reduce((sum,k)=>sum+Math.max(0,m.demand[k]*1.2-m.production[k])-Math.max(0,m.demand[k]*1.2-result.plan.production[k]),0)});
     return {plan:swap};
   }
+  function shelterOrdinarySwapWorth(gain,before,steps,completed=0) {
+    return steps<=3&&gain>Math.max(1,steps-completed)&&(completed>0||gain>=before*.05);
+  }
   function shelterSwapStep(m,eligible) {
     let swap = shelterState.swap;
     if (!swap) return null;
@@ -12334,6 +15975,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if(!Object.keys(m.demand).every(k=>after[k]>=Math.min(before[k],m.demand[k]*1.2)-1e-9)||
           !shelterAllocationImproves(shelterAllocationScore(before,m.demand),shelterAllocationScore(after,m.demand))) {
         holdShelterStaff('人员属性或需求已变化，原分配已无明确增益；本轮停止调岗，下一轮重新评估');return null;
+      }
+    }else if(shelterOptimize&&!swap.futureSupply&&!swap.prepareFamily){
+      const before=shelterAllocationOutput(m,swap.people),after=shelterAllocationOutput(m,swap.moves);
+      if(!shelterOrdinarySwapWorth(after.scrap-before.scrap,before.scrap,swap.moves.length,swap.step)){
+        holdShelterStaff('按当前属性和服装重算，原换位的废料增益已不足，本轮停止调岗');return null;
       }
     }
     if (!shelterOptimize || allocation&&Object.keys(m.demand).some(k=>(m.actualProduction||m.production)[k]<swap.supplyFloor[k]-1e-9) || swap.people.some(p => {
@@ -12444,7 +16090,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if(!shelterFamilySupplyPreserved(m,[{id:a.id,room:b.roomId},{id:b.id,room:a.roomId}],readRate))continue;
       const people = [a,b].map(p => ({id:p.id,room:p.roomId}));
       for (const moves of shelterSwapSequences(...people)) {
-        if(!futureSupply&&!m.prepareFamily&&(moves.length>3||scrap<Math.max(1,m.production.scrap*.05)))continue;
+        if(!futureSupply&&!m.prepareFamily&&!shelterOrdinarySwapWorth(scrap,m.production.scrap,preview?0:moves.length))continue;
         if(!preview&&supplyGain<=1e-6&&!(scrap>moves.length||Math.abs(scrap)<1e-6&&basic>moves.length))continue;
         if (!shelterSwapProjection(m,moves,futureSupply,false,evaluate)) continue;
         // Family preparation only asks whether a safe transition exists.
@@ -12552,7 +16198,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const roomReady=r=>r?.type==='quarters'&&r.builtAt<=m.now&&r.upgradeAt===null&&!r.incident&&!r.unpowered&&
       !s.births.some(b=>b.roomId===r.id)&&!s.residents.some(p=>p.deadAt===null&&p.adultAt<=m.now&&p.roomId===r.id);
     const replaceable=new Set(families.filter(f=>roomReady(s.rooms.find(r=>r.id===f.room))&&
-      [f.a,f.b].every(id=>s.residents.some(p=>p.id===id))&&
+      shelterFamilyPresent(s,f)&&
       !s.residents.some(p=>[f.a,f.b].includes(p.id)&&p.romance||p.romance&&[f.a,f.b].includes(p.romance.partnerId))&&
       !shelterFamilyExpecting(s,f.a,f.b)));
     const rooms=s.rooms.filter(r=>roomReady(r)&&families.filter(f=>f.room===r.id).every(f=>replaceable.has(f)))
@@ -12679,7 +16325,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const population=s.residents.filter(p=>p.deadAt===null).length+s.births.length+shelterRecoveringPopulation(s);
     const limit=shelterStaffMode==='population'?Math.min(shelterPopulationTarget??0,m.populationCap):m.populationCap;
     const dormRooms=new Set(s.rooms.filter(r=>r.type==='quarters'&&r.builtAt<=m.now&&r.upgradeAt===null&&!r.incident&&!r.unpowered).map(r=>r.id));
-    return s.residents.filter(p=>dormRooms.has(p.roomId)&&p.deadAt===null&&p.away===null&&p.adultAt<=m.now&&!reserved.has(p.id)&&
+    return s.residents.filter(p=>!p.locked&&dormRooms.has(p.roomId)&&p.deadAt===null&&p.away===null&&p.adultAt<=m.now&&!reserved.has(p.id)&&
       (p.familyCooldownUntil==null||Number.isFinite(p.familyCooldownUntil))&&
       (!p.romance||expecting.has(p.id))&&
       shelterHealth(p)?.hp>=.6*shelterHealth(p)?.max&&typeof p.name==='string'&&shelterNameUnique(s,p)&&
@@ -12691,7 +16337,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   function shelterRestingWorkers(m,campaign) {
     if(shelterStaffMode==='off'||shelterStaffHold||campaign.defense?.busy)return [];
     campaign=shelterEmploymentReservations(m,campaign);
-    return m.state.residents.filter(p=>p.roomId===null&&p.deadAt===null&&p.away===null&&p.adultAt<=m.now&&!p.romance&&
+    return m.state.residents.filter(p=>!p.locked&&p.roomId===null&&p.deadAt===null&&p.away===null&&p.adultAt<=m.now&&!p.romance&&
       !campaign.reserved?.includes(p.id)&&!campaign.dailyReserved?.includes(p.id)&&
       shelterHealth(p)?.hp>=.6*shelterHealth(p)?.max&&typeof p.name==='string'&&shelterNameUnique(m.state,p)).map(p=>p.id);
   }
@@ -12745,7 +16391,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(shelterStaffMode==='population'&&shelterPopulationTarget===null)return '人口目标无效，本轮只收取奖励，请重新设置目标';
     return '';
   }
-  function shelterFamilyHandoff(m,plan) {
+  function shelterFamilyHandoff(m,plan,workshopReady=null) {
     if(shelterStaffMode!=='population'||shelterStaffHold||shelterPending||shelterState.pair||shelterState.swap||
         plan.defense?.busy||plan.familySupplyPlanning)return null;
     const state=m.state,families=shelterState.families||[],roles=shelterState.campaign?.roles||[];
@@ -12754,18 +16400,26 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       ...(shelterState.campaign?.defense||[]).map(entry=>entry.id)]);
     for(const family of families){
       const ids=[family.a,family.b],pair=ids.map(id=>state.residents.find(person=>person.id===id));
+      if(workshopReady&&!ids.every(id=>workshopReady.includes(id)))continue;
       if(pair.some(person=>!person)||!shelterParentPairAllowed(m,pair,shelterState.parentPreparation,true)||
           !shelterParentKinship(state)(...pair)||!pair.some(person=>person.roomId!==family.room)||
           (shelterState.pairBlocks||[]).some(block=>block.until>Date.now()&&familyKey(block.a,block.b)===familyKey(...ids)))continue;
       const room=state.rooms.find(room=>room.id===family.room);
       if(!active(room)||room.type!=='quarters'||state.births.some(birth=>birth.roomId===room.id||shelterBirthParents(state,birth)?.some(id=>ids.includes(id)))||
           state.residents.some(person=>person.deadAt===null&&person.adultAt<=m.now&&person.roomId===room.id&&!ids.includes(person.id)))continue;
-      let release=null,nurse=null;
+      let release=null,nurse=null,worker=null;
       if(!pair.every(person=>{
         const health=shelterHealth(person),post=state.rooms.find(entry=>entry.id===person.roomId);
         if(person.deadAt!==null||person.away!==null||person.adultAt>m.now||!health||health.hp<.6*health.max||
             person.happiness<50||person.romance||person.familyCooldownUntil>m.now||held.has(person.id)||
             !shelterResidentIdentity(state,person)||person.roomId!==null&&!active(post))return false;
+        if(workshopReady){
+          if(person.locked||plan.reserved?.includes(person.id)||post?.type==='medbay')return false;
+          if(post?.type==='workshop'){
+            if(!roles.some(role=>role.id===person.id&&role.room===post.id&&role.role==='workshop'&&!role.historical))return false;
+            worker??=person;return true;
+          }
+        }
         if(post?.type==='medbay'){
           const action=plan.actions?.find(action=>action.kind==='assign'&&action.role==='medical-release'&&action.id===person.id&&action.from===post.id);
           if(!roles.some(role=>role.id===person.id&&role.room===post.id&&role.role==='medical'&&!role.historical))return false;
@@ -12782,6 +16436,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       const output=shelterProductionWithout(m,absent);
       const enough=production=>Object.keys(supply.demand).every(key=>production[key]>=supply.demand[key]*1.2-1e-9);
       if(!supply.allowed||!supply.growthAllowed||!enough(output))continue;
+      if(workshopReady)return {room:room.id,pair:family,worker,supply};
       if(!nurse)return {room:room.id,pair:family,release};
       const rotation=plan.medicalRotation,post=rotation.vacancies.includes(nurse.roomId)?nurse.roomId:rotation.vacancies[0];
       const replacement=rotation.covered?null:rotation.candidates.find(id=>!absent.has(id)&&!held.has(id)&&
@@ -12795,17 +16450,35 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     return null;
   }
-  function shelterPreparedHandoff(m,plan) {
+  function shelterPreparedHandoff(m,plan,requiredId=null) {
     if(shelterStaffMode!=='population'||shelterStaffHold||shelterPending||shelterState.pair||shelterState.swap||plan.defense?.busy||!shelterParentCohorts(shelterState.parentPreparation).length)return false;
     const families=shelterState.families||[];
     return Boolean(shelterReadyParentPair(m,shelterState,shelterPopulationTarget,pair=>{
       const ids=[pair.a,pair.b],key=familyKey(...ids);
-      if(families.some(family=>familyKey(family.a,family.b)===key)||
+      if(requiredId!==null&&!ids.includes(requiredId)||families.some(family=>familyKey(family.a,family.b)===key)||
           (shelterState.pairBlocks||[]).some(block=>block.until>Date.now()&&familyKey(block.a,block.b)===key))return false;
       const context=populationPairingContext(m,families,person=>ids.includes(person.id)&&!plan.dailyReserved?.includes(person.id)&&!plan.reserved?.includes(person.id));
       return context.candidates.length===2&&populationCanHouse(m,families,context.candidates)&&
         Boolean(populationPairingChoice(m,families,context,context.candidates,shelterParentAssessment(m,context.candidates)));
     }));
+  }
+  function shelterFamilySupplyRelief(model,campaign,options,readyFamilies) {
+    const first=options[0],state=model.state,includesFirst=pair=>pair.a===first.id||pair.b===first.id;
+    const original=readyFamilies.find(includesFirst);
+    const pair=original||(shelterStaffMode==='population'&&shelterParentCohorts(shelterState.parentPreparation).find(includesFirst));
+    if(!pair||!shelterParentPrepared(model,pair))return null;
+    const ids=[pair.a,pair.b],people=state.residents.filter(person=>ids.includes(person.id));
+    if(people.some(person=>person.locked||person.romance||person.roomId!==null&&
+        !state.rooms.some(room=>room.id===person.roomId&&room.type==='scrap')))return null;
+    const substitute=options.find(option=>!ids.includes(option.id)&&(option.from===null||
+      state.rooms.some(room=>room.id===option.from&&room.type==='scrap')));
+    if(!substitute)return null;
+    const production=shelterSwapProjection(model,[substitute]);
+    if(!production)return null;
+    const residents=state.residents.map(person=>person.id===substitute.id?{...person,roomId:substitute.room}:person);
+    const after={...model,production,state:{...state,residents}};
+    const canReturn=original?populationCanHouse(after,shelterState.families||[],people):shelterPreparedHandoff(after,campaign,first.id);
+    return canReturn?{...substitute,reason:`${substitute.reason}，为满属性父母保留离岗条件`}:null;
   }
   function shelterIdleEmploymentChoice(m,campaign) {
     // Fill usable production seats with idle adults, including parents still on
@@ -12827,7 +16500,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const held=new Set([...(campaign.reserved||[]),...(campaign.dailyReserved||[]),...romance,
       ...shelterGrowthEmployment(m,shelterState).protectedResidents,...(shelterState.campaign?.defense||[]).map(d=>d.id),
       ...s.births.flatMap(b=>shelterBirthParents(s,b)||[])]),dorm=new Set(shelterDormWorkers(m,campaign));
-    let pool=s.residents.filter(p=>(p.roomId===null||dorm.has(p.id))&&p.deadAt===null&&p.away===null&&p.adultAt<=m.now&&
+    let pool=s.residents.filter(p=>!p.locked&&(p.roomId===null||dorm.has(p.id))&&p.deadAt===null&&p.away===null&&p.adultAt<=m.now&&
       (p.familyCooldownUntil==null||Number.isFinite(p.familyCooldownUntil))&&
       !p.romance&&!held.has(p.id)&&shelterHealth(p)?.hp>=.6*shelterHealth(p)?.max&&shelterResidentIdentity(s,p));
     if(!pool.length)return null;
@@ -12835,8 +16508,17 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       const p=s.residents.find(person=>person.id===id);return p&&s.rooms.some(r=>r.id===p.roomId&&['power','water','diner'].includes(r.type))&&
         !shelterDepartureSafe(m,[id]);}))&&shelterCampaignSchedule(m).parentTrainingRelief)return null;
     if(shelterFamilyHandoff(m,campaign)||shelterPreparedHandoff(m,campaign))return null;
-    if(campaign.fastEmployment&&families.some(family=>[family.a,family.b].some(id=>shelterState.campaign?.roles?.some(role=>role.id===id&&role.role==='medical'&&!role.historical)))&&
-        (shelterCampaignSchedule(m).choice?.familyMedical||shelterFamilyHandoff(m,shelterCampaignSchedule(m))))return null;
+    const familyDuty=campaign.fastEmployment&&families.some(family=>shelterState.campaign?.roles?.some(role=>{
+      if(role.historical||![family.a,family.b].includes(role.id))return false;
+      if(role.role==='medical')return true;
+      const partner=role.id===family.a?family.b:family.a;
+      return role.role==='workshop'&&shelterStaffMode==='population'&&pool.some(person=>person.id===partner);
+    }));
+    if(familyDuty){
+      const schedule=shelterCampaignSchedule(m),choice=schedule.choice;
+      const workshopReturn=choice?.role==='workshop-release'&&s.rooms.some(room=>room.id===choice.room&&room.type==='quarters');
+      if(choice?.familyMedical||workshopReturn||shelterFamilyHandoff(m,schedule))return null;
+    }
     const model={...m,trainingDestinations:campaign.trainingDestinations||[]},demand=shelterGrowthNeeds(m).demand;
     const shortage=shelterSupplyShortages(m,demand);
     // Full basic stock does not remove ongoing consumption or committed growth.
@@ -12846,8 +16528,17 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       r.builtAt<=m.now&&r.upgradeAt===null&&!r.incident&&!r.unpowered&&
       s.residents.filter(p=>p.deadAt===null&&p.adultAt<=m.now&&p.roomId===r.id).length<shelterStaffCapacity(model,r));
     if(campaign.checkSoloDeparture&&rooms.length){
-      const departing=new Set(shelterCampaignSchedule(m).departureResidents);
+      const departing=new Set(shelterCampaignSchedule(m,true).departureResidents);
       pool=pool.filter(person=>!departing.has(person.id));
+      if(!pool.length)return null;
+    }
+    const material=campaign.fastEmployment&&shelterState.campaign?.materials;
+    if(material&&material.vaultNo===m.view.vaultNo&&shelterConstruction.upgrade&&!shortage.length&&rooms.length&&
+        s.rooms.some(room=>room.type==='workshop'&&room.builtAt<=m.now&&room.upgradeAt===null&&!room.unpowered&&!room.incident&&
+          s.residents.filter(person=>person.roomId===room.id&&person.deadAt===null&&person.adultAt<=m.now).length<room.width*2)){
+      const hire=shelterCampaignSchedule(m).actions.find(action=>action.role==='workshop'&&action.materials?.id===material.id&&
+        action.materials.type===material.type&&action.materials.level===material.level);
+      if(hire)pool=pool.filter(person=>person.id!==hire.id);
       if(!pool.length)return null;
     }
     for(const resource of resources){
@@ -12892,7 +16583,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         !shelterConstruction.upgrade||shelterPending||shelterStaffMode==='off'||shelterStaffHold||campaign.defense?.busy||
         campaign.populationFamilySupply||shelterState.pair||shelterState.swap||
         m.state.rooms.some(r=>r.incident||r.builtAt>m.now||r.upgradeAt!==null))return null;
-    const policy=shelterConstructionPolicy(shelterConstruction,shelterState,shelterPending,Date.now(),m.now);
+    const policy=shelterConstructionPolicy(shelterConstruction,shelterState,shelterPending,Date.now(),m.now,m);
     const s=m.state,target=shelterConstructionStockTarget(original.cost,policy);
     // 人口模式先完成本阶段人口和成年子女就业，再把富余建设资金用于备料提速。
     // 早期口粮/岗位与工坊共用预算，单个项目省时不能以延后人口生产力为代价。
@@ -12971,7 +16662,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const record={...shelterState.campaign,roles:[...(shelterState.campaign?.roles||[])]},workers=[];
     const cfg={...shelterCampaign,workshop:true,partsTarget:target.parts,workshopProject:original.id,
       workshopScrapReserve:target.scrap,
-      partsReserve:shelterConstructionPolicy(shelterConstruction,shelterState,shelterPending,Date.now(),m.now).partsReserve};
+      partsReserve:shelterConstructionPolicy(shelterConstruction,shelterState,shelterPending,Date.now(),m.now,m).partsReserve};
     // 用同一补员规则逐个预演，联合核对供料、日目标、原工程最后一名生产者和离岗供应。
     // 只修改副本，候选工人在实际完工前继续原岗生产。
     for(let i=0;i<2;i++){
@@ -13529,6 +17220,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         `${preparation ? '原家庭返宿舍前安排接替，' : ''}${constructionPower&&resource==='power'?'为近期工程预留供电，':''}补足${shelterResources[resource]}供应`);
       const support=!preparation&&resource==='power'?constructionProject?.powerStaffing:null;
       const choice = support?options.find(c=>c.id===support.id&&c.room===support.room&&c.from===support.from):options[0];
+      if(choice&&options.length>1&&familyMode&&!preparation&&!shelterState.pair&&!campaign.defense?.busy&&
+          ['food','water'].includes(resource)&&supplyProduction[resource]>=dailySupply[resource]*1.2-1e-9){
+        const relief=shelterFamilySupplyRelief(staffModel,campaign,options,readyFamilies);
+        if(relief)return relief;
+      }
       if (choice) return choice;
     }
     if(!shortages.length&&!preparation)for(const goal of campaign.dailyProduction||[]){
@@ -13598,7 +17294,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         (validShelterMaterials(material)&&material.vaultNo===m.view.vaultNo&&material.id===project.id&&material.type===project.type&&material.level===project.level||
           project.type==='scrap'&&!project.levelTarget&&campaign.workshopWorkers.length>0)&&
         shelterConstructionStockTarget(project.cost,
-          shelterConstructionPolicy(shelterConstruction,shelterState,shelterPending,Date.now(),m.now)).parts>s.resources.parts&&m.production.parts>0)?
+          shelterConstructionPolicy(shelterConstruction,shelterState,shelterPending,Date.now(),m.now,m)).parts>s.resources.parts&&m.production.parts>0)?
       s.residents.filter(p=>p.roomId===project.id&&home(p)&&rate(p,byRoom(p.roomId))>0):[];
     const retainedProducer=projectWorkers.length===1?projectWorkers[0].id:null;
     // 当前备料工程的增产以原岗位有人为前提；不能为邻房短期增产抽空它，再撤工坊、补岗、重开备料。
@@ -13643,22 +17339,26 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if (scrap&&(preparation||scrap.gain>=scrapThreshold)) return scrap;
     if (!preparation && planShelterSwap(staffModel,growthPool)) return shelterSwapStep(staffModel,eligible);
     if(!preparation&&!shortages.length&&shelterOptimize){
-      const leveling=shelterProductionLeveling(staffModel,growthPool);
+      const leveling=shelterProductionLeveling(staffModel,growthPool,s.explorers?.length?shelterClaimReserve(m):null);
       if(leveling&&shelterSwapProjection(staffModel,[{id:leveling.id,room:leveling.room}])&&
           shelterFamilySupplyPreserved(staffModel,[leveling]))return leveling;
     }
     const lowMoodFamilies=families.filter(f=>[f.a,f.b].some(id=>s.residents.find(p=>p.id===id)?.happiness<50)).length;
     shelterStaffNote = (familyMode ? `已记住 ${families.length} 对原配对。${lowMoodFamilies?`${lowMoodFamilies} 对心情不足50，需恢复后才能继续生育。`:''}` : '')+
       (shortages.length ? `${preparation ? '原家庭离岗后' : ''}尚缺供应：${shortages.map(k=>`${shelterResources[k]}时产 ${supplyProduction[k].toFixed(1)}/目标 ${(staffDemand[k]*1.2).toFixed(1)}`).join('、')}。${allocation?.note || '本轮没有找到可安全补足的调岗。'}` :
-        allocation?.note || '当前未找到可执行的增产调岗；培养感情、父母身份未确认的待产家庭、受伤和特殊岗位保持原安排。');
+        allocation?.note || (shelterOptimize&&!preparation?'本轮有界比较未找到可执行的更优分配；仅检查直接调岗、两人换岗和集中练级，未穷尽全部排列，不代表已经最优。':
+          '当前未找到可执行的增产调岗；培养感情、父母身份未确认的待产家庭、受伤和特殊岗位保持原安排。'));
     return null;
   }
   function shelterExploreStep(m) {
     const plan=shelterExplorerCandidates(m),holds=[...plan.notes];
+    const fits=shelterRewardCapacity(m,shelterCollectionHorizon());
     shelterExploreNote='';
     for(const choice of plan.ready) {
+      if(m.worldPreview&&!shelterWorldExploreAllowed(m,'explore',choice.id))continue;
       if(shelterExploreSkipped.has(choice.id)){holds.push(shelterExploreSkipped.get(choice.id));continue;}
-      if(!shelterFits(m,choice.reward,choice.items)){holds.push(`#${choice.residentId} 背包入库可能溢出，保留奖励`);continue;}
+      const shortages=[];
+      if(!fits(choice.reward,choice.items,shortages)){holds.push(`#${choice.residentId} 背包入库可能溢出，需腾出：${shortages.join('、')}`);continue;}
       const tab=shelterReadyTab(m,'废土');
       if(!tab)return true;
       if(tab.getAttribute('aria-selected')!=='true') {
@@ -14053,8 +17753,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     offer(key,label,()=>{
       if(shelterWorkConfirm!==w||w.pending()?.id!==w.id||w.manual)return;
       shelterConfirmationTrace(w,'confirm-click');
-      w.clicked=true;captureShelterAction=w.capture;
-      try{confirm.click();}finally{queueMicrotask(()=>{if(captureShelterAction===w.capture)captureShelterAction=null;});}
+      w.clicked=true;captureShelterAction=w.capture;w.capture.confirming=true;
+      try{confirm.click();}finally{
+        queueMicrotask(()=>{if(captureShelterAction===w.capture)captureShelterAction=null;});
+        setTimeout(()=>{w.capture.confirming=false;},0);
+      }
     });return true;
   }
   document.addEventListener('click',event=>{
@@ -14108,7 +17811,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if(shelterSocialWork)shelterSocialWork.closing=true;
       shelterSocialSkipped.add(p.target);
       shelterSocialNote='原互助尚未发送，已释放预留；原准备结束或刷新页面后重新核对';
-    }else shelterCaravanNote='原商队尚未发送，已释放物资预留；原准备结束或刷新页面后重新核对';
+    }else{
+      if(shelterVisitPeriod)shelterVisitPeriod.caravanUnsent=true;
+      shelterCaravanNote='原商队尚未发送，已释放物资预留；原准备结束或刷新页面后重新核对';
+    }
     cancelQueued();schedule();
     log.add('shelter-aux-preparation-recovered','已核实未发送的辅助操作恢复',
       {kind,operation:p.id,phase:p.lifecycle.phase,pageChanged:p.lifecycle.page!==claimPageId});
@@ -14288,7 +17994,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   }
   function validShelterCaravan(value) {
     const p=value?.pending;
-    return objectState(value)&&(p==null||objectState(p)&&typeof p.id==='string'&&typeof p.day==='string'&&
+    return objectState(value)&&(value.sodaDay===undefined||Number.isSafeInteger(value.sodaDay))&&
+      (p==null||objectState(p)&&typeof p.id==='string'&&typeof p.day==='string'&&
+      (p.sodaDay===undefined||Number.isSafeInteger(p.sodaDay)&&(p.tokens===undefined||p.tokens===0&&p.incomeReward?.['避难所汽水']===1))&&
       Number.isSafeInteger(p.vaultNo)&&p.vaultNo>0&&Number.isSafeInteger(p.slot)&&p.slot>=0&&Number.isFinite(p.at)&&
       objectState(p.cost)&&['scrap','parts'].every(k=>Number.isSafeInteger(p.cost[k])&&p.cost[k]>=0)&&
       (p.key===undefined||/^[A-Za-z0-9-]{8,64}$/.test(p.key))&&validShelterAuxLifecycle(p)&&
@@ -14296,36 +18004,77 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       (p.incomeReward===undefined||objectState(p.incomeReward)&&Object.entries(p.incomeReward).every(([k,v])=>
         ['代币','避难所商队代币','避难所汽水','避难所商队装备','避难所金额待核对'].includes(k)&&Number.isSafeInteger(v)&&v>=0)));
   }
-  let shelterCaravanRead=null,shelterCaravanLoading=null,shelterCaravanNote='';
+  let shelterCaravanRead=null,shelterPaidOffers=null,shelterCaravanLoading=null,shelterCaravanNote='',shelterIndustryLoading=null;
   function cancelShelterAuxReads() {
+    shelterIndustryLoading?.abort();shelterIndustryLoading=null;
     for(const read of shelterSocialReads.values())read.controller?.abort();
     shelterSocialReads=new Map();
-    shelterCaravanLoading?.abort();shelterCaravanLoading=null;shelterCaravanRead=null;
+    shelterCaravanLoading?.abort();shelterCaravanLoading=null;shelterCaravanRead=null;shelterPaidOffers=null;
   }
-  function shelterCaravanStep(m,dialogs) {
+  function shelterCaravanOffersCurrent(m,read) {
+    if(!read||read.vaultNo!==m.view.vaultNo||read.sodaDay!==shelterSodaDay(m.now)||read.day!==m.state.daily.day||
+      read.level!==m.view.progress?.level||Date.now()<read.at||Date.now()-read.at>60000)return null;
+    return read.data.offers;
+  }
+  function shelterSodaOrderCurrent(m) {
+    const day=shelterSodaDay(m.now);
+    if(shelterState.caravan?.pending)return null;
+    if(shelterState.caravan?.sodaDay===day)return {delivered:true,confirmed:true};
+    const offers=shelterCaravanOffersCurrent(m,shelterCaravanRead);
+    if(!offers)return null;
+    const order=shelterSodaOffer(offers);
+    return order&&!order.delivered?{...order,auto:shelterCampaign.caravanSoda===true}:order;
+  }
+  function shelterSodaOrderText(m) {
+    const order=m.sodaOrder;
+    if(shelterState.caravan?.pending)return '原单待核对，不再交付。';
+    if(!order)return shelterCaravanNote||'待核对当日订单，暂停工程。';
+    if(order.delivered)return order.confirmed?'已确认 1 瓶绑定汽水。':'今日已交付，不推算汽水。';
+    const gap=key=>Math.max(0,Math.ceil(order[key]-m.state.resources[key]));
+    return `预留 ${order.scrap} 废料、${order.parts} 零件（仅订单还缺 ${gap('scrap')} 废料、${gap('parts')} 零件）；`+
+      (shelterCaravanNote||(!shelterCampaign.caravanSoda?'仅预留，请手动选装备/补给':shelterSodaTrade(m,shelterConstruction,shelterState,Date.now())||'待核对装备/补给'));
+  }
+  function shelterSodaButton(order) {
+    const section=locator.pick([...document.querySelectorAll('section')].filter(node=>visible(node)&&textOf(node.querySelector('h2'))==='今日商队'));
+    if(!section)return null;
+    const choices=[...section.querySelectorAll('input[type="radio"][name="caravan-reward"]')].filter(field=>field.checked);
+    if(choices.length!==1||choices[0].disabled||textOf(choices[0].closest('label'))!=='装备/补给')return null;
+    const {scrap,parts,itemTier}=order;
+    const expected=`★★★交付${scrap}废料+${parts}零件返还${Math.floor(scrap/5)}废料、${Math.floor(parts/5)}零件+1件至少${itemTier}档装备+1瓶绑定汽水。不支付代币。交付`;
+    const row=locator.pick([...section.querySelectorAll('li')].filter(node=>visible(node)&&textOf(node).replace(/[\s,]/g,'')===expected));
+    return buttonIn(row,'交付');
+  }
+  function shelterCaravanStep(m,dialogs,soda=false,quoteOnly=false) {
     if(shelterRecoverAuxPrepared('caravan',m))return true;
     const record=shelterState.caravan||{},pending=record.pending;
     if(pending){
+      if(pending.vaultNo!==m.view.vaultNo)return false;
       if(pending.tokens!==undefined){
         const ledger=shelterState.constructionLedger||[];
         saveShelter({...shelterState,constructionLedger:ledger.some(e=>e.id===pending.id)?ledger:
-          [...ledger,{id:pending.id,at:Date.now(),...pending.cost}],caravan:{...record,pending:null}});
+          [...ledger,{id:pending.id,at:Date.now(),...pending.cost}],caravan:{...record,pending:null,
+            ...(pending.sodaDay!==undefined?{sodaDay:pending.sodaDay}:{})}});
         shelterCaravanNote=`商队原回执确认到账 ${pending.tokens} 代币${pending.tokens===0?'；补给以网页回执为准':''}`;
         if(pending.key)void shelterAuxRecordIncome('caravan',pending.vaultNo,pending.key,
           pending.incomeReward||{代币:pending.tokens,'避难所商队代币':pending.tokens},
           {slot:pending.slot,cost:pending.cost,tokens:pending.tokens});
-        cancelShelterRead();return true;
+        shelterPaidOffers=pending.sodaDay!==undefined?shelterCaravanRead:null;
+        shelterCaravanRead=null;cancelShelterRead();return true;
       }
       if(Date.now()-pending.at<15000){say('等待原商队交付回执，不重复发送');return true;}
       shelterCaravanNote='商队原交付结果未知，保留物资预留；不重交或以新一天订单猜测旧结果';
       return false;
     }
     if(captureShelterCaravan?.cancelled){shelterCaravanNote='等待旧商队准备结束；其他玩法继续，刷新页面也可重新核对';return false;}
-    if(!shelterCampaign.dailyGoals||!shelterCampaign.caravanDaily||dialogs.length||shelterEmergency()||shelterPending||
+    const authorized=()=>soda?m.worldPreview&&shelterConstruction.worldGrowth&&shelterCampaign.caravanReserve&&
+      !shelterStaffHold&&!shelterCampaignHeld&&!shelterConstructionHeld&&!shelterWorldBlock(m,shelterConstruction,true):
+      !m.worldPreview&&shelterCampaign.dailyGoals&&shelterCampaign.caravanDaily;
+    if(!authorized()||dialogs.length||shelterEmergency()||shelterPending||
       Date.now()<shelterExploreManualUntil||shelterCaravanNote)return false;
-    const goal=shelterDailyGoals(m).goals.find(g=>g.key==='caravan'&&!g.claimed&&g.remaining>0);
-    if(!goal)return false;
-    if(!shelterCaravanRead||Date.now()-shelterCaravanRead.at>10000){
+    const goal=!soda&&shelterDailyGoals(m).goals.find(g=>g.key==='caravan'&&!g.claimed&&g.remaining>0);
+    if(soda?record.sodaDay===shelterSodaDay(m.now):!goal)return false;
+    if(!shelterCaravanRead||Date.now()-shelterCaravanRead.at>10000||shelterCaravanRead.sodaDay!==shelterSodaDay(m.now)||
+      shelterCaravanRead.level!==m.view.progress?.level||shelterCaravanRead.vaultNo!==m.view.vaultNo){
       if(shelterCaravanLoading){say('读取今日商队订单');return true;}
       const entryAt=shelterEntryAt;
       const current=()=>shelterCaravanLoading===controller&&shelterEntryAt===entryAt&&enabled&&shelterEnabled&&active&&!pageFrozen&&inShelter()&&!accountStopReason();
@@ -14339,33 +18088,56 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           if(!current())return;
           if(!Array.isArray(data.offers)||new Set(data.offers.map(o=>o.slot)).size!==data.offers.length||data.offers.some(o=>
             !Number.isSafeInteger(o.slot)||o.slot<0||!['scrap','parts','reward'].every(k=>Number.isSafeInteger(o[k])&&o[k]>=0)||typeof o.delivered!=='boolean'))throw Error('商队订单资料不完整');
-          shelterCaravanRead={at:Date.now(),day:m.state.daily.day,data};
+          shelterCaravanRead={at:Date.now(),day:m.state.daily.day,sodaDay:shelterSodaDay(m.now),vaultNo:m.view.vaultNo,level:m.view.progress?.level,data};
+          if(soda&&shelterRead?.model===m)shelterRead.world=renderShelterWorld(m);
         }).catch(()=>{if(current())shelterCaravanNote='商队资料暂不可核对，本轮不交付';})
         .finally(()=>{controller.close();if(shelterCaravanLoading===controller){shelterCaravanLoading=null;schedule();}});
       return true;
     }
-    if(shelterCaravanRead.day!==m.state.daily.day||!shelterRewardPeriodCurrent('daily',m.now,shelterRead.at))return false;
-    const project=shelterDevelopmentPlan(m,shelterPopulationTarget,shelterCampaignSchedule(m),shelterLevelTarget).next.project;
-    const plan=shelterCaravanPlan(m,goal,shelterCaravanRead.data.offers,shelterConstruction,shelterState,shelterPending,Date.now(),project);
-    if(!plan.choice){shelterCaravanNote=plan.reason;return false;}
-    const chosen=plan.choice,tab=shelterReadyTab(m,'商队');if(!tab)return !shelterUiSkipped.has('商队');
+    if(quoteOnly||shelterCaravanRead.day!==m.state.daily.day||!shelterRewardPeriodCurrent('daily',m.now,shelterRead.at))return false;
+    let chosen;
+    if(soda){
+      chosen=shelterSodaOrderCurrent(m);
+      if(!chosen||chosen.delivered||!shelterCampaign.caravanSoda||shelterSodaTrade(m,shelterConstruction,shelterState,Date.now()))return false;
+    }else{
+      const project=shelterDevelopmentPlan(m,shelterPopulationTarget,shelterCampaignSchedule(m),shelterLevelTarget).next.project;
+      const plan=shelterCaravanPlan(m,goal,shelterCaravanRead.data.offers.filter(row=>row.difficulty!==3),shelterConstruction,shelterState,shelterPending,Date.now(),project);
+      if(!plan.choice){shelterCaravanNote=plan.reason;return false;}
+      chosen=plan.choice;
+    }
+    const tab=shelterReadyTab(m,'商队');if(!tab)return !shelterUiSkipped.has('商队');
     if(tab.getAttribute('aria-selected')!=='true'){offer('shelter:caravan-tab','核对今日商队交付',()=>tab.click());return true;}
-    const rows=[...document.querySelectorAll('li')].filter(li=>visible(li)&&textOf(li).replace(/,/g,'').includes(`交付 ${chosen.scrap} 废料`));
-    const row=locator.pick(rows.filter(li=>chosen.parts?textOf(li).replace(/,/g,'').includes(`+ ${chosen.parts} 零件`):!textOf(li).includes('零件')));
-    const button=buttonIn(row,'交付');if(!usable(button)){shelterCaravanNote='无法唯一匹配当日订单与交付按钮，本轮保留物资';return false;}
+    let button;
+    if(soda)button=shelterSodaButton(chosen);
+    else{
+      const rows=[...document.querySelectorAll('li')].filter(li=>visible(li)&&textOf(li).replace(/,/g,'').includes(`交付 ${chosen.scrap} 废料`));
+      const row=locator.pick(rows.filter(li=>chosen.parts?textOf(li).replace(/,/g,'').includes(`+ ${chosen.parts} 零件`):!textOf(li).includes('零件')));
+      button=buttonIn(row,'交付');
+    }
+    if(!usable(button)){
+      shelterCaravanNote='无法唯一匹配当日订单与交付按钮，本轮保留物资';
+      if(soda)shelterRead.world=renderShelterWorld(m);
+      return false;
+    }
     const key='shelter:caravan:'+chosen.slot;
     if(queued?.key===key&&Date.now()>=queued.dueAt&&Date.now()-shelterRead.at>1500){offered=true;readShelter();return true;}
-    offer(key,'交付最低成本每日商队订单',()=>{
+    const quote=shelterCaravanRead;
+    offer(key,soda?'三星商队：装备/补给换 1 瓶绑定汽水':'交付最低成本每日商队订单',()=>{
+      if(soda&&(shelterSodaButton(chosen)!==button||shelterRead?.model!==m||!authorized()||!shelterCampaign.caravanSoda||
+        JSON.stringify(chosen)!==JSON.stringify(m.sodaOrder)||shelterSodaTrade(m,shelterConstruction,shelterState,Date.now())))return;
       const p={id:crypto.randomUUID(),day:m.state.daily.day,vaultNo:m.view.vaultNo,slot:chosen.slot,at:Date.now(),cost:{scrap:chosen.scrap,parts:chosen.parts},
+        ...(soda?{sodaDay:shelterSodaDay(m.now)}:{}),
         lifecycle:{version:1,phase:'prepared',page:claimPageId}};
-      saveShelter({...shelterState,caravan:{pending:p}});
+      saveShelter({...shelterState,caravan:{...record,pending:p}});
       const capture={sent:false,bind(body){
         shelterWriteGuard();
-        if(capture.sent||capture.cancelled||Date.now()-p.at>=15000||!enabled||!active||!shelterEnabled||!shelterCampaign.dailyGoals||!shelterCampaign.caravanDaily||accountStopReason()||
+        if(capture.sent||capture.cancelled||Date.now()-p.at>=15000||!enabled||!active||!shelterEnabled||!authorized()||accountStopReason()||
           !inShelter()||shelterState.vaultNo!==p.vaultNo||shelterState.caravan?.pending?.id!==p.id||
-          !shelterRewardPeriodCurrent('daily',m.now,shelterRead.at)||Object.keys(body).sort().join(',')!=='idempotencyKey,slot'||
+          !shelterRewardPeriodCurrent('daily',m.now,shelterRead?.at)||Object.keys(body).sort().join(',')!==(soda?'idempotencyKey,rewardMode,slot':'idempotencyKey,slot')||
+          soda&&(!shelterCampaign.caravanSoda||body.rewardMode!=='supplies'||quote!==shelterCaravanRead||Date.now()-quote.at>10000||
+            shelterRead?.model!==m||Date.now()-shelterRead.at>2500||Date.now()<shelterExploreManualUntil||shelterPending||pageFrozen)||
           body.slot!==p.slot||!/^[A-Za-z0-9-]{8,64}$/.test(body.idempotencyKey))throw Error('商队原请求不匹配');
-        saveShelter({...shelterState,caravan:{pending:{...p,key:body.idempotencyKey,
+        saveShelter({...shelterState,caravan:{...record,pending:{...p,key:body.idempotencyKey,
           lifecycle:{version:1,phase:'request-bound',page:claimPageId,requestKey:body.idempotencyKey,boundAt:Date.now()}}}});capture.sent=true;
       },fail(){if(captureShelterCaravan===capture)captureShelterCaravan=null;shelterCaravanNote='商队请求绑定失败，核对原准备与物资预留';schedule();},result(status,body){
         if(captureShelterCaravan===capture)captureShelterCaravan=null;
@@ -14374,8 +18146,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           shelterReload();const current=shelterState.caravan?.pending;
           if(!capture.sent||current?.id!==p.id||current.vaultNo!==p.vaultNo||shelterState.vaultNo!==p.vaultNo||!current.key)return;
           if(Number.isInteger(status)&&status>=200&&status<300&&body?.code!=='retry'&&Number.isSafeInteger(body?.tokens)&&body.tokens>=0){
-            const incomeReward=shelterAuxIncomeReward('caravan',{slot:p.slot,idempotencyKey:current.key},status,body);
-            saveShelter({...shelterState,caravan:{pending:{...current,tokens:body.tokens,incomeReward}}});cancelShelterRead();
+            if(soda&&(body.tokens!==0||body.fallback?.boundSoda!==1))return;
+            const incomeReward=shelterAuxIncomeReward('caravan',{slot:p.slot,idempotencyKey:current.key,...(soda?{rewardMode:'supplies'}:{})},status,body);
+            saveShelter({...shelterState,caravan:{...record,pending:{...current,tokens:body.tokens,incomeReward}}});cancelShelterRead();
           }
         }catch{pauseShelter('商队回执无法保存，保留原记录');}finally{schedule();}
       }};
@@ -14383,7 +18156,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       try{button.click();}catch(error){capture.cancelled=true;throw error;}
     });return true;
   }
-  function shelterCampaignSchedule(m) {
+  function shelterCampaignSchedule(m,departuresOnly=false) {
     // 同一次同步检查中的多处防守、人员、建设和提交核对共享同一规划。
     // 下一次检查重新计算；任何设置、记录或读取身份变化也立即使缓存失效。
     if(shelterStaffMode==='population'&&!shelterStaffHold&&!shelterPending&&
@@ -14396,6 +18169,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       shelterStaffMode,shelterStaffHold,shelterPopulationTarget,shelterLevelTarget,shelterGear,shelterOptimize,
       shelterRead?.startedAt,shelterSocialNote,shelterCaravanNote,shelterConstructionTurnAvailable()];
     if(cache?.inputs?.every((value,i)=>value===inputs[i]))return cache.plan;
+    if(departuresOnly){
+      if(cache?.departures?.inputs.every((value,index)=>value===inputs[index]))return cache.departures.plan;
+      const plan=shelterCampaignScheduleFresh(m,true);
+      if(cache)cache.departures={inputs,plan};
+      return plan;
+    }
     let plan=shelterCampaignScheduleFresh(m);
     if(plan.adoptions?.length&&shelterStaffMode!=='off'&&!shelterStaffHold&&!shelterPending){
       const previous=shelterState.campaign||{roles:[],trips:[],attempts:[],heals:[],trainingRest:[]};
@@ -14408,11 +18187,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(cache){cache.inputs=inputs;cache.plan=plan;}
     return plan;
   }
-  function shelterCampaignScheduleFresh(m) {
+  function shelterCampaignScheduleFresh(m,departuresOnly=false) {
     const familyReserved=[...(shelterState.pair?[shelterState.pair.a,shelterState.pair.b]:[]),...(shelterState.swap?.people||[]).map(p=>p.id)];
     const budgetNow=Date.now();
     const record={...shelterState.campaign,...shelterCampaignDeferrals(m),parentPreparation:shelterState.parentPreparation,pair:shelterState.pair,assignmentInProgress:Boolean(shelterState.swap),familyReserved,families:shelterState.families||[],sodaReceipts:shelterState.sodaReceipts,pending:shelterPending,readStartedAt:shelterRead?.startedAt,
-      constructionPolicy:{...shelterConstructionPolicy(shelterConstruction,shelterState,shelterPending,budgetNow,m.now),
+      constructionPolicy:{...shelterConstructionPolicy(shelterConstruction,shelterState,shelterPending,budgetNow,m.now,m),
         pending:Boolean(shelterPending||shelterStaffHold||shelterStaffMode==='off'||shelterState.pair||shelterState.swap)},
       populationPreparation:shelterStaffMode==='population'?shelterPopulationPreparation(m,shelterState.families||[]):null,
       ...(!workshopAutomatic()?{materials:undefined}:{})};
@@ -14426,16 +18205,19 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           !s.births.some(b=>b.roomId===room.id)&&!s.residents.some(p=>p.deadAt===null&&p.adultAt<=m.now&&p.roomId===f.room&&![f.a,f.b].includes(p.id))&&
           pair.every(p=>p&&p.deadAt===null&&p.away===null&&p.adultAt<=m.now&&shelterHealth(p)?.hp>=.6*shelterHealth(p)?.max&&
             p.happiness>=50&&!p.romance&&!(p.familyCooldownUntil>m.now)&&shelterNameUnique(s,p))&&
-          populationHousingSupply(m,shelterState.families,pair).growthAllowed&&populationCanHouse(m,shelterState.families,pair);
+          populationCanHouse(m,shelterState.families,pair);
       }).flatMap(f=>[f.a,f.b]):[];
+    const workshopHandoff=workshopFamilyReady.length?shelterFamilyHandoff(m,
+      {reserved:[...record.unlocated,...record.deferredResidents]},workshopFamilyReady):null;
     const readyParent=shelterReadyParentPair(m,record,shelterPopulationTarget);
     if(readyParent)workshopFamilyReady.push(readyParent.pair.a,readyParent.pair.b);
-    const cfg={...shelterCampaign,collectionHorizon:shelterCollectionHorizon(),offlineComparison:false,runtimeSimple:true,radio:false,workshop:workshopAutomatic(),partsReserve:record.constructionPolicy.partsReserve,workshopFamilyReady,
+    const cfg={...shelterCampaign,collectionHorizon:shelterCollectionHorizon(),offlineComparison:false,runtimeSimple:true,radio:false,workshop:workshopAutomatic(),partsReserve:record.constructionPolicy.partsReserve,workshopFamilyReady,workshopHandoff,
       partsTarget:m.state.rooms.some(room=>room.type==='workshop')?Math.min(m.caps.parts,record.constructionPolicy.partsReserve):undefined,
       workshopScrapReserve:record.constructionPolicy.scrapReserve,
       development:shelterStaffMode!=='off'&&!shelterStaffHold,optimize:shelterOptimize,
       populationGrowth:shelterStaffMode==='population'&&!shelterStaffHold,
       parentTraining:Boolean(shelterCampaign.training&&['family','population'].includes(shelterStaffMode)&&!shelterStaffHold)};
+    if(departuresOnly)return shelterCampaignPlan(m,{...cfg,maintenanceOnly:'departures'},record,shelterPopulationTarget);
     const plan=shelterCampaignPlan(m,cfg,record,shelterPopulationTarget);
     if(shelterStaffMode==='population')record.populationPreparation=plan.populationPreparation=
       shelterPopulationPreparation(m,shelterState.families||[],plan);
@@ -14507,15 +18289,17 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     // doing so releases the worker and immediately hires them back. A real
     // prerequisite (such as missing power) must still finish before manufacturing.
     const retained=development.retainedProject;
-    const upgrade=next?.kind==='upgrade'?next:retained&&(next?.employment||!retained.blocks.length)?retained:
+    const upgradesEnabled=shelterConstruction.upgrade!==false;
+    const upgrade=!upgradesEnabled?null:next?.kind==='upgrade'?next:retained&&(next?.employment||!retained.blocks.length)?retained:
       next?.kind==='dig'&&development.selectedProject?.kind==='upgrade'?development.selectedProject:
       (materialStep?development.partsProject:null);
-    const materialProject=shelterDevelopmentMaterialProject(development);
+    const plannedMaterials=shelterDevelopmentMaterialProject(development);
+    const materialProject=!upgradesEnabled&&plannedMaterials?.materialProjects.some(project=>project.kind==='upgrade')?null:plannedMaterials;
     const target=Math.max(cfg.partsTarget||0,upgrade?.cost.parts?upgrade.cost.parts+record.constructionPolicy.partsReserve:0,
       materialProject?.materialProjects.length>1?Math.min(m.caps.parts,materialProject.cost.parts+record.constructionPolicy.partsReserve):0);
     const constructionReady=development.next.status==='ready'&&['build','upgrade','dig'].includes(next?.kind)&&
       !shelterConstructionAllowance(next,m,shelterConstruction,shelterState,shelterPending,Date.now())&&!shelterConstructionStaffBlock(next,plan);
-    const gearMaterials=constructionReady?null:shelterGearMaterialTarget(m,cfg,record.constructionPolicy,materialProject||upgrade||next,target);
+    const gearMaterials=constructionReady?null:shelterGearMaterialTarget(m,cfg,record.constructionPolicy,materialProject||upgrade,target);
     const materialReserve=materialProject?.materialProjects.length>1?materialProject.cost.scrap:upgrade?.cost.scrap||0;
     const scheduled=shelterCampaignPlan(m,{...cfg,workshop:true,partsTarget:gearMaterials?.parts??target,developmentProject:next,
       workshopProject:upgrade?.id,
@@ -14546,23 +18330,14 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     // state that fails employment admission and sends the parent back to work.
     // Return one managed workshop parent directly; the ordinary family flow
     // rechecks the partner on the next read. Never preempt another duty.
-    if(workshopFamilyReady.length&&!shelterPending&&!scheduled.defense?.busy&&
+    if(workshopHandoff?.worker&&!shelterPending&&!scheduled.defense?.busy&&
         scheduled.actions.every(a=>['workshop','workshop-release'].includes(a.role))){
-      for(const f of record.families){
-        const pair=[f.a,f.b].map(id=>m.state.residents.find(p=>p.id===id));
-        const managed=p=>record.roles?.some(r=>r.id===p.id&&r.room===p.roomId&&r.role==='workshop');
-        if(!pair.every(p=>p&&workshopFamilyReady.includes(p.id)&&shelterResidentIdentity(m.state,p)&&
-            !scheduled.dailyReserved.includes(p.id)&&!scheduled.reserved.includes(p.id)&&
-            (p.roomId===f.room||m.state.rooms.some(r=>r.id===p.roomId&&r.builtAt<=m.now&&r.upgradeAt===null&&!r.incident&&!r.unpowered&&
-              (staffRoomTypes.includes(r.type)||r.type==='workshop'&&managed(p))))))continue;
-        const parent=pair.find(managed);if(!parent)continue;
-        const supply=populationHousingSupply(m,record.families,pair),absent=new Set([...supply.reservedResidents,...scheduled.reserved]);
-        const output=shelterProductionWithout(m,absent);
-        if(!supply.growthAllowed||!supply.allowed||!Object.keys(supply.demand).every(k=>output[k]>=supply.demand[k]*1.2-1e-9))continue;
-        const action={kind:'assign',role:'workshop-release',id:parent.id,from:parent.roomId,room:f.room,
-          targets:[parent.id,f.room],name:parent.name,reason:'原家庭供给、名额与岗位已核对，结束工坊值班并直接返回原宿舍'};
-        scheduled.actions=[action,...scheduled.actions.filter(a=>!pair.some(p=>p.id===a.id))];scheduled.choice=action;
-        break;
+      const handoff=shelterFamilyHandoff(m,scheduled,workshopFamilyReady);
+      if(handoff?.worker){
+        const {worker:parent,room,pair}=handoff;
+        const action={kind:'assign',role:'workshop-release',id:parent.id,from:parent.roomId,room,
+          targets:[parent.id,room],name:parent.name,reason:'原家庭供给、名额与岗位已核对，结束工坊值班并直接返回原宿舍'};
+        scheduled.actions=[action,...scheduled.actions.filter(a=>![pair.a,pair.b].includes(a.id))];scheduled.choice=action;
       }
     }
     return describe(scheduled);
@@ -14708,7 +18483,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       s.residents.filter(p=>p.deadAt===null&&p.adultAt<=m.now&&p.roomId===r.id).length<shelterStaffCapacity(staffing,r));
     // 家庭轮换交回原流程；其他家庭待产或幼儿成长不妨碍无家庭任务的工人生产。
     const familyDuty=shelterStaffMode==='population'&&s.residents.filter(p=>p.deadAt===null).length<Math.min(shelterPopulationTarget,m.populationCap);
-    const familyPeople=new Set([...(familyDuty?shelterState.families||[]:[]).flatMap(f=>[f.a,f.b]),
+    const protectedFamilies=familyDuty?(shelterState.families||[]).filter(family=>releaseRole!=='workshop-release'||
+      shelterParentPrepared(m,family)||!shelterFamilyPresent(s,family)||s.births.some(birth=>birth.roomId===family.room)):[];
+    const familyPeople=new Set([...protectedFamilies.flatMap(f=>[f.a,f.b]),
       ...s.births.flatMap(b=>shelterBirthParents(s,b)||[]),...s.residents.filter(p=>p.romance).flatMap(p=>[p.id,p.romance.partnerId])]);
     const choices=[];
     for(const action of plan.actions){
@@ -14733,7 +18510,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     choices.sort((a,b)=>resources.indexOf(a.resource)-resources.indexOf(b.resource)||b.gain-a.gain||levelPost(b.room)-levelPost(a.room)||a.action.id-b.action.id||a.room-b.room);
     const best=choices[0];if(!best)return;
     // 已有休息人员应按原人员规划竞争空岗，不让低收益的直接交接抢占其位置。
-    if(s.residents.some(p=>p.deadAt===null&&p.away===null&&p.adultAt<=m.now&&p.roomId===null))return;
+    if(s.residents.some(p=>!p.locked&&p.deadAt===null&&p.away===null&&p.adultAt<=m.now&&p.roomId===null))return;
     const supportLabel={'medical-release':'医务室','radio-release':'电台'}[releaseRole];
     const direct={...best.action,room:best.room,targets:[best.action.id,best.room],reason:releaseRole==='training-release'?
       `${best.action.reason}；原岗位不可用，直接${supplyReturn.length?'补足':'接续'}${shelterResources[best.resource]}${supplyReturn.length?'供应':'生产'}`:supportLabel?
@@ -14744,28 +18521,40 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     plan.actions.splice(plan.actions.indexOf(best.action),1);plan.actions.unshift(direct);plan.choice=direct;
   }
   function shelterProductionClaimStep(m,medicalOnly=false) {
-    const ready=m.rooms.filter(r=>r.batch&&r.stored>=r.batch&&(!medicalOnly||r.resource==='stimpak'&&
-      m.state.rooms.some(room=>room.id===r.id&&!room.incident&&!room.unpowered&&room.upgradeAt===null&&room.builtAt<=m.now))),reward={};
     // 保留原十秒在途余量，包括当前未满、提交时可能满批的房间。
-    const projected=shelterFutureCollection(m,Date.now()-shelterRead.at+10000);
+    const projected=shelterFutureCollection(m,shelterCollectionHorizon());
+    const ready=m.rooms.filter(r=>r.batch&&r.stored>=r.batch&&(!m.worldPreview||shelterWorldCollectable(m,r,projected))&&
+      (!medicalOnly||r.resource==='stimpak'&&m.state.rooms.some(room=>room.id===r.id&&!room.incident&&!room.unpowered&&room.upgradeAt===null&&room.builtAt<=m.now))),reward={};
+    const reserve=ready.length&&!medicalOnly?shelterClaimReserve(m):null;
+    const fits=reward=>shelterRewardFitsStock(m,reward,0,projected.automatic,reserve);
     const amount=r=>projected.amounts[r.id]||0;
     Object.assign(reward,projected.totals);
-    if(ready.some(r=>shelterFits(m,{[r.resource]:amount(r)}))){
+    if(ready.some(r=>fits({[r.resource]:amount(r)}))){
       const tab=shelterReadyTab(m,'避难所');if(!tab)return true;
       if(tab.getAttribute('aria-selected')!=='true'){
         offer('shelter:production-tab','先收取已满批产物，再安排普通事务',()=>tab.click());return true;
       }
     }
     const all=ready.length?locator.pick([...document.querySelectorAll('button')].filter(b=>textOf(b)==='全部收取')):null;
-    const bulkReady=Boolean(!medicalOnly&&ready.length&&!m.state.rooms.some(room=>room.type==='sorter')&&usable(all)&&shelterFits(m,reward));
-    shelterCollection=shelterCollectionInfo(m,{projected,bulkReady});
+    const bulkReady=Boolean(!m.worldPreview&&!medicalOnly&&ready.length&&!m.state.rooms.some(room=>room.type==='sorter')&&usable(all)&&fits(reward));
+    const compare=!bulkReady&&!medicalOnly&&ready.length>1;
+    const collection=shelterCollectionInfo(m,{projected,bulkReady,reserve},compare?Infinity:80);
+    shelterCollection=collection.rooms.length>80?{...collection,rooms:collection.rooms.slice(0,80),truncated:true}:collection;
     if(bulkReady){shelterSubmit(all,'collect',['all'],m,'收取避难所已满批产出');return true;}
+    const priority=compare&&shelterBatchPriority(m,ready,collection,reserve);
+    if(priority){
+      const index=ready.findIndex(row=>row.id===priority.first);
+      if(index>0)ready.unshift(...ready.splice(index,1));
+    }
     // 满仓或原生按钮缺失不能拖住其他房间，也不能无限阻塞后续人员安排。
     for(const r of ready){
-      if(!shelterFits(m,{[r.resource]:amount(r)}))continue;
+      if(!fits({[r.resource]:amount(r)}))continue;
       const root=locator.query(`[data-room="${r.id}"]`);
       const button=root?.querySelector(`button[aria-label="收取${shelterResources[r.resource]}"]`);
-      if(usable(button)){shelterSubmit(button,'collect',[r.id],m,`收取避难所${shelterResources[r.resource]}`);return true;}
+      if(usable(button)){
+        const note=priority&&priority.first===r.id?`，按剩余仓容优先收 #${r.id}（${priority.count} 间预计合计 ${priority.amount}，约 ${priority.xp} 收取经验）`:'';
+        shelterSubmit(button,'collect',[r.id],m,`收取避难所${shelterResources[r.resource]}${note}`);return true;
+      }
     }
     return false;
   }
@@ -14835,6 +18624,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   function shelterRescueCount(m,room) {
     return m.state.residents.filter(person=>person.roomId===room&&person.deadAt===null&&person.away===null&&person.adultAt<=m.now&&person.hp>0).length;
   }
+  function shelterSameIncident(m,room,kind,observedAt) {
+    const incident=m.state.rooms.find(candidate=>candidate.id===room)?.incident;
+    if(incident?.kind!==kind)return false;
+    return !(Number.isFinite(observedAt)&&Number.isSafeInteger(incident.startedAt)&&incident.startedAt>observedAt&&incident.startedAt<=m.now);
+  }
   function shelterRescueRoster(m) {
     return JSON.stringify(m.state.residents.filter(person=>person.deadAt===null&&person.away===null&&person.adultAt<=m.now&&person.hp>0)
       .map(person=>[person.id,person.roomId,person.hp>=.5*(shelterHealth(person)?.max??Infinity)]).sort((left,right)=>left[0]-right[0]));
@@ -14867,15 +18661,15 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       !shelterCanIsolateDefense(pending,m,shelterRead.startedAt))return false;
     const room=pending.targets[0],kind=pending.before.incidentKind;
     if(pending.targets.length!==1||!Number.isSafeInteger(room)||!['raiders','fire','rats','leak','beast'].includes(kind))return false;
-    const active=m.state.rooms.some(candidate=>candidate.id===room&&candidate.incident?.kind===kind);
+    const observedAt=pending.before.serverTime,active=shelterSameIncident(m,room,kind,observedAt);
     const stops=(shelterState.rescueStops||[]).filter(stop=>stop.room!==room);
-    if(active)stops.push({room,kind,roster:shelterRescueRoster(m),rejected:true});
+    if(active)stops.push({room,kind,observedAt,roster:shelterRescueRoster(m),rejected:true});
     shelterWriteGuard();if(shelterPending?.id!==pending.id)return false;
     saveShelter({...shelterState,rescueRecovery:{at:Date.now(),outcome:'http-rejected',original:pending,
       snapshotAt:m.now,present:shelterRescueCount(m,room)},rescueStops:stops,nextAt:0,pendingReadOnly:undefined,
       note:'救援失败回执与原单已归档，按最新状态继续；本次事件不重复救援'});
     saveShelterPending(null);cancelQueued();cancelShelterRead();
-    shelterRescueSkipped.add(`${room}:${kind}`);
+    if(active)shelterRescueSkipped.add(`${room}:${kind}`);
     log.add('shelter-rescue-rejected','救援HTTP失败已归档，解除全局等待；不记为成功、不重发原单',
       {operation:pending.id,room,status:result.status,message:result.error||null,snapshotAt:m.now,incidentActive:active});
     return true;
@@ -14926,7 +18720,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       resident.roomId!==null&&!model.state.rooms.some(room=>room.id===resident.roomId)||
       pending.before.campaign?.choice.name&&String(resident.name).normalize('NFKC').replace(/\s+/g,' ').trim()!==pending.before.campaign.choice.name)return false;
     const campaign=shelterState.campaign||{roles:[],trips:[],attempts:[],heals:[],trainingRest:[]};
-    const observation=shelterAssignmentObservation(model,resident),resolved=resident.roomId===pending.targets[1];
+    const observation=shelterAssignmentObservation(model,resident),choice=pending.before.campaign?.choice;
+    const trainingInProgress=result.outcome==='http-error'&&result.status>=500&&observation.stat&&observation.base<10&&
+      shelterTrainingValue(resident,observation.stat)>0&&!(choice?.stat===observation.stat&&observation.base>choice.base);
+    const resolved=resident.roomId===pending.targets[1]&&!trainingInProgress;
     const pair=shelterState.pair,swap=shelterState.swap;
     const interruptedPair=pair&&[pair.a,pair.b].includes(resident.id);
     const interruptedSwap=swap&&swap.people?.some(person=>person.id===resident.id);
@@ -14935,24 +18732,30 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     // success receipt. Archive the original response and adopt from fresh state.
     if(resolved){
       shelterWriteGuard();if(shelterPending?.id!==pending.id)return false;
-      saveShelter({...shelterState,assignmentRecovery:{original:pending,snapshotAt:model.now,outcome:'target-observed'},
+      const previous=shelterState.assignmentRecovery;
+      const keepRecovery=result.outcome==='ok'&&previous&&
+        (previous.outcome!=='target-observed'||previous.original?.result?.outcome!=='ok');
+      saveShelter({...shelterState,[keepRecovery?'assignmentObservation':'assignmentRecovery']:
+        {original:pending,snapshotAt:model.now,outcome:'target-observed'},
         nextAt:0,pendingReadOnly:undefined,note:'免费调岗请求已结束且目标岗位已满足，原单归档，按新状态继续'});
-      saveShelterPending(null);cancelQueued();cancelShelterRead();schedule();
+      saveShelterPending(null);cancelQueued();
+      if(result.outcome!=='ok')cancelShelterRead();
+      schedule(true);
       log.add('shelter-assignment-reconciled','原请求结束后观察到目标岗位，归档原单；不伪造成功回执',
         {operation:pending.id,residentId:resident.id,targetRoom:resident.roomId,snapshotAt:model.now});return true;
     }
     if(!entries.some(entry=>entry.original.id===pending.id))entries.push({id:resident.id,at:Date.now(),snapshotAt:model.now,
-      ...observation,original:pending,...(resolved?{resolvedAt:model.now}:{}),
+      ...observation,original:pending,
       ...(interruptedPair?{pair}:{}),...(interruptedSwap?{swap}:{})});
     if(!validShelterAssignmentHolds(entries))return false;
     shelterWriteGuard();if(shelterPending?.id!==pending.id)return false;
     saveShelter({...shelterState,campaign:{...campaign,assignmentHolds:entries},
       ...(interruptedPair?{pair:undefined}:{}),...(interruptedSwap?{swap:undefined}:{}),
-      nextAt:0,pendingReadOnly:undefined,note:`异常调岗已留档，${resolved?'当前目标岗已满足':`暂缓 #${resident.id} 的新调岗`}，其他工作继续`});
+      nextAt:0,pendingReadOnly:undefined,note:`异常调岗已留档，暂缓 #${resident.id} 的新调岗，其他工作继续`});
     saveShelterPending(null);cancelQueued();cancelShelterRead();schedule();
     log.add('shelter-assignment-recovered','调岗服务端异常已留档，按当前状态解除全局等待；未确认原请求成功，不重放原单',
       {operation:pending.id,residentId:resident.id,from:pending.before.room,targetRoom:pending.targets[1],original:pending,
-        ...observation,status:result.status,snapshotAt:model.now,held:!resolved});
+        ...observation,status:result.status,snapshotAt:model.now,held:true});
     return true;
   }
   function reconcileShelterAssignmentHolds(model) {
@@ -15062,11 +18865,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const choice=actions.find(action=>action.kind==='rescue'&&!shelterRescueSkipped.has(`${action.room}:${action.incidentKind}`)&&
       !stops.some(stop=>stop.room===action.room&&stop.kind===action.incidentKind&&(stop.rejected||stop.roster===roster)));
     if(work?.manual){shelterRescueSkipped.add(`${work.room}:${work.incidentKind}`);if(shelterDialogGone(work.dialog))shelterRescueWork=null;else say('事件房间已由你接手，等待关闭');return true;}
-    if(!choice||shelterStaffHold||shelterCampaignHeld||!shelterDefenseEnabled(shelterCampaign)){
+    if(!choice||shelterStaffHold||shelterCampaignHeld||!shelterDefenseEnabled(shelterCampaign,m)){
       if(closeShelterRescue())return true;
       return false;
     }
-    if(work&&(work.room!==choice.room||work.incidentKind!==choice.incidentKind)){closeShelterRescue();return true;}
+    if(work&&(work.room!==choice.room||work.incidentKind!==choice.incidentKind||!shelterSameIncident(m,work.room,work.incidentKind,work.observedAt))){closeShelterRescue();return true;}
     const defer=note=>{shelterRescueSkipped.add(`${choice.room}:${choice.incidentKind}`);log.add('shelter-rescue-deferred',note,
       {room:choice.room,incident:choice.incidentKind,buttons:[...(work?.dialog?.querySelectorAll('button')||[])].slice(0,12)
         .map(b=>({text:textOf(b).slice(0,120),usable:usable(b)}))});return true;};
@@ -15081,6 +18884,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         return defer('事件房间没有唯一的原生一键救援按钮');
       }
       if(!usable(button)){if(Date.now()-work.at>10000)return defer('原生救援按钮不可用');return true;}
+      work.readyAt??=Date.now();
+      if(shelterRead.startedAt<work.readyAt||Date.now()-shelterRead.at>1500){readShelter();return true;}
       shelterSubmit(button,'rescue',choice.targets,m,choice.reason);return true;
     }
     if(dialogs.length)return false;
@@ -15089,7 +18894,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const room=locator.query(`[data-room="${choice.room}"][role="button"]`);
     if(!usable(room))return defer('未能唯一定位受灾房间');
     offer(`shelter:rescue-open:${choice.room}`,'打开受灾房间',()=>{
-      const work={room:choice.room,incidentKind:choice.incidentKind,title:shelterBuildTitle({id:choice.room},m),at:Date.now()};
+      const work={room:choice.room,incidentKind:choice.incidentKind,observedAt:m.now,title:shelterBuildTitle({id:choice.room},m),at:Date.now()};
       shelterRescueWork=work;shelterOpenDialog(work,()=>room.click());
     });return true;
   }
@@ -15119,6 +18924,18 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       trainingDestinations:[...(maintenance.trainingDestinations||[]),...shelterTrainingDestinations(m,roles)]};
   }
   function shelterCampaignChoice(m,maintenanceOnly=false) {
+    if(m.worldPreview){
+      if(!shelterConstruction.worldGrowth||!shelterCampaign.explore||shelterStaffHold||shelterCampaignHeld||shelterPending)return null;
+      const worldLeveling=!!(shelterConstruction.worldLife&&shelterConstruction.worldStaff&&shelterStaffMode!=='off'&&shelterOptimize);
+      const {choice,notes}=shelterWorldExplorePlan(m,{...shelterCampaign,worldLeveling},{
+        ...shelterState.campaign,...shelterCampaignDeferrals(m),sodaReceipts:shelterState.sodaReceipts,scoutHistory:shelterState.scoutHistory,
+        families:shelterState.families||[],parentPreparation:shelterState.parentPreparation,
+        familyReserved:[...shelterLifeProtected(m,shelterState),...shelterWorldKeepHome(m)],
+        assignmentInProgress:Boolean(shelterState.swap||shelterState.pair)
+      },shelterPopulationTarget);
+      shelterCampaignNote=[...notes,...(choice?[`下一项：${choice.reason}`]:[])].join('\n');
+      return maintenanceOnly&&choice?.kind!=='explore-recall'?null:choice;
+    }
     const plan=maintenanceOnly?shelterMaintenanceSchedule(m):shelterCampaignSchedule(m);
     let choice=plan.choice,note='';
     if(!maintenanceOnly&&plan.parentTrainingRelief&&choice?.role==='training'&&choice.purpose==='production'){
@@ -15239,8 +19056,17 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(previous.levelingVisits)record.levelingVisits=previous.levelingVisits.filter(r=>m.now-r.at<86400000&&m.state.residents.some(p=>p.id===r.id));
     if(c.role==='workshop'&&validShelterMaterials(c.materials))record.materials=c.materials;
     const id=p.targets[0],at=proof.at;
-    if(p.kind==='explore-start'&&!record.trips.some(r=>r.id===proof.mission))record.trips.push({id:proof.mission,resident:id,at,hours:c.hours,
-      startedAt:m.state.explorers.find(e=>e.id===proof.mission).startedAt,vaultNo:m.view.vaultNo});
+    if(p.kind==='explore-start'&&!record.trips.some(r=>r.id===proof.mission)){
+      const startedAt=m.state.explorers.find(e=>e.id===proof.mission).startedAt;
+      record.trips.push({id:proof.mission,resident:id,at,hours:c.hours,startedAt,vaultNo:m.view.vaultNo,tier:p.targets[1],
+        ...(validShelterOvernight(startedAt,c.hours,c.claimAt)?{claimAt:c.claimAt}:{})});
+    }
+    if(p.kind==='explore-recall'){
+      const entry=m.state.explorers.find(row=>row.id===id);
+      record.trips=record.trips.map(trip=>trip.claimAt&&trip.id===id&&trip.vaultNo===m.view.vaultNo&&trip.resident===entry?.residentId&&
+        trip.startedAt===entry.startedAt&&trip.tier===entry.tier&&entry.recalledAt>=trip.startedAt+trip.hours*3600000?
+        {...trip,recalledAt:entry.recalledAt}:trip);
+    }
     if(p.kind==='explore-start'&&!previous.trips.some(r=>r.id===proof.mission)){
       const visits=record.levelingVisits||[],prior=visits.find(r=>r.id===id);
       record.levelingVisits=[...visits.filter(r=>r.id!==id),{id,at,count:(prior?.count||0)+1}];
@@ -15280,14 +19106,28 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       control.dispatchEvent(new Event(control.tagName==='SELECT'?'change':'input',{bubbles:true}));
     });return false;
   }
-  observeShelterPost=body=>{
-    const a=body?.action;if(a?.type!=='assign'||!Number.isSafeInteger(a.residentId))return;
+  function shelterObservedDefender(id) {
+    const model=shelterRead?.model;
+    if(model){
+      const person=model.state.residents.find(person=>person.id===id);
+      return model.view.vaultNo===shelterState.vaultNo&&person&&model.state.rooms.some(room=>room.id===person.roomId&&
+        (room.incident?.kind==='raiders'||shelterLocalIncident(room)));
+    }
+    if(!shelterState.defenseWaitKey)return false;
     try{
-      shelterReload();const record=shelterState.campaign;
-      if(!record||!record.defense?.some(r=>r.id===a.residentId))return;
-      saveShelter({...shelterState,campaign:{...record,defense:record.defense.filter(r=>r.id!==a.residentId),
+      const [rooms,roster]=JSON.parse(shelterState.defenseWaitKey);
+      return JSON.parse(roster).some(([resident,room])=>resident===id&&rooms.some(([target])=>target===room));
+    }catch{return false;}
+  }
+  observeShelterPost=body=>{
+    const a=body?.action;if(a?.type!=='assign'||!Number.isSafeInteger(a.residentId)||a.residentId<=0)return;
+    try{
+      shelterReload();const record=shelterState.campaign||{roles:[],trips:[],attempts:[],heals:[],trainingRest:[]};
+      if(!record.defense?.some(r=>r.id===a.residentId)&&!shelterObservedDefender(a.residentId))return;
+      cancelQueued();cancelShelterRead();
+      saveShelter({...shelterState,campaign:{...record,defense:(record.defense||[]).filter(r=>r.id!==a.residentId),
         defenseManual:[...new Set([...(record.defenseManual||[]),a.residentId])]}});
-      log.add('shelter-defense-manual','已接手防守居民，取消该居民的自动复岗',{resident:a.residentId});
+      log.add('shelter-defense-manual','已接手防守居民，取消其自动复岗并避开可能将其调回的救援批次',{resident:a.residentId});
     }catch{pauseShelter('人工接手防守记录无法保存，保留原记录并停止自动调岗');}
   };
   function reconcileShelterDefense(m) {
@@ -15328,6 +19168,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   function shelterCampaignStep(m,dialogs,maintenanceOnly=false,execution=null) {
     const c=execution?.choice||shelterCampaignChoice(m,maintenanceOnly),w=shelterRecallWork;
     if(!execution&&shelterExecutionDeferred(c))return false;
+    if(!execution&&m.worldPreview&&c?.kind==='explore-start'&&shelterConstruction.worldPriority&&
+      shelterConstruction.worldStaff&&shelterStaffMode!=='off'){
+      if(shelterCampaign.caravanReserve&&!m.sodaOrder&&shelterCaravanStep(m,dialogs,true,true))return true;
+      if(shelterIndustryEnabled(m,shelterConstruction)&&shelterIndustryNeeded(m,shelterConstruction)&&shelterIndustryStep(m))return true;
+    }
     if(w&&(w.cancelled||!c||c.kind!=='explore-recall'||c.targets[0]!==w.id||shelterLeave||!shelterCampaignAllowed(c)))return closeShelterRecall();
     if(!c||!shelterCampaignAllowed(c)||['assign','equip','stimpak','dismissal-xp'].includes(c.kind))return false;
     if(w){
@@ -15374,7 +19219,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         if(key==='tier'){
           const options=control?.tagName==='SELECT'?[...control.options].filter(option=>!option.matches(':disabled')):[];
           const highest=options.length&&options.every(option=>/^\d+$/.test(option.value))?Math.max(...options.map(option=>Number(option.value))):null;
-          if(!shelterCampaign.tier&&highest!==value)
+          const adjusted=c.adaptiveCap!==undefined&&m.worldPreview&&shelterCampaign.sodaAdaptive&&shelterCampaign.sodaEfficiency&&
+            c.adaptiveCap===Math.min(Math.floor(m.state.depth/10),shelterCampaign.tier||Infinity)&&value<c.adaptiveCap;
+          if(!shelterCampaign.tier&&highest!==(adjusted?c.adaptiveCap:value)||c.adaptiveCap!==undefined&&(!adjusted||highest<c.adaptiveCap))
             return holdShelterCampaign('原生区域与解锁深度不一致，本轮不改区、不出发');
           if(shelterCampaignWork)shelterCampaignWork.nativeTier={highest,selected:Number(control?.value),configuredCap:shelterCampaign.tier};
         }
@@ -15557,14 +19404,22 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const prior=shelterExecutionDeferrals.get(key),now=Date.now(),execution=work.execution;
     if(prior&&!prior.released)return;
     const {reason,fields}=work.executionFailure;
-    const stockChanged=reason==='facts'&&execution.kind==='assign'&&execution.choice.idleEmployment&&fields?.length>0&&fields.length<8&&
-      fields.every(field=>field==='0.state.resources.scrap'||/^0\.state\.materialHistory\.scrap(?:\.|$)/.test(field));
-    const recheck=!prior&&(stockChanged||reason==='deadline'&&['assign','stimpak'].includes(execution.kind))&&
+    const idleChange=reason==='facts'&&execution.kind==='assign'&&execution.choice.idleEmployment&&fields?.length>0&&fields.length<8;
+    const stockChanged=idleChange&&fields.every(field=>field==='0.state.resources.scrap'||/^0\.state\.materialHistory\.scrap(?:\.|$)/.test(field));
+    const model=shelterRead?.model;
+    const supplyChanged=idleChange&&execution.choice.from===null&&model&&fields.every(field=>{
+      const match=/^0\.state\.residents\.(\d+)\.stats\.(str|agi|per)$/.exec(field);
+      const person=match&&model.state.residents[Number(match[1])];
+      if(!person||person.id===execution.choice.id||person.away!==null||person.deadAt!==null||person.adultAt>model.now)return false;
+      const room=model.state.rooms.find(entry=>entry.id===person.roomId);
+      return room&&['power','diner','water'].includes(room.type)&&shelterRooms[room.type][0]===match[2];
+    });
+    const recheck=!prior&&!work.manual&&!work.cancelled&&(stockChanged||supplyChanged||reason==='deadline'&&['assign','stimpak'].includes(execution.kind))&&
       now>=execution.localAt&&now<execution.localDeadline&&shelterRead?.model?.now>=execution.serverAt;
     const residents=shelterExecutionResidents(execution.choice);
     note??=`${residents.length?'居民 #'+residents.join('、#')+' 的':''}${({assign:'调岗',equip:'换装',stimpak:'治疗',revive:'救援'})[execution.kind]||execution.kind}未发送，本轮继续检查其他安排`;
     shelterExecutionDeferrals.set(key,{residents,note,
-      ...(recheck?{retry:{after:now,deadline:stockChanged?shelterRead.model.now:execution.deadline,model:shelterRead.model}}:{})});
+      ...(recheck?{retry:{after:now,deadline:reason==='facts'?model.now:execution.deadline,model}}:{})});
     log.add('shelter-execution-deferred',recheck?'原动作已撤销；以新读取重新规划一次，不重发旧动作':'本轮已撤销的未发送动作先让路，下次访问重新核对',
       {kind:work.execution.kind,targets:work.execution.targets,...work.executionFailure});
   }
@@ -15681,7 +19536,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const completedTraining=kind==='assign'&&choice.role==='training-release'&&(shelterState.campaign?.roles||[]).find(r=>
       r.role==='training'&&r.id===person?.id&&r.room===person.roomId&&Number.isInteger(r.base)&&person.stats[r.stat]>r.base);
     const returnRoom=m.state.rooms.find(r=>r.id===choice.room);
-    const returning=Boolean(completedTraining&&completedTraining.destination===choice.room&&returnRoom&&
+    const coveredReturn=completedTraining?.coveredScrap===choice.room&&returnRoom?.type==='scrap'&&
+      !returnRoom.sleeping&&!returnRoom.damaged&&returnRoom.upgradeQueuedAt==null;
+    const returning=Boolean(completedTraining&&returnRoom&&(completedTraining.destination===choice.room||coveredReturn)&&
       ['power','diner','water','scrap'].includes(returnRoom.type)&&returnRoom.builtAt<=m.now&&returnRoom.upgradeAt===null&&
       !returnRoom.incident&&!returnRoom.unpowered);
     // Evidence expires at a business boundary, not after time spent navigating
@@ -15690,7 +19547,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const involved=new Set(shelterExecutionResidents(choice)),constructionDeadline=['build','upgrade','dig'].includes(kind);
     const people=m.state.residents.filter(p=>involved.has(p.id));
     const rooms=m.state.rooms.filter(r=>[choice.room,choice.from,...(constructionDeadline?[choice.id]:[])].includes(r.id));
-    const relevant=[m.view.env?.events,choice,people,rooms,
+    const relevant=[m.view.env?.events,choice,people,rooms,...(choice.worldGrowth?[m.view.env?.disaster]:[]),
       ...(constructionDeadline?[m.state.births,m.state.digging,m.state.rooms.filter(r=>r.builtAt>m.now||r.upgradeAt!==null)]:[])];
     const now=Date.now(),
       serverDeadline=shelterExecutionDeadline(returning?[m.view.env?.events,choice]:relevant,m.now),
@@ -15740,11 +19597,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     // does not depend on a storage-pressure threshold; increasing stock/progress
     // cannot undo that purpose. Capacity-driven storage keeps exact admission.
     const levelInvestment=choice.type==='storage'&&choice.levelInvestment===true&&Boolean(choice.levelDecision||choice.levelComparison);
-    const construction=['build','upgrade','dig'].includes(kind)&&(['power','diner','water','scrap'].includes(ordinaryType)||levelInvestment||choice.continuousDig)&&!choice.strategy&&!choice.materials&&
+    const construction=!choice.worldGrowth&&['build','upgrade','dig'].includes(kind)&&(['power','diner','water','scrap'].includes(ordinaryType)||levelInvestment||choice.continuousDig)&&!choice.strategy&&!choice.materials&&
       !choice.storageDemand&&choice.type!=='training'&&!choice.purpose?.strategy?
       {basis:structuredClone(shelterConstructionExecutionBasis(m)),bounds:shelterConstructionExecutionBounds(m)}:null;
     const progress=['build','upgrade','dig'].includes(kind)?null:shelterExecutionObservation(m.view,returning?choice.id:null,kind).progress;
     return {kind,targets:[...targets],choice:structuredClone(choice),campaign:campaign?structuredClone(campaign):null,
+      ...(m.worldPreview&&kind==='explore-start'?{worldExplore:true}:{}),
       facts:construction?null:shelterExecutionFacts(m,supply,Boolean(progress),returning?choice.id:null,kind),
       ...(returning?{returning:true,settledAt:m.state.lastSettledAt}:{}),
       progress,supply,construction,serverAt:m.now,localAt:now,deadline,localDeadline};
@@ -15757,15 +19615,32 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   }
   function shelterExecutionCurrent(m,work,preparing=null) {
     const e=work?.execution;if(!e)return null;
+    if(Boolean(m.worldPreview)!==(e.choice.worldGrowth===true||e.worldExplore===true))return shelterExecutionReject(work,'world-preview');
+    if(e.worldExplore&&(e.kind!=='explore-start'||!shelterWorldExploreAllowed(m,e.kind)||shelterWorldBlock(m,shelterConstruction,true)))
+      return shelterExecutionReject(work,'world-explore');
     const confirming=Boolean(preparing&&preparing===shelterPending&&preparing.lifecycle?.phase==='prepared'&&
       preparing.lifecycle.page===claimPageId&&preparing.kind===e.kind&&JSON.stringify(preparing.targets)===JSON.stringify(e.targets));
     if(shelterPending&&!confirming)return shelterExecutionReject(work,'pending');
+    if(e.worldExplore&&shelterWorldKeepHome(m,confirming).includes(e.choice.id))return shelterExecutionReject(work,'world-staff');
     if(work.manual||Date.now()<shelterExploreManualUntil)return shelterExecutionReject(work,'manual');
     if(work.cancelled||work.cancelReason||work.closing||work.submitted&&!confirming)return shelterExecutionReject(work,'operation-ended');
     if(!shelterEnabled||shelterStaffHold||shelterCampaignHeld)return shelterExecutionReject(work,'policy-held');
     const serverNow=m.now+Math.max(0,shelterRead?.model===m?Date.now()-shelterRead.at:0);
     if(m.now<e.serverAt||serverNow>=e.deadline||Date.now()<e.localAt||Date.now()>=e.localDeadline)
       return shelterExecutionReject(work,'deadline');
+    if(e.worldExplore&&(e.choice.claimAt||e.choice.adaptiveCap!==undefined)){
+      const current=shelterWorldExpedition({...m,now:serverNow},shelterCampaign,shelterState);
+      if(current?.hours!==e.choice.hours||current.tier!==e.targets[1]||current.claimAt!==e.choice.claimAt||!current.probability)
+        return shelterExecutionReject(work,'world-explore-changed');
+    }
+    if(e.choice.worldGrowth){
+      const event=m.view.env?.disaster;
+      if(event&&[event.prepEndsAt,event.peakEndsAt].some(at=>m.now<at&&serverNow>=at))
+        return shelterExecutionReject(work,'world-changed');
+      if(!shelterConstruction.worldGrowth||shelterConstructionHeld||shelterConstructionDone||
+        !['build','upgrade','dig','assign'].includes(e.kind)||shelterWorldBlock(m,shelterConstruction,true)||
+        JSON.stringify(shelterWorldDecision(m,confirming).choice)!==JSON.stringify(e.choice))return shelterExecutionReject(work,'world-changed');
+    }
     if(e.kind==='revive'){
       const c=shelterCampaign.medical&&shelterRevivalChoice({...m,now:serverNow},shelterConstruction,shelterState,
         confirming?null:shelterPending,Date.now(),e.choice.id);
@@ -15778,17 +19653,24 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       const current=shelterConstructionExecutionBounds(m),lower=Object.entries(e.construction.bounds).filter(([k,before])=>
         !Number.isFinite(before)||!Number.isFinite(current[k])||!k.startsWith('resources.')&&current[k]<before).map(([k])=>k);
       if(lower.length)return shelterExecutionReject(work,'construction-safety-bound',lower.slice(0,8));
-      if(e.kind!=='dig'&&shelterConstruction.dig&&current['resources.scrap']>e.construction.bounds['resources.scrap']&&
+      const industrial=shelterConstruction.steelTarget||shelterConstruction.coreTarget||shelterConstruction.machineTarget;
+      const increased=(industrial?['resources.scrap','resources.parts']:['resources.scrap']).filter(key=>current[key]>e.construction.bounds[key]);
+      if(e.kind!=='dig'&&shelterConstruction.dig&&increased.length&&
           shelterContinuousDigProject(m,{...shelterConstruction,commitments:shelterConstructionCommitments(shelterState,null)}))
-        return shelterExecutionReject(work,'continuous-dig-ready',['resources.scrap']);
-      const decreased=Object.keys(e.construction.bounds).some(k=>k.startsWith('resources.')&&current[k]<e.construction.bounds[k]);
-      if(decreased){
+        return shelterExecutionReject(work,'continuous-dig-ready',increased);
+      const decreased=Object.keys(e.construction.bounds).filter(k=>k.startsWith('resources.')&&current[k]<e.construction.bounds[k]);
+      if(decreased.length){
+        const demand=shelterGrowthNeeds(m).demand;
+        const unsafe=Object.keys(demand).filter(key=>decreased.includes(`resources.${key}`)&&m.state.resources[key]<2*demand[key]);
+        if(unsafe.length&&!e.choice.continuousDig)
+          return shelterExecutionReject(work,'construction-safety-bound',unsafe.map(key=>`resources.${key}`));
+        const started=Date.now();
         const campaign=shelterCampaignSchedule(m),plan=shelterDevelopmentPlan(m,shelterPopulationTarget,campaign,shelterLevelTarget);
         const checked=plan.candidates.find(c=>c.kind===e.kind&&
           JSON.stringify(shelterConstructionTargets(c))===JSON.stringify(e.targets)&&
           JSON.stringify(c.cost)===JSON.stringify(e.choice.cost));
-        if(!checked||checked.blocks.length||Object.values(checked.shortage).some(v=>v>0))
-          return shelterExecutionReject(work,'construction-stock-recheck');
+        if(!checked||checked.blocks.length||Object.values(checked.shortage).some(v=>v>0)||Date.now()-started>1500)
+          return shelterExecutionReject(work,'construction-stock-recheck',decreased.slice(0,8));
       }
     }else{
       if(e.returning&&(!Number.isFinite(m.state.lastSettledAt)||m.state.lastSettledAt<e.settledAt))
@@ -15851,7 +19733,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if (!shelterWork) {
       const resident=m.state.residents.find(person=>person.id===choice.id),identity=shelterResidentIdentity(m.state,resident);
       if(!identity){holdShelterStaff('居民姓名、等级、属性及房间仍有歧义，本轮不提交');return false;}
-      shelterWork = {...choice,identity,openedAt:0,dialog:null};
+      shelterWork = {...choice,name:choice.name??identity.name,identity,openedAt:0,dialog:null};
       shelterWork.execution=plan?.defense?.busy?null:shelterExecutionCapture(m,choice,selectedCampaign);
       if(!choice.kind||choice.kind==='assign')try {
         const room=m.state.rooms.find(entry=>entry.id===resident.roomId),role=shelterState.campaign?.roles.find(entry=>entry.id===resident.id&&entry.room===room?.id);
@@ -16061,11 +19943,11 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       `废料约 ${m.production.scrap.toFixed(1)}/小时；闲置成人 ${waiting} 人；培养感情 ${pairs} 对，待产 ${m.state.births.length} 个。`+
       `${cooldown ? `${cooldown} 人处于生育冷却。` : ''}优先补供应缺口，再安排耐力高的居民回收；自动管理遵循面板所选模式。`;
   }
-  function shelterCollectionInfo(m,assessment=null) {
+  function shelterCollectionInfo(m,assessment=null,limit=80) {
     const projected=assessment?.projected || shelterFutureCollection(m,10000+Math.max(0,Date.now()-(shelterRead?.at || Date.now())));
     const rooms=m.rooms.filter(r=>r.batch>0);
-    return {checkedAt:Date.now(),serverTime:m.now,assessed:Boolean(assessment),roomCount:rooms.length,truncated:rooms.length>80,
-      rooms:rooms.slice(0,80).map(r=>{
+    return {checkedAt:Date.now(),serverTime:m.now,assessed:Boolean(assessment),roomCount:rooms.length,truncated:rooms.length>limit,
+      rooms:rooms.slice(0,limit).map(r=>{
         const amount=projected.amounts[r.id] || 0;
         const freeCapacity=Math.max(0,m.caps[r.resource]-m.state.resources[r.resource]-(projected.automatic[r.resource] || 0));
         const reason=!assessment?'not-checked':r.projectionUncertain&&r.stored<r.batch&&r.storedUpper>=r.batch?
@@ -16073,6 +19955,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           r.resource==='parts'&&m.state.resources.scrap<6*(r.batch-r.stored)?'materials-short':
           !r.workers?'no-workers':r.rate<=0?'production-stopped':'not-full':
           amount>freeCapacity || shelterStoredItems(m.state)>m.itemCap?'capacity-blocked':
+          amount>0&&amount+(assessment.reserve?.[r.resource]||0)>freeCapacity?'explorer-reserved':
           assessment.bulkReady || usable(locator.query(`[data-room="${r.id}"]`)?.querySelector(`button[aria-label="收取${shelterResources[r.resource]}"]`))?'ready':'controls-not-ready';
         return {id:r.id,resource:r.resource,stored:r.stored,storedUpper:r.storedUpper,
           projectionUncertain:r.projectionUncertain,projectionReason:r.projectionReason,batch:r.batch,rate:r.rate,workers:r.workers,
@@ -16083,7 +19966,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const reasons={'not-checked':'本轮尚未核对领取控件','not-full':'尚未满批','no-workers':'没有在岗成人',
       'shared-projection':'共用材料或容量，尚不能确认本房满批；等待新快照核对',
       'production-stopped':'当前产量为零','materials-short':'废料不足以凑满一批零件',
-      'capacity-blocked':'库存或装备容量不足','controls-not-ready':'领取按钮未就绪或无法唯一定位','ready':'已满批，可继续核对领取'};
+      'capacity-blocked':'库存或装备容量不足','explorer-reserved':'为返程探险预留仓容','controls-not-ready':'领取按钮未就绪或无法唯一定位','ready':'已满批，可继续核对领取'};
     return `产出核对（${new Date(info.checkedAt).toLocaleTimeString('zh-CN')}）\n`+
       (info.rooms.length?info.rooms.slice(0,12).map(r=>`房间${r.id}·${shelterResources[r.resource]}：${r.stored.toFixed(1)}${r.projectionUncertain?`—${r.storedUpper.toFixed(1)}`:''}/${r.batch}，`+
         `${r.rate.toFixed(1)}/小时；${reasons[r.reason]}${r.automatic?'；有楼层机器人':''}。`).join('\n'):'暂无已建成的生产房间。')+
@@ -16142,6 +20025,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const project=c=>c?pick(c,['kind','type','id','floor','col','level','title','priority','cost','shortage','blocks','hours','saveHours','benefit','gain','levelTarget','levelGain','levelInvestment','levelDecision','levelComparison','laborInvestment','employment','requiresStaff']):null;
     const used=shelterConstructionSpent(shelterState,shelterPending,Date.now()),budget=populationBudget(m,shelterState.families||[]);
     const held=shelterConstructionCommitments(shelterState,shelterPending),stockBudget=shelterUsesStockBudget(shelterConstruction),
+      reserve=shelterReserves(m,shelterConstruction,held),
       available=shelterConstructionAvailable(m,shelterConstruction,shelterState,shelterPending,Date.now());
     const reserved=new Set(campaign?.reserved||[]),daily=new Set(campaign?.dailyReserved||[]);
     const employment=shelterEmploymentDiagnostic(m,campaign,{mode:shelterStaffMode,held:shelterStaffHold,pending:Boolean(shelterPending)});
@@ -16185,10 +20069,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     for(const [rank,c] of (plan?.candidates||[]).entries())rows.push({kind:'construction',rank:rank+1,project:project(c),
       selected:Boolean(plan.next?.project&&shelterConstructionSignature(c)===shelterConstructionSignature(plan.next.project)),
       allowanceReason:shelterConstructionAllowance(c,m,shelterConstruction,shelterState,shelterPending,Date.now()),
-      funds:Object.fromEntries(['scrap','parts'].map(k=>[k,{cost:c.cost?.[k]??null,stock:s.resources[k],reserve:shelterConstruction[k+'Reserve'],
+      funds:Object.fromEntries(['scrap','parts'].map(k=>[k,{cost:c.cost?.[k]??null,stock:s.resources[k],reserve:reserve[k+'Reserve']-held[k],
         budgetMode:stockBudget?'stock':'daily',committed:held[k],available:available[k],
         remaining24h:stockBudget?null:shelterConstruction[k+'Limit']-used[k],
-        missingWithReserve:Math.max(0,(c.cost?.[k]||0)+shelterConstruction[k+'Reserve']+held[k]-s.resources[k])}]))});
+        missingWithReserve:Math.max(0,(c.cost?.[k]||0)+reserve[k+'Reserve']-s.resources[k])}]))});
     for(const row of plan?.rejectedLevel||[])rows.push({kind:'construction-rejected',project:project(row.project),reasons:row.reasons});
     for(const text of plan?.notes||[])rows.push({kind:'planning-note',text});
     for(const role of shelterState.campaign?.roles||[])rows.push({kind:'assigned-role',...pick(role,['id','room','from','role','at','stat','base','purpose','preparation','finishCurrent','existingTraining','until','windowEnd','destination','upgradeUntil'])});
@@ -16227,9 +20111,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     return diagnosticId;
   }
   function shelterCheckLog(note,data) {
-    if(typeof localStorage!=='undefined'&&localStorage.getItem('arkengine:auto-shelter:diagnostics:v1')!=='true'){
-      const keys=['nextAt','actions','confirmedActions','visit','staffMode','staffHeld','staffNote','pendingPair','pendingSwap','pendingReadOnly','population','populationTarget','recovering','births','familyCheck','exploreCheck','constructionCheck'];
-      log.add('shelter-check',note,Object.fromEntries(keys.filter(k=>data[k]!==undefined).map(k=>[k,data[k]])));return;
+    if(typeof localStorage!=='undefined'&&localStorage.getItem(SHELTER_DIAGNOSTICS)!=='true'){
+      const keys=['nextAt','actions','confirmedActions','visit','staffMode','staffHeld','staffNote','pendingPair','pendingSwap','pendingReadOnly','population','populationTarget','recovering','births','familyCheck','exploreCheck','sodaQuota','sodaRules','constructionCheck','worldEstimate','layoutCheck','industrySnapshot','batchLearning','residentProgress'];
+      const summary=Object.fromEntries(keys.filter(key=>data[key]!==undefined).map(key=>[key,data[key]]));
+      if(data.attention)summary.attention=data.attention;
+      if(data.employmentContinuation)summary.employmentContinuation={recheckMs:data.employmentContinuation.recheckMs};
+      log.add('shelter-check',note,summary);return;
     }
     if(logBytes(data)<=28000){log.add('shelter-check',note,data);return;}
     // 保留原汇总字段的完整JSON，避免多家庭原因使整条检查被日志32KB上限丢弃。
@@ -16239,6 +20126,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       staffHeld:data.staffHeld,pendingPair:data.pendingPair,pendingSwap:data.pendingSwap,pendingReadOnly:data.pendingReadOnly,
       population:data.population,populationTarget:data.populationTarget,recovering:data.recovering,births:data.births,
       resources:data.resources,production:data.production,demand:data.demand,plannedDemand:data.plannedDemand,
+      sodaQuota:data.sodaQuota,sodaRules:data.sodaRules,
       familyCount:data.populationDiagnostics?.families.length??null,detailParts:chunks.length,detailEncoding:'json-chunks',
       detailEvent:'shelter-check-detail'});
     for(const [part,json] of chunks.entries())log.add('shelter-check-detail','超大检查汇总的完整JSON分片；按part顺序拼接后解析',
@@ -16316,6 +20204,20 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   function finishShelter(m, note = '本轮检查完成', delay = note.includes('上限') ? 60000 : 15*60000,
     pendingReadOnly) {
     shelterReload();
+    const snapshot=shelterRead?.model;
+    if(snapshot?.worldPreview&&shelterConstruction.worldGrowth&&!shelterPending&&(shelterCampaign.explore||shelterExploreClaim)){
+      const next=shelterWorldTripDelay(snapshot,shelterState.campaign?.trips||[],shelterCampaign.explore,shelterCampaign,
+        shelterSodaQuota(snapshot,shelterState.sodaReceipts));
+      delay=Math.min(delay,Math.max(5000,next+2000-Math.max(0,Date.now()-shelterRead.at)));
+    }
+    if(snapshot?.worldPreview&&!shelterPending&&!shelterStaffHold&&!shelterCampaignHeld&&!shelterConstructionHeld&&
+        !shelterState.caravan?.pending&&!shelterState.social?.pending&&shelterStage>=3&&delay>60000&&
+        !shelterWorldBlock(snapshot,shelterConstruction)){
+      const age=Math.max(0,Date.now()-shelterRead.at);
+      const batch=shelterWorldBatchDelay(snapshot,shelterClaimReserve(snapshot),delay+age);
+      if(batch!==null)delay=Math.min(delay,Math.max(60000,batch+2000-age));
+    }
+    if(m?.worldPreview)m=null;
     if(shelterConstructionHeld&&!shelterPending&&!shelterConstructionDone){
       delay=Math.min(delay,60000);
       if(note==='本轮检查完成')note=shelterConstructionNote||'本轮建设已撤销，一分钟后重新核对';
@@ -16356,8 +20258,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         development=`${new Date(m.now).toLocaleString('zh-CN')} 检查结果\n${shelterDevelopmentText(plan)}`; }
       catch { development='发展规划资料暂不完整，下一轮重新评估；领取与人员管理照常。'; }
       const events = m.rooms.filter(r => !r.automatic && r.rate>0 && r.batch>r.stored &&
-        (r.resource!=='parts' || m.state.resources.scrap>=6*(r.batch-r.stored))).map(r =>
-          r.nextTickAt-m.now+Math.max(0,Math.ceil((r.batch-r.stored)/(r.rate/6)-1e-9)-1)*600000);
+        (r.resource!=='parts' || m.state.resources.scrap>=6*(r.batch-r.stored))).map(r =>shelterNextBatchDelay(m,r));
       // Shared supply/capacity cannot identify the ready room yet. Re-read a settled snapshot
       // within five minutes instead of falling back to the long idle-production interval.
       if(m.projection?.uncertainRooms.length)events.push(300000-2000);
@@ -16385,15 +20286,30 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     if(note==='本轮检查完成'&&shelterExploreNote)note+=`；探险待领：${shelterExploreNote}`;
     if(employmentContinuation){delay=Math.min(delay,employmentContinuation.recheckMs);note+='；仍有可直接就业成人，短间隔接续';}
+    if(shelterVisitPeriod?.caravanUnsent&&!shelterState.caravan?.pending){
+      delay=Math.min(delay,60000);note+='；商队已核实未发送，一分钟内复查';
+    }
     if(m && collection)operations+=`\n${shelterCollectionText(collection)}`;
+    const progress=snapshot&&!shelterPending?shelterResidentProgress(snapshot,shelterState.levelBaseline):null;
     saveShelter({ ...shelterState, nextAt:Date.now()+delay, note,...(m?{checkRetryAt:undefined}:{}),
-      defenseWaitKey:m?(diagnosticCampaign?.defense?.busy&&!diagnosticCampaign.choice&&!shelterPending?shelterDefenseWaitKey(m)??undefined:undefined):shelterState.defenseWaitKey,exploreNote:shelterExploreNote,constructionNote:shelterConstructionNote,campaignNote:shelterCampaignNote,
+      ...(progress?.baseline?{levelBaseline:progress.baseline}:{}),
+      defenseWaitKey:snapshot?.worldPreview&&!shelterPending?shelterDefenseEnabled(shelterCampaign,snapshot)?shelterDefenseWaitKey(snapshot)??undefined:undefined:
+        m?(diagnosticCampaign?.defense?.busy&&!diagnosticCampaign.choice&&!shelterPending?shelterDefenseWaitKey(m)??undefined:undefined):shelterState.defenseWaitKey,exploreNote:shelterExploreNote,constructionNote:shelterConstructionNote,campaignNote:shelterCampaignNote,
       ...(m&&shelterPopulationNote?{populationEvaluation:{at:m.now,mode:shelterStaffMode,target:shelterPopulationTarget,note:shelterPopulationNote}}:{}),
       pendingReadOnly:shelterPending?.id===pendingReadOnly?pendingReadOnly:undefined,
       ...(m ? { advice:shelterAdvice(m),development,operations,populationAdvice,developmentTrace } : {}) });
-    if(m&&localStorage.getItem('arkengine:auto-shelter:diagnostics:v1')==='true')try { diagnosticId=shelterDecisionLog(m,diagnosticPlan,diagnosticCampaign,populationDiagnostics,collection,note); }
+    if(m&&localStorage.getItem(SHELTER_DIAGNOSTICS)==='true')try { diagnosticId=shelterDecisionLog(m,diagnosticPlan,diagnosticCampaign,populationDiagnostics,collection,note); }
     catch(error) { log.add('shelter-diagnostic-error','详细诊断生成失败；本轮原操作及预约保留',shelterErrorEvidence(error,'detail')); }
     try { shelterCheckLog(note, { diagnosticId,nextAt:shelterState.nextAt, actions:shelterActions,confirmedActions:shelterConfirmedActions,
+      worldEstimate:shelterRead?.world,
+      layoutCheck:snapshot?.worldPreview?shelterWorldWorks(snapshot).layoutCheck:undefined,
+      residentProgress:progress?.summary??undefined,
+      batchLearning:snapshot?shelterBatchLearning(snapshot,shelterClaimReserve(snapshot)).summary:undefined,
+      industrySnapshot:snapshot?.worldPreview?{at:snapshot.now,stock:{scrap:snapshot.state.resources.scrap,parts:snapshot.state.resources.parts},
+        ...(shelterConstruction.worldLife?{life:shelterLifeSummary(snapshot,undefined,!!(shelterConstruction.worldGrowth&&shelterConstruction.worldStaff&&
+          shelterConstruction.worldFamily&&shelterStaffMode==='population'))}:{}),
+        forecastPerHour:{netScrap:shelterNetScrap(snapshot),parts:snapshot.production.parts},
+        reserve:shelterReserves(snapshot,shelterConstruction,shelterConstructionCommitments(shelterState,shelterPending))}:undefined,
       actionCountMeaning:'actions为原生操作尝试（包含未发送准备）；confirmedActions为本次访问核对成功的操作',pendingReadOnly:shelterReadOnlyWait(),
       employmentContinuation,dailyGoals:m?shelterDailyGoals(m):null,social:{note:shelterSocialNote,rewarded:shelterState.social?.entries.filter(e=>e.day===shelterState.social.day&&e.rewarded).length||0,pending:Boolean(shelterState.social?.pending)},
       visit:{elapsedMs:Math.max(0,Date.now()-shelterEntryAt),...shelterVisitBudget(),
@@ -16427,9 +20343,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       construction:shelterConstruction,constructionNote:shelterConstructionNote,digObservation:m?shelterDigObservation(m):null,
       campaign:shelterCampaign,campaignNote:shelterCampaignNote,trips:diagnosticCampaign?.trips??[],levelProgress,
       defense:{enabled:shelterDefenseEnabled(shelterCampaign),entries:shelterState.campaign?.defense||[],manual:shelterState.campaign?.defenseManual||[]},
-      ...(m?{sodaQuota:shelterSodaQuota(m,shelterState.sodaReceipts),sodaRules:{enabled:m.view.drops?.enabled??null,
-        minMinutes:m.view.drops?.minMinutes??null,perUserDaily:m.view.drops?.perUserDaily??null,
-        tierPermille:Array.isArray(m.view.drops?.tierPermille)?m.view.drops.tierPermille.slice(0,101):null}}:{}),
+      ...(snapshot?{sodaQuota:shelterSodaQuota(snapshot,shelterState.sodaReceipts),sodaRules:{enabled:snapshot.view.drops?.enabled??null,
+        rules:snapshot.view.drops?.rules??null,
+        minMinutes:snapshot.view.drops?.minMinutes??null,perUserDaily:snapshot.view.drops?.perUserDaily??null,
+        tierPermille:Array.isArray(snapshot.view.drops?.tierPermille)?snapshot.view.drops.tierPermille.slice(0,101):null}}:{}),
       constructionSpent:shelterConstructionSpent(shelterState,shelterPending,Date.now()),
       uiWait:shelterUiWait?{tab:shelterUiWait.label,waitedMs:Math.max(0,Date.now()-shelterUiWait.at)}:null,
       ...(m ? { resources:m.state.resources, production:m.production, demand:m.demand,plannedDemand:shelterGrowthNeeds(m).demand,attention,
@@ -16455,8 +20372,13 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     });
     return true;
   }
+  function shelterClaimReserve(m) {
+    if(!shelterExploreClaim&&!shelterCampaign.explore||!m.state.explorers?.length||
+      m.worldPreview&&(!shelterConstruction.worldGrowth||shelterStaffHold||shelterCampaignHeld||shelterConstructionHeld))return null;
+    return shelterExplorerCandidates(m).reserve;
+  }
   function shelterFits(m, reward, items = 0) {
-    return shelterRewardCapacity(m,shelterCollectionHorizon())(reward,items);
+    return shelterRewardCapacity(m,shelterCollectionHorizon(),shelterClaimReserve(m))(reward,items);
   }
   function shelterReward(text) {
     const reward = {}; let items = 0;
@@ -16501,13 +20423,45 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     return Object.entries(expected).every(([k,v])=>k==='team'?Array.isArray(action[k])&&action[k].length===v.length&&
       [...action[k]].sort((a,b)=>a-b).every((id,i)=>id===[...v].sort((a,b)=>a-b)[i]):action[k]===v);
   }
+  function shelterWorldExploreAllowed(model,kind,id) {
+    if(!shelterConstruction.worldGrowth||shelterStaffHold||shelterCampaignHeld||shelterConstructionHeld)return false;
+    if(kind==='explore-start')return shelterCampaign.explore;
+    if(kind==='explore'){
+      if(!shelterExploreClaim&&!shelterCampaign.explore)return false;
+    }else if(kind!=='explore-recall'||!shelterCampaign.explore)return false;
+    const trip=model.state.explorers?.find(entry=>entry.id===id);
+    if(kind==='explore'&&shelterOvernightWait(model,trip,shelterState.campaign?.trips,shelterCampaign,
+      shelterSodaQuota(model,shelterState.sodaReceipts)))return false;
+    return trip?.abyss===false&&!trip.commission;
+  }
+  function shelterRescueAllowed(model,targets) {
+    const room=model.state.rooms.find(candidate=>candidate.id===targets[0]);
+    return targets.length===1&&room&&(room.incident?.kind==='raiders'||shelterLocalIncident(room))&&
+      !model.view.switches.frozen&&!model.view.nameRequired&&shelterDefenseEnabled(shelterCampaign,model)&&
+      !shelterRescueManualRisk(model,room.id,shelterState.campaign)&&
+      !shelterStaffHold&&!shelterCampaignHeld&&!shelterRescueWork?.manual&&shelterRescueWork?.room===room.id&&
+      shelterSameIncident(model,room.id,shelterRescueWork.incidentKind,shelterRescueWork.observedAt)&&Date.now()>=shelterExploreManualUntil;
+  }
   function shelterSubmit(button, kind, targets, m, label, perform = () => button.click()) {
     if (!usable(button)) return;
+    const worldGrowth=m.worldPreview&&['assign','build','upgrade','dig'].includes(kind);
+    const worldExplore=m.worldPreview&&['explore','explore-start','explore-recall'].includes(kind);
+    if(m.worldPreview&&kind!=='rescue'){
+      if(shelterWorldBlock(m,shelterConstruction,worldGrowth||worldExplore)||shelterPending||
+        worldExplore&&!shelterWorldExploreAllowed(m,kind,targets[0])||
+        !worldGrowth&&!worldExplore&&!['collect','daily','season','tutorial','achievement'].includes(kind))return;
+      if(kind==='collect'){
+        const projected=shelterFutureCollection(m,shelterCollectionHorizon()),row=m.rooms.find(room=>room.id===targets[0]);
+        if(targets.length!==1||!shelterWorldCollectable(m,row,projected)||!shelterFits(m,{[row.resource]:projected.amounts[row.id]}))return;
+      }
+    }
     if(shelterAssignmentBlocked(kind,targets))return;
-    if(kind==='rescue'&&(!shelterDefenseEnabled(shelterCampaign)||shelterPending||shelterRescueWork?.manual||shelterRescueWork?.room!==targets[0]))return;
+    if(kind==='rescue'&&(shelterPending||!shelterRescueAllowed(m,targets)))return;
     const work=constructionKind(kind)||kind==='craft'?shelterBuildWork:['assign','equip','stimpak','revive','dismissal-xp'].includes(kind)?shelterWork:
       ['explore-start','quest-start'].includes(kind)?shelterCampaignWork:null,
       execution=work?.execution?shelterExecutionCurrent(m,work):null;
+    if(worldGrowth&&execution?.choice.worldGrowth!==true)return;
+    if(worldExplore&&kind==='explore-start'&&!execution?.worldExplore)return;
     if(work?.execution&&(!execution||execution.kind!==kind||JSON.stringify(execution.targets)!==JSON.stringify(targets)))return;
     if(kind==='revive'&&(!execution||!shelterCampaign.medical))return;
     const employment=kind==='assign'&&shelterWork?.idleEmployment;
@@ -16544,6 +20498,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           ...(campaign?{campaign:{choice:campaign,ids:(kind==='explore-start'?m.state.explorers:kind==='quest-start'?m.state.quests:[]).map(e=>e.id),
             hp:m.state.residents.find(p=>p.id===targets[0])?.hp??0}}:{}),
           ...(kind === 'assign' ? {room:m.state.residents.find(p => p.id === targets[0]).roomId} : {}),
+          ...(kind==='assign'&&execution?.choice.worldDuty?{worldDuty:execution.choice.worldDuty}:{}),
+          ...(kind==='assign'&&execution?.choice.worldSwap?{worldSwap:execution.choice.worldSwap}:{}),
           ...(kind === 'inspection' ? {incident:m.state.daily.counters.incident??0,inspectionAt:m.state.daily.counters.safety_inspection_at??0} : {}),
           ...(kind === 'rescue' ? {incidentKind:shelterRescueWork.incidentKind,present:shelterRescueCount(m,targets[0])} : {}),
           ...(kind === 'revive' ? {revival:structuredClone(execution.choice)} : {}),
@@ -16551,6 +20507,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
             equipment:{fromItem:m.state.residents.find(person=>person.id===targets[0])[targets[2]==='weapon'?'weaponId':'outfitId'],
               owners:m.state.residents.filter(person=>person.weaponId===targets[1]||person.outfitId===targets[1]).map(person=>person.id)}} : {}),
           ...(kind === 'explore' ? {explorer:shelterExplorerCandidates(m).ready.find(e=>e.id===targets[0]&&e.residentId===targets[1])?.before} : {}),
+          ...(kind==='explore'&&m.worldPreview&&shelterCampaign.sodaAdaptive?
+            {scout:shelterScoutSample(m,m.state.explorers.find(entry=>entry.id===targets[0]),shelterState,true)}:{}),
           ...(kind === 'collect' ? { rooms:m.rooms.filter(r => r.batch && r.stored >= r.batch &&
             (targets[0] === 'all' || targets.includes(r.id))).map(r => ({id:r.id,stored:r.stored})) } : {}) } });
       shelterRead = null; shelterReadAt = Date.now()+(campaign?.role==='defense'?500:2000); shelterActions++;
@@ -16563,7 +20521,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         try {
           shelterReload();const pending=getPending();if (pending?.id !== id) return;
           const proof=shelterCollectProof(pending,result.status,request,body)||
-            shelterExplorerProof(pending,result.status,request,body)||pending.result?.proof;
+            shelterExplorerProof(pending,result.status,request,body)||shelterWorldSwapProof(pending,result.status,request,body)||pending.result?.proof;
           const rewardProof=shelterRewardProof(pending,result.status,request,body);
           const inspectionProof=shelterInspectionProof(pending,result.status,request,body)||pending.result?.inspectionProof;
           const rescueProof=shelterRescueProof(pending,result.status,request,body)||pending.result?.rescueProof;
@@ -16593,6 +20551,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       capture.matches=body=>shelterActionMatches(body?.action,shelterRequestAction(kind,targets));
       capture.settled=(result,request)=>{
         if(kind!=='season')capture.end();
+        let ready=false;
         try{
           shelterReload();const pending=getPending();
           if(pending?.id!==id||signature(request)!==lastRequest)return;
@@ -16601,12 +20560,13 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
             // A completed current response invalidates every earlier read. Wake
             // one new GET now; only its observed state can confirm the action.
             // Failed reads and incomplete/error batches keep their backoff.
-            const nextReadAt=shelterReadAt,ready=result.outcome==='ok'&&result.status>=200&&result.status<300&&
+            const nextReadAt=shelterReadAt;
+            ready=result.outcome==='ok'&&result.status>=200&&result.status<300&&
               !shelterReadFailures&&(kind!=='season'||submitted===targets.length);
             cancelShelterRead();shelterReadAt=ready?0:nextReadAt;
           }
         }catch{pauseShelter('无法保存避难所传输结束记录，请核对原结果');}
-        schedule();
+        schedule(ready);
       };
       capture.validate=body=>{
         const confirmation=shelterWorkConfirm?.id===id?shelterWorkConfirm:null,manual=Boolean(confirmation?.manual);
@@ -16625,9 +20585,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           throw Object.assign(Error('升级已经撤销，本次确认未发送；等待人工操作结束后重查'),{code:'shelter-confirmation-changed'});
         if(capture.cancelled||inFlight||submitted>=(kind==='season'?targets.length:1)||!active||accountStopReason()||getPending()?.id!==id||
           !manual&&(!enabled||localStorage.getItem(PREF)==='false'||!shelterEnabled||
+          m.worldPreview&&kind!=='rescue'&&(shelterWorldBlock(m,shelterConstruction,worldGrowth||worldExplore)||Date.now()<shelterExploreManualUntil||
+            worldExplore&&!shelterWorldExploreAllowed(m,kind,targets[0])||
+            worldGrowth&&(kind==='assign'&&!shelterConstruction.worldStaff||work?.cancelled||work?.manual))||
           kind==='explore'&&!shelterExploreClaim&&!shelterCampaign.explore||kind==='assign'&&!campaign&&shelterStaffMode==='off'||
           kind==='inspection'&&!shelterCampaign.dailyGoals||
-          kind==='rescue'&&(!shelterDefenseEnabled(shelterCampaign)||shelterRescueWork?.manual||shelterRescueWork?.room!==targets[0])||
+          kind==='rescue'&&!shelterRescueAllowed(m,targets)||
           kind==='equip'&&!campaign&&(!shelterGear||shelterStaffMode==='off')||campaign&&!shelterCampaignAllowed(campaign)||
           construction&&(!shelterConstruction[kind]||Date.now()<shelterExploreManualUntil||shelterBuildWork?.cancelled))||
           !objectState(body)||Object.keys(body).length!==2||!/^[A-Za-z0-9-]{8,64}$/.test(body?.idempotencyKey||'')||!objectState(action)||!expected)
@@ -16661,6 +20624,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           if(kind==='dig')log.add('shelter-dig-request','下挖原请求已绑定，准备交给网页发送',
             {targetFloor:targets[0],submittedClientAt,beforeSnapshotServerAt:m.now});
         }
+        capture.confirming=false;
         submitted++;inFlight=signature(body);lastRequest=inFlight;
         if(shelterWorkConfirm?.id===id)log.add('shelter-submitted',label,{kind,targets,phase:'request-bound'});
         if(kind==='assign'&&campaign?.role==='defense')shelterRaidTiming('submitted',targets[0],targets[1]);
@@ -16767,6 +20731,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   function shelterConfirmed(m,p=shelterPending) {
     const s = m.state;
     if(m.now<(p.before.serverTime??0))return false;
+    if(p.before.worldSwap)return shelterWorldSwapSettled(p,m,shelterRead?.startedAt);
     if(p.before.campaign)return shelterCampaignConfirmed(p,m);
     if(p.kind==='revive')return shelterRevivalConfirmed(p,m);
     if(p.kind==='inspection')return shelterInspectionConfirmed(p,m);
@@ -16848,7 +20813,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     const blocked=next.status==='ready'&&selected?.reasons.length?selected.reasons[0]:null;
     return {status:blocked?'blocked':next.status,title:text(next.title),reason:blocked||text(next.reason),selected,basis:plan.constructionBasis,
       materials:{scrap:m.state.resources.scrap,scrapCap:m.caps.scrap,parts:m.state.resources.parts,scrapPerHour:m.production.scrap,
-        partsPerHour:m.production.parts,netScrapPerHour:m.production.scrap-6*m.production.parts},
+        partsPerHour:m.production.parts,netScrapPerHour:shelterNetScrap(m)},
       productionStatus:plan.productionProject===undefined?'not-evaluated':!production?'none':plan.productionProject===next.project?'selected':
         production.reasons.length?'blocked':'not-selected',production,
       newProduction:plan.newProductionProject&&plan.newProductionProject===plan.productionProject?'same':brief(plan.newProductionProject)};
@@ -16858,7 +20823,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(c.kind==='dig')return `向下挖到第 ${c.floor} 层?`;
     const r=m.state.rooms.find(r=>r.id===c.id);
     const training=r?.type==='training'?`·${{str:'力量',per:'感知',end:'耐力',cha:'魅力',int:'智力',agi:'敏捷',lck:'幸运'}[r.trainStat]}`:'';
-    const label=r?.type==='door'?'大门':shelterBuildRules[r?.type]?.[0];
+    const label=r?.type==='door'?'大门':shelterBuildRules[r?.type]?.[0]??shelterRooms[r?.type]?.[4];
     return label?`${label}${training}${r.width>1?` ×${r.width}`:''} · ${r.level} 级`:'';
   }
   function shelterBuildTitleMatches(w,dialog) {
@@ -16910,7 +20875,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       }
       let button;
       if(c.kind==='build'){
-        const row=locator.pick([...w.dialog.querySelectorAll('li')].filter(li=>textOf(li.querySelector('p')).replace(/会和左边合并$/,'').trim()===shelterBuildRules[c.type][0]));
+        const name=shelterBuildRules[c.type]?.[0]??(c.worldGrowth?shelterRooms[c.type]?.[4]:null);
+        const row=locator.pick([...w.dialog.querySelectorAll('li')].filter(li=>textOf(li.querySelector('p')).replace(/会和左边合并$/,'').trim()===name));
         if(c.type==='training'){
           const name={str:'力量',per:'感知',end:'耐力',cha:'魅力',int:'智力',agi:'敏捷',lck:'幸运'}[c.trainStat];
           const radio=locator.pick([...(row?.querySelectorAll('[role="radiogroup"][aria-label="训练属性"] [role="radio"]')||[])].filter(b=>textOf(b)===name));
@@ -16924,6 +20890,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           return match&&+match[1]===c.targets[1]&&+match[2]===c.cost.scrap&&+(match[3]||0)===c.cost.parts;
         }));
       }else if(c.kind==='upgrade'){
+        const section=locator.pick([...w.dialog.querySelectorAll('details:not([open]) > summary')].filter(el=>/^管理/.test(textOf(el))));
+        if(c.worldGrowth&&usable(section)){
+          offer('shelter:world-management','展开当前房间管理，核对升级费用',()=>section.click());return true;
+        }
         button=locator.pick([...w.dialog.querySelectorAll('button')].filter(b=>{
           const match=textOf(b).replace(/,/g,'').match(/^升到 (\d+) 级 · (\d+) 废料(?: (\d+) 零件)? · /);
           return match&&+match[1]===c.level&&+match[2]===c.cost.scrap&&+(match[3]||0)===c.cost.parts;
@@ -16958,6 +20928,105 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       shelterBuildWork.title=shelterBuildTitle(c,m);shelterBuildWork.openedAt=Date.now();
       shelterOpenDialog(shelterBuildWork,()=>button.click());
     });return true;
+  }
+  function shelterWorldStep(model,dialogs) {
+    if(shelterState.caravan?.pending&&shelterCaravanStep(model,dialogs,true))return;
+    const work=shelterBuildWork||shelterWork;
+    const done=shelterVisitPeriod.worldDone;
+    const blocked=!model.worldPreview?'布局或环境变化，下一轮重新核对':
+      shelterWorldBlock(model,shelterConstruction,!!shelterConstruction.worldGrowth);
+    if(shelterState.worldSwap&&blocked)saveShelter({...shelterState,worldSwap:undefined});
+    const hold=shelterStaffHold||shelterCampaignHeld||shelterConstructionHeld||shelterState.caravan?.pending||shelterState.social?.pending;
+    if(model.worldPreview&&shelterConstruction.worldGrowth&&!hold&&!shelterPending){
+      const period=shelterDisasterPeriod(model);
+      if(period?.end>0&&period.start<=model.now+86400000&&period.end>model.now-86400000&&period.end!==shelterState.worldPeakEndsAt){
+        const ended=[shelterState.worldPeakEndsAt,shelterState.worldLastPeakEndsAt].filter(end=>end<=model.now&&end>model.now-86400000);
+        saveShelter({...shelterState,worldPeakEndsAt:period.end,worldLastPeakEndsAt:ended.length?Math.max(...ended):undefined});
+      }
+    }
+    if(shelterRecallWork){
+      if(!done&&!blocked&&!hold&&shelterConstruction.worldGrowth&&shelterCampaign.explore){
+        if(shelterCampaignStep(model,dialogs,true))return;
+      }else if(closeShelterRecall())return;
+    }
+    if(shelterCampaignWork){
+      const execution=!done&&!blocked&&!hold&&!dialogs.length&&shelterCampaignWork.execution?.worldExplore&&
+        shelterExecutionCurrent(model,shelterCampaignWork);
+      if(execution&&shelterCampaignStep(model,dialogs,false,execution))return;
+      shelterCampaignWork=null;cancelQueued();
+    }
+    if(work){
+      const execution=!done&&!blocked&&!hold&&work.execution?.choice?.worldGrowth&&shelterExecutionCurrent(model,work);
+      if(execution){
+        if(work===shelterBuildWork&&shelterConstructionStep(model,dialogs,execution))return;
+        if(work===shelterWork&&shelterWorkStep(model,dialogs,null,execution))return;
+      }
+      if(!done){
+        shelterConstructionHeld=true;
+        shelterConstructionNote=work.cancelReason||'大世界条件、目标或设置变化，撤销未提交安排';
+      }
+      if(work===shelterBuildWork?closeShelterBuild():closeShelterWork())return;
+    }
+    const emergency=shelterEmergency()&&model.worldPreview&&!model.view.switches.frozen&&!model.view.nameRequired;
+    if(emergency||shelterRescueWork){
+      const actions=emergency&&!shelterState.caravan?.pending&&!shelterState.social?.pending?
+        shelterDefensePlan(model,shelterCampaign,shelterState.campaign).actions:[];
+      if(shelterRescueStep(model,dialogs,actions))return;
+      if(emergency){
+        finishShelter(null,'房间事件仍在处理，暂无可安全派出的增援，30秒后核对',30000);return;
+      }
+    }
+    if(done){finishShelter(null,done,60000);return;}
+    if(blocked&&shelterConstruction.worldResearch&&!dialogs.length&&!hold&&!model.view.switches.frozen&&!model.view.nameRequired&&
+      !model.state.rooms.some(room=>room.incident)&&shelterIndustryStep(model))return;
+    if(blocked){finishShelter(null,blocked);return;}
+    if(dialogs.length||hold||shelterConstructionHeld||shelterCampaignHeld){
+      finishShelter(null,shelterConstructionNote||'大世界仅分析：存在待核对记录、窗口或人工暂停',300000);return;
+    }
+    if(shelterConstruction.worldGrowth){
+      if(shelterState.worldDuties?.length&&!shelterPending&&
+        shelterState.worldDuties.every(row=>row.vaultNo===model.view.vaultNo)){
+        const worldDuties=shelterLifeDuties(model,shelterState);
+        if(worldDuties.length!==shelterState.worldDuties.length)saveShelter({...shelterState,worldDuties});
+      }
+      if(shelterCampaign.sodaAdaptive&&shelterCampaign.explore&&shelterState.campaign&&Array.isArray(model.state.explorers)){
+        let rows=shelterState.scoutHistory||[];
+        for(const entry of model.state.explorers)rows=shelterScoutLedger(rows,shelterScoutSample(model,entry,shelterState));
+        if(rows.length&&rows!==shelterState.scoutHistory)saveShelter({...shelterState,scoutHistory:rows});
+      }
+      if(recoverShelterTrips(model))return;
+      if((shelterExploreClaim||shelterCampaign.explore)&&shelterExploreStep(model))return;
+      if(shelterCampaign.explore&&shelterCampaignStep(model,dialogs,!!shelterState.worldSwap))return;
+      if(shelterCampaignHeld){finishShelter(null,shelterCampaignHeld,300000);return;}
+    }
+    if(shelterConstruction.worldClaims&&shelterRewardStep(model))return;
+    if(!shelterConstruction.worldGrowth){
+      if(shelterIndustryStep(model))return;
+      finishShelter(null,'大世界受限领取完成；调岗、建设和消费仍关闭');return;
+    }
+    if(shelterCampaign.caravanReserve&&shelterCaravanStep(model,dialogs,true))return;
+    if(shelterIndustryStep(model))return;
+    const {choice,reason,cancelWorldSwap,layoutCheck}=shelterWorldDecision(model);
+    if(cancelWorldSwap){
+      saveShelter({...shelterState,worldSwap:undefined});
+      finishShelter(null,reason,60000);return;
+    }
+    if(!choice){
+      const next=shelterLevelEvents(model).filter(event=>event.at>model.now).map(event=>event.at-model.now);
+      const alert=shelterDisasterWindow(model);
+      if(alert&&!alert.invalid)next.push((alert.before?alert.start:alert.end)-model.now,alert.resource?600000:900000);
+      const note=layoutCheck?`${reason}。${shelterWorldLayoutNote(layoutCheck,1)}`:reason;
+      finishShelter(null,note||'大世界等待下一次检查',Math.max(60000,Math.min(900000,...next)));return;
+    }
+    if(shelterExecutionDeferred(choice)){finishShelter(null,'当前项目正在等待复核',60000);return;}
+    const execution=shelterExecutionCapture(model,choice);
+    if(execution){
+      if(choice.kind==='assign'){
+        if(shelterWorkStep(model,dialogs,null,execution))return;
+      }else if(!shelterConstructionAllowance(choice,model,shelterConstruction,shelterState,null,Date.now())&&
+        shelterConstructionStep(model,dialogs,execution))return;
+    }
+    finishShelter(null,'当前发展项目暂不能提交，重新核对',60000);
   }
   let lastShelterDialogLog=null;
   function shelterStep() {
@@ -17052,6 +21121,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     const m = shelterRead.model;
     shelterVisitPeriod ??= {day:m.state.daily.day,month:m.state.season.month};
+    if(m.worldPreview)shelterVisitPeriod.world=true;
     if(shelterPending?.emergency){
       const emergency=shelterPending.emergency;
       if(shelterConfirmed(m,emergency)){
@@ -17066,10 +21136,13 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     if (shelterPending) {
       if(reconcileShelterRescue(m))return;
-      if(reconcileShelterExpedition(m))return;
-      if(reconcileShelterAssignment(m,dialogs))return;
-      if(reconcileShelterEquipment(m,dialogs))return;
-      if(reconcileShelterOldAssignment(m,dialogs))return;
+      if(shelterVisitPeriod.world&&reconcileShelterExpedition(m))return;
+      if(!shelterVisitPeriod.world){
+        if(reconcileShelterExpedition(m))return;
+        if(reconcileShelterAssignment(m,dialogs))return;
+        if(reconcileShelterEquipment(m,dialogs))return;
+        if(reconcileShelterOldAssignment(m,dialogs))return;
+      }
       if(constructionKind(shelterPending.kind)&&closeShelterBuild())return;
       if(shelterPending.kind==='season'&&shelterPending.sentCount<shelterPending.targets.length&&
         continueShelterAction?.id!==shelterPending.id) {
@@ -17080,30 +21153,45 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       if (shelterConfirmed(m)) {
         shelterConfirmedActions++;
         const confirmed=shelterPending;
+        if(shelterVisitPeriod.world&&(confirmed.kind==='assign'||constructionKind(confirmed.kind)))
+          shelterVisitPeriod.worldDone=confirmed.kind==='assign'?'大世界岗位已确认，重新检查供给和人员':'大世界工程已确认开工，重新检查余料与剩余施工位';
         if(confirmed.kind==='assign'||constructionKind(confirmed.kind))shelterGrowthActionConfirmed=true;
-        if(confirmed.kind==='collect'&&shelterStaffMode==='population'&&shelterGrowthNeeds(m).futureMouths<shelterPopulationTarget)shelterCollectionChecked=true;
+        if(!shelterVisitPeriod.world&&confirmed.kind==='collect'&&shelterStaffMode==='population'&&shelterGrowthNeeds(m).futureMouths<shelterPopulationTarget)shelterCollectionChecked=true;
         if(confirmed.kind==='rescue'){
           const room=confirmed.targets[0],present=shelterRescueCount(m,room),receipt=confirmed.result.rescueProof;
+          if(shelterRescueWork?.room===room&&!shelterRescueWork.manual&&shelterRescueWork.dialog&&shelterDialogGone(shelterRescueWork.dialog))shelterRescueWork=null;
           if(confirmed.before.incidentKind==='raiders'&&Math.min(present,receipt.present)>confirmed.before.present)shelterRaidTiming('confirmed',null,room);
-          if(receipt.present<=confirmed.before.present||present<=confirmed.before.present){
-            const kind=confirmed.before.incidentKind;shelterRescueSkipped.add(`${room}:${kind}`);
-            if(m.state.rooms.some(candidate=>candidate.id===room&&candidate.incident?.kind===kind))saveShelter({...shelterState,
-              rescueStops:[...(shelterState.rescueStops||[]).filter(stop=>stop.room!==room),{room,kind,roster:shelterRescueRoster(m)}]});
+          const kind=confirmed.before.incidentKind,observedAt=confirmed.before.serverTime;
+          if((receipt.present<=confirmed.before.present||present<=confirmed.before.present)&&shelterSameIncident(m,room,kind,observedAt)){
+            shelterRescueSkipped.add(`${room}:${kind}`);
+            saveShelter({...shelterState,rescueStops:[...(shelterState.rescueStops||[]).filter(stop=>stop.room!==room),
+              {room,kind,observedAt,roster:shelterRescueRoster(m)}]});
           }
           log.add('shelter-rescue-result','已核对原生救援回执与房间在场人数',{room,from:confirmed.before.present,present,receiptPresent:receipt.present,target:101});
         }
         if(confirmed.kind==='explore'){
-          if(shelterState.campaign)saveShelter({...shelterState,campaign:{...shelterState.campaign,
-            trips:shelterState.campaign.trips.filter(t=>t.id!==confirmed.targets[0]||t.resident!==confirmed.targets[1])}});
-          const receipt=shelterSodaReceipt(confirmed);
+          const receipt=shelterSodaReceipt(confirmed),previous=shelterState.sodaReceipts||[],campaign=shelterState.campaign;
+          const sample=confirmed.before.scout;
+          const matched=sample&&sample.vaultNo===confirmed.vaultNo&&sample.explorerId===confirmed.targets[0]&&sample.residentId===confirmed.targets[1]&&
+            sample.startedAt===confirmed.before.explorer.startedAt&&sample.at===confirmed.before.serverTime;
+          saveShelter({...shelterState,
+            ...(campaign?{campaign:{...campaign,trips:campaign.trips.filter(t=>t.id!==confirmed.targets[0]||t.resident!==confirmed.targets[1])}}:{}),
+            ...(matched?{scoutHistory:shelterScoutLedger(shelterState.scoutHistory,sample,receipt)}:{}),
+            ...(receipt?{sodaReceipts:shelterSodaLedger(previous,receipt,m.now)}:{})});
           if(receipt){
-            const previous=shelterState.sodaReceipts||[],seen=previous.some(r=>r.operation===receipt.operation);
-            saveShelter({...shelterState,sodaReceipts:shelterSodaLedger(previous,receipt,m.now)});
+            const seen=previous.some(r=>r.operation===receipt.operation);
             if(!seen)log.add('shelter-soda-receipt','原领取回执确认汽水数量',{...receipt,sodaDropped:receipt.amount});
           }else log.add('shelter-soda-unknown','领取已完成，但没有可绑定的汽水数量回执，未记作零掉落',
             {operation:confirmed.id,vaultNo:confirmed.vaultNo,explorerId:confirmed.targets[0]});
         }
         if(confirmed.before.campaign)recordShelterCampaign(confirmed,m);
+        if(confirmed.kind==='assign'&&(confirmed.before.worldDuty||shelterState.worldDuties?.length))
+          saveShelter({...shelterState,worldDuties:shelterLifeConfirmed(m,shelterState,confirmed)});
+        if(confirmed.before.worldSwap){
+          const authorized=shelterConstruction.worldGrowth&&shelterConstruction.worldStaff&&shelterConstruction.worldLife&&
+            shelterOptimize&&shelterStaffMode!=='off'&&m.worldPreview;
+          saveShelter({...shelterState,worldSwap:authorized?shelterWorldSwapConfirmed(m,shelterState,confirmed):undefined});
+        }
         if(confirmed.kind==='revive'){
           const entries=(shelterState.constructionLedger||[]).filter(e=>Date.now()-e.at<7*86400000);
           if(!entries.some(e=>e.id===confirmed.id))entries.push({id:confirmed.id,at:Date.now(),...confirmed.before.revival.cost});
@@ -17121,16 +21209,20 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           shelterConstructionDone=true;shelterConstructionNote=confirmed.kind==='craft'?'制作已确认开始，按实际完工入库及每日计数继续核对':'建设已确认开工，下次检查按完工状态重新规划';
         }
         saveShelterPending(null);
+        if(m.worldPreview&&shelterConstruction.worldGrowth&&shelterRead?.model===m)shelterRead.world=renderShelterWorld(m);
         log.add('shelter-confirmed',confirmed.kind === 'assign' ? '居民岗位变更已确认' : confirmed.kind === 'equip' ? '居民服装变更已确认' :
           confirmed.kind==='rescue'?'本批房间救援已核对':confirmed.kind==='revive'?'原废料救回回执已确认，当前健康、岗位及返程继续核对':confirmed.kind==='explore'?'探险归来领取与居民释放已确认':confirmed.kind==='inspection'?'安全巡检与每日事件进度已确认':constructionKind(confirmed.kind)?shelterConstructionNote:'避难所领取状态已确认',
           {kind:confirmed.kind,targets:confirmed.targets,resources:m.state.resources,
             ...(confirmed.kind==='dig'?{digTiming:shelterDigTiming(confirmed,m)}:{})});
-        schedule();
+        schedule(true);
       } else {
         if(visitBudget.handoffReturnBy!==null&&Date.now()>=visitBudget.handoffReturnBy){
           finishShelter(null,'交接宽限已到，返回远征；原操作结果未知，保留记录后只读核对',300000,shelterPending.id);return;
         }
-        if(!continueShelterAction&&shelterCanIsolateDefense(shelterPending,m,shelterRead.startedAt)){
+        if(shelterVisitPeriod.world&&shelterPending.kind!=='rescue'){
+          finishShelter(null,'大世界只读：保留未确认原单，五分钟后核对，不重发',300000,shelterPending.id);return;
+        }
+        if(!shelterVisitPeriod.world&&!continueShelterAction&&shelterCanIsolateDefense(shelterPending,m,shelterRead.startedAt)){
           reconcileShelterDefense(m);
           const defense=shelterCampaignSchedule(m);
           if(defense.defense?.busy){
@@ -17148,19 +21240,29 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       }
       return;
     }
-    if(shelterMigratePlanPolicy(m)){schedule();return;}
-    if(reconcileShelterAssignmentHolds(m)){schedule();return;}
-    if(reconcileShelterEquipmentHolds(m)){schedule();return;}
     if(shelterVisitPeriod.day!==m.state.daily.day||shelterVisitPeriod.month!==m.state.season.month) {
       finishShelter(null,'避难所奖励周期已变化，取消未发送目标；一分钟后重新核对',60000);return;
     }
+    if(shelterState.rescueStops?.length){
+      const stops=shelterState.rescueStops.filter(stop=>{
+        if(shelterSameIncident(m,stop.room,stop.kind,stop.observedAt))return true;
+        shelterRescueSkipped.delete(`${stop.room}:${stop.kind}`);return false;
+      });
+      if(stops.length!==shelterState.rescueStops.length)saveShelter({...shelterState,rescueStops:stops});
+    }
+    if(shelterState.worldSwap&&(!shelterVisitPeriod.world||!shelterConstruction.worldGrowth||!shelterConstruction.worldStaff||
+      !shelterConstruction.worldLife||!shelterOptimize||shelterStaffMode==='off'))saveShelter({...shelterState,worldSwap:undefined});
+    if(shelterVisitPeriod.world){
+      if(shelterState.campaign?.defenseManual?.length&&!m.state.rooms.some(room=>room.incident))
+        saveShelter({...shelterState,campaign:{...shelterState.campaign,defenseManual:[]}});
+      shelterWorldStep(m,dialogs);return;
+    }
+    if(shelterMigratePlanPolicy(m)){schedule(shelterEmergency());return;}
+    if(reconcileShelterAssignmentHolds(m)){schedule();return;}
+    if(reconcileShelterEquipmentHolds(m)){schedule();return;}
     if (m.view.switches.frozen || m.view.nameRequired) { finishShelter(m,'避难所维护或尚未命名，等待你处理'); return; }
     reconcileShelterDefense(m);
     if(shelterSocialWork&&shelterSocialStep(m,dialogs))return;
-    if(shelterState.rescueStops?.length){
-      const stops=shelterState.rescueStops.filter(stop=>m.state.rooms.some(room=>room.id===stop.room&&room.incident?.kind===stop.kind));
-      if(stops.length!==shelterState.rescueStops.length)saveShelter({...shelterState,rescueStops:stops});
-    }
     shelterCheckPhase='maintenance-plan';
     const maintenance=shelterMaintenanceSchedule(m),defending=maintenance.defense?.busy,
       defenseUrgent=maintenance.defense?.urgent;
@@ -17251,7 +21353,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         shelterCampaignStep(m,dialogs,true))return;
     const growthTurn=!shelterGrowthActionConfirmed&&!shelterStaffHold&&shelterStaffMode==='population'&&shelterGrowthNeeds(m).futureMouths<shelterPopulationTarget;
     const rewardWindow=!defending&&!shelterWork&&!shelterBuildWork&&!shelterRecallWork&&!dialogs.length;
-    if(!growthTurn&&rewardWindow&&shelterRewardStep(m))return;
+    if(rewardWindow&&shelterStage<3&&(!growthTurn||shelterStage>0||
+        shelterSeasonTiers(m.state.season).some(tier=>!m.state.season.claimedFree.includes(tier))||
+        shelterRewardTabDue(2,m,shelterTab('图鉴')))&&shelterRewardStep(m))return;
     if(!defending&&!shelterWork&&!shelterBuildWork&&!shelterRecallWork&&!dialogs.length&&
         shelterCampaign.medical&&!shelterStaffHold&&!shelterCampaignHeld){
       const revival=shelterRevivalChoice(m,shelterConstruction,shelterState,shelterPending,Date.now());
@@ -17359,9 +21463,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     } else if (shelterStage === 1) {
       const daily = section('今日目标');
       const rows = [...(daily?.querySelectorAll('li') || [])].filter(visible);
+      const goals=m.worldPreview?shelterDailyGoals(m).goals:null;
       for (const [index,row] of rows.entries()) {
         const parsed = shelterReward(textOf(row).split('奖励 ')[1]?.replace(/领取$|已领$/,'').trim() || '');
         const button = buttonIn(row,'领取');
+        if(goals&&(!goals[index]||goals[index].remaining||!parsed||['scrap','parts'].some(key=>
+          (parsed.reward[key]??0)!==goals[index].reward[key])))continue;
         if (rows.length === 3 && parsed && usable(button) && !m.state.daily.claimed.includes(index) && shelterFits(m,parsed.reward,parsed.items)) {
           shelterSubmit(button,'daily',[index],m,'领取已完成的避难所今日目标'); return true;
         }
@@ -17515,6 +21622,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     enabled = value;
     try { localStorage.setItem(PREF, String(value)); } catch { /* 内存开关仍然有效 */ }
     toggle.textContent = value ? '暂停全部自动操作' : '开始全部自动操作';
+    syncDialogAnimations(value&&!pageFrozen);
     if (!value) { if (active) log.stop(reason || '人工暂停'); cancelQueued(); releaseLock?.(); say(reason || '已暂停'); }
     schedule();
   }
@@ -17604,7 +21712,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     return { total: Number(match[1]), normal: Number(match[2]), burst: Number(match[3]) };
   }
   function form() {
-    const panels = sectionsNamed('自动组队派遣'), root = currentElement(panels);
+    const panels = sectionsNamed('自动组队派遣'), candidate = currentElement(panels);
+    const root=locator.readable(candidate)?candidate:null;
     const routes = section('选择路线');
     const count = currentElement(root?.querySelectorAll('input[aria-label="最多派遣队数"]'));
     const label = currentElement([...(root?.querySelectorAll('label') || [])].filter(el => textOf(el) === '允许使用今日突发额度'));
@@ -17888,7 +21997,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     return true;
   }
   function backToExpedition() {
-    finishScheduledVisit('farm');
+    finishScheduledVisit('farm',shelterStandby);
   }
   function planFarmVisit(at, note) {
     // 农场已经确认不足时，记住顶部旧数值；同一旧值不能反复触发往返。
@@ -17958,11 +22067,18 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     return [
       {path:'/farm',at:farmEnabled?farmState.nextAt||0:Infinity,visit:maybeVisitFarm},
       {path:'/shelter',at:shelterEnabled&&!stateFault('shelter')?shelterState.nextAt||0:Infinity,visit:maybeVisitShelter},
-      {path:'/stock',at:stockEnabled()&&!stockFault&&!stateFault('stock')&&(!stockLedger.hold||stockLedger.pending?.result||stockCapacityWait()||stockCanConfirmHere())?stockLedger.nextAt||0:Infinity,visit:maybeVisitStock},
+      {path:'/stock',at:stockEnabled()&&!stockFault&&!stateFault('stock')&&!stockDeferredForDefense()&&(!stockLedger.hold||stockLedger.pending?.result||stockCapacityWait()||stockCanConfirmHere()||stockRejectedHoldDue())?stockLedger.nextAt||0:Infinity,visit:maybeVisitStock},
       {path:'/cultivate',at:cultivation.dueAt(),visit:maybeVisitCultivation}
     ];
   }
-  function finishScheduledVisit(feature) {
+  function shelterStandby(now,nextAt) {
+    if(!shelterEnabled||!shelterDefenseEnabled(shelterCampaign)||stateFault('shelter')||shelterPending||
+      stockLedger.pending||stockSending.size||stockNative().length||farmEnabled&&farmPlan||Date.now()<shelterExploreManualUntil||
+      !farmState.expeditionAt||Math.min(nextAt,farmState.expeditionAt-15000,farmState.expeditionReviewAt||Infinity)-now<60000)return false;
+    offer('shelter:standby','长时间空闲，返回避难所驻留巡检',()=>startNavigation('/shelter',travelLink('/shelter')));
+    return true;
+  }
+  function finishScheduledVisit(feature,onIdle) {
     if ([...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].some(visible)) {
       say('等待当前弹窗处理完成，再调度到期页面');return;
     }
@@ -17975,14 +22091,15 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
     if (maybeVisitScheduled(null,path)) return;
     const current=scheduledVisits().find(visit=>visit.path===path);
-    if(current?.at<=now){
+    if(feature!=='stock'&&current?.at<=now){
       if(feature==='shelter'){
         sessionStorage.removeItem('arkengine:auto-shelter:handoff:v1');
         cancelShelterRead();shelterEntryAt=0;shelterLeave=false;
-      }else if(feature==='stock'){cancelStockRead();stockEntryAt=0;stockLeave=false;}
+      }
       schedule();return;
     }
     const nextAt=Math.min(returnAt,...scheduledVisits().map(visit=>visit.at));
+    if(onIdle?.(now,nextAt))return;
     const outcome=feature==='shelter'&&shelterState.note?`避难所：${shelterState.note}`:'本轮完成';
     say(`${outcome}；等待下次预约（约 ${Math.max(1,Math.ceil((nextAt-now)/60000))} 分钟）；${claimWait?.reviewAt?'原远征领取待核对，不重复领取':'远征归来前再切换'}`);
   }
@@ -18155,6 +22272,14 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           throw new Error('农场作物目录无法核对');
         }
         farmMarket = { data, at: Date.now() };
+        worldFarmStock=null;
+        farmMarket.world=renderWorldPreview(shadow.getElementById('farm-world'),()=>{
+          const result=farmWorldAnalysis(data);
+          if(result)worldFarmStock={at:farmMarket.at,fine:result.fine,rare:result.rare,
+            routes:[result.free,result.boosted].filter(Boolean).map(route=>({drinks:route.drinks,fine:Math.floor(route.fine),rare:Math.floor(route.rare)}))};
+          return farmWorldReport(data,result);
+        });
+        renderWorldOrders();
         farmReadAttempts = 0; farmReadNextAt = 0;
         if (!farmState.userId || JSON.stringify(farmState.cropNames) !== JSON.stringify(cropNames)) {
           saveFarmState({ ...farmState, userId: data.userId, cropNames });
@@ -18164,6 +22289,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       .catch(error => {
         if (!current()) return;
         farmMarket = null;
+        worldFarmStock=null;
+        renderWorldOrders();
         if (error.stopGroup) pauseAccount(error.message);
         else if (error.transient && farmReadAttempts < 3) {
           farmReadNextAt = Date.now() + (farmReadAttempts === 1 ? 5000 : 15000);
@@ -18182,23 +22309,163 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       })
       .finally(() => { controller.close();if (generation === farmReadGeneration) { farmMarketLoading = false; farmReadController = null; schedule(); } });
   }
+  function farmRound(data,seed,price) {
+    const speed=Math.max(.1,seed.growSpeedMultiplier??data.growSpeedMultiplier??1);
+    const multiplier=Math.max(.5,Math.min(1,data.growthMultiplier??1));
+    const base=seed.yieldQuantity;
+    let growth=0,quantity=0;
+    for(const plot of data.plots){
+      const speedup=Math.max(0,Math.min(20,plot.growthPct??0))/100;
+      growth=Math.max(growth,Math.round(1000*seed.growSeconds*Math.max(.4,multiplier*(1-speedup))/speed));
+      quantity+=base+Math.ceil(base*Math.max(0,Math.min(10,plot.yieldPct??0))/100-1e-9);
+    }
+    const value=price*(seed.saleValueMultiplier??1)*(data.outputFactor??1);
+    if(!Number.isSafeInteger(base)||base<=0||!Number.isSafeInteger(quantity)||!(growth>0)||!(value>0)||!Number.isFinite(growth+value))return null;
+    return {growth,quantity,value};
+  }
+  function farmRotation(first,second,repeats,clock,juiceLimit,juiceCost,lead=false) {
+    const {count,regen,maximum,start,firstTick}=clock,day=86400000;
+    const ticks=at=>at<firstTick?0:1+Math.floor((at-firstTick)/regen);
+    const totalTicks=ticks(day);
+    let stamina=start,elapsed=0,drinks=0,rounds=0,complete=0,used=0,minor=0,other=0;
+    const advance=until=>{
+      stamina=Math.min(maximum,stamina+ticks(until)-ticks(elapsed));
+      elapsed=until;
+    };
+    const spend=()=>{
+      if(stamina<count&&drinks<juiceLimit&&maximum-stamina>=50){drinks++;stamina+=50;}
+      if(stamina<count)advance(firstTick+(ticks(elapsed)+count-stamina-1)*regen);
+      stamina-=count;
+    };
+    while(elapsed<day&&rounds<240){
+      const crop=second&&rounds%(repeats+1)===(lead?0:repeats)?second:first;
+      spend();
+      if(elapsed+crop.growth>day)break;
+      advance(elapsed+crop.growth);
+      spend();
+      if(elapsed>day)break;
+      rounds++;
+      if(crop===second)minor++;
+      const deficit=start-stamina-(totalTicks-ticks(elapsed));
+      const restore=deficit>0?Math.ceil(deficit/50):0;
+      if(drinks+restore<=juiceLimit&&stamina+restore*50<=maximum){complete=rounds;used=drinks+restore;other=minor;}
+    }
+    if(!complete)return null;
+    if(second&&(!other||other===complete))return null;
+    const crops=[{crop:first,rounds:complete-other}];
+    if(other)crops.push({crop:second,rounds:other});
+    if(lead)crops.reverse();
+    const total=key=>crops.reduce((sum,row)=>sum+row.crop[key]*row.rounds,0);
+    const fine=total('fine'),rare=total('rare');
+    let fineNeed=110,rareNeed=24+Math.max(0,110-fine),value=total('income')-used*juiceCost;
+    for(const row of [...crops].sort((left,right)=>left.crop.value-right.crop.value)){
+      const keepFine=Math.min(fineNeed,row.crop.fine*row.rounds),keepRare=Math.min(rareNeed,row.crop.rare*row.rounds);
+      fineNeed-=keepFine;rareNeed-=keepRare;
+      value-=row.crop.value*(keepFine*1.35+keepRare*2);
+    }
+    return {crops:crops.map(row=>({name:row.crop.name,rounds:row.rounds,block:row.crop===second?1:repeats})),drinks:used,fine,rare,value,
+      covers:rareNeed<1e-9,assumed:crops.some(row=>row.crop.assumed)};
+  }
+  function farmWorldAnalysis(data) {
+    const count=data.plots.length,{current:start,max:maximum,regenMinutes,nextRegenSeconds}=data.stamina;
+    const regen=regenMinutes*60000,firstTick=nextRegenSeconds==null?regen:nextRegenSeconds*1000;
+    if(!count||!Number.isSafeInteger(start)||!Number.isSafeInteger(maximum)||start<0||maximum<Math.max(count,start)||
+      !Number.isFinite(regen)||regen<=0||!(firstTick>=0&&firstTick<=regen))return null;
+    const clock={count,regen,maximum,start,firstTick},stock=new Map(),candidates=[];
+    const prices=new Map(data.prices.map(row=>[row.seedId,row.priceMilli/1000]));
+    if(prices.size!==data.prices.length||new Set(data.seeds.map(seed=>seed.id)).size!==data.seeds.length||
+      new Set(data.seeds.map(seed=>seed.key)).size!==data.seeds.length||
+      new Set(data.seeds.map(seed=>seed.name)).size!==data.seeds.length)return null;
+    let fine=0,rare=0;
+    for(const item of data.inventory){
+      if(!Number.isSafeInteger(item.quantity)||item.quantity<0)return null;
+      if(item.quality==='fine')fine+=item.quantity;
+      else if(item.quality==='rare')rare+=item.quantity;
+      else if(item.quality==='normal')stock.set(item.seedKey,(stock.get(item.seedKey)||0)+item.quantity);
+      else return null;
+    }
+    const inputs=new Map();
+    for(const seed of data.seeds){
+      const round=farmRound(data,seed,prices.get(seed.id)),normal=stock.get(seed.key)||0;
+      if(!round)continue;
+      if(['黄金苹果','葡萄'].includes(seed.name))inputs.set(seed.name,{value:round.value,spare:Math.max(0,normal-count)});
+      const pouch=data.seedPouch?.[seed.key]??0;
+      if(!Number.isSafeInteger(pouch)||pouch<0||normal+pouch<count||(seed.minSoilLevel||0)>(data.soilLevel||0))continue;
+      const chance=seed.qualityChances??{fine:.18,rare:.04};
+      if(!Number.isFinite(chance.fine)||!Number.isFinite(chance.rare)||chance.fine<0||chance.rare<0||
+          round.quantity*(1-chance.fine-chance.rare)<count)continue;
+      const income=round.value*(round.quantity*(1+.35*chance.fine+chance.rare)-count);
+      const improved=seed.fertilizedChances;
+      const bonus=improved&&improved.fine>=chance.fine&&improved.fine<=.45&&improved.rare>=chance.rare&&improved.rare<=.15?
+        round.quantity*round.value*(.35*(improved.fine-chance.fine)+improved.rare-chance.rare):0;
+      candidates.push({...round,name:seed.name,income,bonus,assumed:seed.qualityChances==null,
+        fine:round.quantity*chance.fine,rare:round.quantity*chance.rare});
+    }
+    const apples=inputs.get('黄金苹果'),grapes=inputs.get('葡萄');
+    const juiceLimit=apples&&grapes?Math.floor(Math.min(apples.spare/2,grapes.spare/4)):0;
+    const juiceCost=juiceLimit?2*apples.value+4*grapes.value:0;
+    let free=null,boosted=null;
+    const better=(plan,prior)=>plan&&(!prior||Number(plan.covers)>Number(prior.covers)||plan.covers===prior.covers&&plan.value>prior.value);
+    const compare=(first,second=null,repeats=1,lead=false)=>{
+      const natural=farmRotation(first,second,repeats,clock,0,0,lead);
+      if(better(natural,free))free=natural;
+      if(!juiceLimit)return;
+      const extra=farmRotation(first,second,repeats,clock,juiceLimit,juiceCost,lead);
+      if(extra?.drinks&&better(extra,boosted))boosted=extra;
+    };
+    for(const first of candidates){
+      compare(first);
+      if(candidates.length<=24)for(const second of candidates)if(first!==second){
+        for(let repeats=1;repeats<=6;repeats++){
+          if(first.growth*repeats+second.growth>86400000)break;
+          compare(first,second,repeats);
+          if(repeats>1)compare(first,second,repeats,true);
+        }
+      }
+    }
+    const fertilizer=candidates.filter(row=>row.bonus>0).sort((left,right)=>right.bonus-left.bonus)[0];
+    return {fine,rare,juiceLimit,juiceCost,free,boosted:better(boosted,free)?boosted:null,fertilizer,singlesOnly:candidates.length>24};
+  }
+  function farmWorldReport(data,result=farmWorldAnalysis(data)) {
+    if(!result)return '库存品质、地块或体力数据无法核对，暂不估算。';
+    const {fine,rare,free,boosted,juiceLimit,juiceCost}=result;
+    const days=Math.floor(Math.min(rare/24,(fine+rare)/134));
+    const lines=[`库存优 ${fine} / 稀 ${rare}，按每日留优 110、稀 24 约够 ${days} 天（先保药剂）。`,
+      `空田起算 24h · ${result.singlesOnly?'单作':'单作及双作轮换'}，扣留种、备料和制汁，不计成品价值。`];
+    const summary=plan=>`${plan.crops.map(row=>`${row.name}×${row.rounds}`).join(' + ')}${plan.crops.length>1?`（按 ${plan.crops.map(row=>row.block).join(':')} 轮换）`:''} ≈ ${Math.round(plan.value)} 代币，预计优 ${Math.floor(plan.fine)} / 稀 ${Math.floor(plan.rare)}${plan.covers?'':'，不足日耗'}`;
+    lines.push(free?`自然：${summary(free)}`:'暂无能整场留种且体力可续的自然方案。');
+    if(boosted)lines.push(`制汁 ${boosted.drinks} 瓶（折 ${Math.round(boosted.drinks*juiceCost)}）：${summary(boosted)}`);
+    else if(juiceLimit)lines.push('本轮未找到更优制汁方案。');
+    lines.push(`普通果实各留一轮后${juiceLimit?`可制 ${juiceLimit} 瓶，每瓶折 ${juiceCost.toFixed(1)}`:'不足或缺报价'}，不计背包成品，不自动使用。`);
+    if(result.fertilizer)lines.push(`肥料单批增值参考：${result.fertilizer.name}约 +${result.fertilizer.bonus.toFixed(1)} 代币，未扣肥料成本。`);
+    if(free?.assumed||boosted?.assumed)lines.push('部分概率缺失，按优 18% / 稀 4% 估算。');
+    return lines.join('\n');
+  }
   function bestFarmSeed(dialog, s) {
     const data = farmMarket.data;
-    const prices = new Map(data.prices.map(p => [p.seedId, p.priceMilli / 1000]));
+    const prices = new Map(data.prices.map(price => [price.seedId,Number.isSafeInteger(price.priceMilli)?price.priceMilli/1000:null]));
     const occupied = new Set(data.crops.map(c => c.plotIndex));
     const empty = data.plots.filter(p => !occupied.has(p.plotIndex));
     if (data.crops.length !== s.entries.length || empty.length !== s.empty.length ||
-        data.plots.length !== s.total) return { error: '农场种植地块发生变化，请重新检查' };
+        data.plots.length !== s.total || new Set(data.plots.map(plot=>plot.plotIndex)).size!==s.total ||
+        data.plots.some(plot=>!Number.isSafeInteger(plot.plotIndex)||plot.plotIndex<0)||
+        s.entries.some(entry=>!occupied.has(entry.plot-1))) return { error: '农场种植地块发生变化，请重新检查' };
+    if(farmCrop==='auto'&&prices.size!==data.prices.length)return {error:'同一种子出现多条售价，暂不按不确定的行情选种'};
     if (data.stamina.current < empty.length) return { error: '最新体力不足以种满空地，请恢复后检查' };
     const sourceControls=[...dialog.querySelectorAll('label')].filter(label=>textOf(label).startsWith('种源与品质'));
     const source=sourceControls.length?sourceControls[0].querySelector('select')?.value:'inventory';
     if(sourceControls.length>1||!['safe','normal','fine','rare','shop','auto','inventory'].includes(source))
       return {error:'当前种源与品质无法核对，暂不种植'};
-    const stock=new Map(),seedsByName=new Map();
+    const stock=new Map(),seedsByName=new Map(),ids=new Set(),keys=new Set();
     for(const item of data.inventory)if(source!=='shop'&&(source==='safe'?item.quality==='normal':
-        ['auto','inventory'].includes(source)||item.quality===source))
+        ['auto','inventory'].includes(source)||item.quality===source)){
+      if(!Number.isSafeInteger(item.quantity)||item.quantity<0)return {error:'种源库存数量无法核对，暂不种植'};
       stock.set(item.seedKey,(stock.get(item.seedKey)??0)+item.quantity);
+    }
     for(const seed of data.seeds){
+      if(!Number.isSafeInteger(seed.id)||typeof seed.key!=='string'||!seed.key.trim())return {error:'种子编号或库存标识无法核对'};
+      if(ids.has(seed.id)||keys.has(seed.key))return {error:'种子编号或库存标识重复，种子数据无法核对'};
+      ids.add(seed.id);keys.add(seed.key);
       const name=seed.name,matches=seedsByName.get(name);
       if(matches)matches.push(seed);else seedsByName.set(name,[seed]);
     }
@@ -18208,7 +22475,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     if(farmCrop!=='auto'&&selected?.length!==1)return {error:`${farmCrop}的种子数据无法核对`};
     if(farmCrop!=='auto'&&selected?.length===1&&(selected[0].minSoilLevel||0)>(data.soilLevel||0))
       return {error:`${farmCrop}需要沃土等级 ${selected[0].minSoilLevel}，当前 ${data.soilLevel||0}；等待解锁`,retry:true};
-    let best=null;
+    let best=null,second=null;
     for (const button of dialog.querySelectorAll('button')) {
       if (!usable(button)) continue;
       const name = textOf(button.querySelector('span.font-semibold'));
@@ -18220,27 +22487,26 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       const seeds = seedsByName.get(name)||[];
       if (seeds.length !== 1) return { error: `${name}的种子数据无法核对` };
       const seed = seeds[0];
-      const available = (usePouch?data.seedPouch?.[seed.key]??0:0) + (stock.get(seed.key)??0);
-      if(!Number.isSafeInteger(available)||available<0)return {error:`${name}的种源数量无法核对`};
+      const pouch=usePouch?data.seedPouch?.[seed.key]??0:0,available=pouch+(stock.get(seed.key)??0);
+      if(!Number.isSafeInteger(pouch)||pouch<0||!Number.isSafeInteger(available))return {error:`${name}的种源数量无法核对`};
       if((seed.minSoilLevel||0)>(data.soilLevel||0))continue;
       const supply=Math.min(available,free?Number(free[1]):0);
       const paid=farmCrop!=='auto'&&['safe','auto','shop'].includes(source)&&supply<empty.length;
       if(paid&&(!Number.isSafeInteger(seed.buyPriceTokens)||seed.buyPriceTokens<=0))
         return {error:`${name}的购买种子价格无法核对，暂不消费代币`};
+      if(paid&&available!==(free?Number(free[1]):0))
+        return {error:`${name}的库存与按钮不一致，补买数量无法核对，等待更新`,retry:true};
       if(!paid&&supply<empty.length)continue;
       const count=empty.length;
       const seedCost=paid?(empty.length-supply)*seed.buyPriceTokens:0;
+      if(!Number.isSafeInteger(seedCost))return {error:`${name}的补种总价无法核对，暂不消费代币`};
       const cost = button.querySelector('[title*="种植消耗"]')?.title.match(/种植消耗\s*(\d+)\s*体力/);
       if (!cost || Number(cost[1]) !== 1) return { error: '种植体力规则变化，请手动核对' };
       if (farmCrop !== 'auto' && name === farmCrop) return { button, name, count, seedCost,
         description: `指定种植：${name}；本次 ${count} 块${seedCost?`，补种预计 ${seedCost} 代币`:'，使用免费种源'}` };
       // 与网站展示预计时间/产量的公式相同；读到的是本轮最新种子、地块、活动参数。
-      const durations = data.plots.map(p => Math.round(1000 * seed.growSeconds *
-        Math.max(.4, Math.max(.5, data.growthMultiplier ?? 1) * (1-Math.max(0,Math.min(20,p.growthPct))/100)) /
-        Math.max(.1, data.growSpeedMultiplier ?? 1)));
-      const harvest = data.plots.reduce((sum,p) => sum + seed.yieldQuantity*(1+p.yieldPct/100)-1, 0);
-      const price = prices.get(seed.id);
-      const growth = Math.max(...durations);
+      const round=farmRound(data,seed,prices.get(seed.id));
+      const harvest=round?.quantity-data.plots.length,price=round?.value,growth=round?.growth;
       const regen = Number(data.stamina.regenMinutes) * 60000;
       if (!(growth > 0) || !(harvest > 0) || !(price > 0) || !(regen > 0) || !Number.isFinite(growth+harvest+price+regen)) {
         return { error: `${name}的成熟时间、产量或最新售价无法读取` };
@@ -18248,11 +22514,19 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       // 统一作物长期循环：全场一轮需 2N 体力，每块减一份留种。
       const cycle = Math.max(growth, 2 * data.plots.length * regen);
       const income = harvest * price * 3600000 / cycle;
-      if(!best||income>best.income)best={button,name,count,income};
+      if(!Number.isFinite(income))return {error:`${name}的收益无法核对`};
+      const candidate={button,name,count,income,cycle,growth,harvest};
+      if(!best||income>best.income){second=best;best=candidate;}
+      else if(!second||income>second.income)second=candidate;
     }
     if (farmCrop !== 'auto') return { error: `${farmCrop}在当前种源下免费存货不足，或种子按钮尚不可用；稍后核对`,retry:true };
     if (!best) return { error: '没有足够免费存货的可选作物，等待当前种源补足存货或解锁',retry:true };
-    return { ...best, description: `当前选 ${best.name}：留种后约 ${best.income.toFixed(1)} 代币/小时（普通品质）` };
+    const gap=second?best.income-second.income:null;
+    const comparison=!second?'':gap===0?`；与${second.name}同收益`:gap<.05?`；比${second.name}略高`:
+      `；比${second.name}约多 ${gap.toFixed(1)} 代币/小时`;
+    const limit=best.cycle>best.growth?'体力恢复':'成熟时间';
+    return { ...best, description: `当前选 ${best.name}：留种后约 ${best.income.toFixed(1)} 代币/小时（普通品质）`+
+      `。全场同种每轮可售 ${best.harvest} 份，按${limit}约 ${Math.ceil(best.cycle/60000)} 分钟一轮${comparison}。` };
   }
   for(const type of ['pointerdown','keydown','input','change'])document.addEventListener(type,event=>{
     handleNativeWindowInteraction(event,host,[seedWindow,dispatchWindow],visible,cancelQueued);
@@ -18407,8 +22681,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         return;
       }
       if (farmState.selection !== best.description) saveFarmState({ ...farmState, selection: best.description });
-      offer(`farm:plant:${best.name}:${best.count}:${farmCrop}`, `种植 ${best.count} 块${best.name}`, () => {
-        log.add('farm-estimate', best.description, { crop: best.name, estimatedHourlyValue: best.income ?? null,seedCost:best.seedCost??0 });
+      offer(`farm:plant:${best.name}:${best.count}:${farmCrop}:${best.seedCost??0}`,
+        `种植 ${best.count} 块${best.name}${best.seedCost?`（补种预计 ${best.seedCost} 代币）`:''}`, () => {
+        log.add('farm-estimate', best.description, { crop: best.name, estimatedHourlyValue: best.income ?? null,seedCost:best.seedCost??0,worldEstimate:farmMarket?.world });
         saveFarmPlan({ action:'plant', crop:best.name, count:best.count, empty:s.empty.length, plots:s.entries.map(e=>e.plot), at:Date.now() });
         best.button.click();
       });
@@ -18470,6 +22745,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   const auctionRetryLimit=3;
   const emptyAuction=()=>({version:1,vault:null,day:'',rounds:[],doneDay:'',pending:null,receipts:[],rejected:''});
   const auctionPendingValid=p=>objectState(p)&&typeof p.id==='string'&&auctionCore.whole(p.at)&&
+    (p.finalDailyUnit===undefined||typeof p.finalDailyUnit==='boolean')&&
     ['opening','submitted'].includes(p.phase)&&auctionCore.whole(p.vault)&&p.price>0&&p.price<400000&&auctionCore.whole(p.price)&&
     typeof p.round==='string'&&(p.batch===undefined||typeof p.batch==='string')&&typeof p.day==='string'&&typeof p.signature==='string'&&
     (p.retries===undefined||auctionCore.whole(p.retries))&&(p.retryAt===undefined||auctionCore.whole(p.retryAt))&&
@@ -18582,7 +22858,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         receipts.push({id:pending.id,at:Date.now(),quantity:1,unitPrice:body.unitPrice,vault:pending.vault});
       }else log.add('soda-auction-rejected','本次未成交，继续驻留等待新的购买条件',{
         id:pending.id,round:pending.round,openedAt:pending.at,...result});
-      auctionSave({...auctionState,pending:null,rounds,receipts,rejected:outcome==='rejected'?pending.signature:''});
+      const completed=outcome==='success'&&pending.finalDailyUnit&&pending.vault===auctionState.vault&&pending.day===auctionCore.day(Date.now());
+      auctionSave({...auctionState,pending:null,rounds,receipts,doneDay:completed?pending.day:auctionState.doneDay,
+        rejected:outcome==='rejected'?pending.signature:''});
       auctionWindow=null;auctionRecord();
       if(outcome==='success')auctionRelease();
     }
@@ -18666,7 +22944,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       }
       const deadline=AbortSignal.timeout(30000),originalSignal=args[1].signal??input?.signal;
       args[1]={...args[1],signal:originalSignal?AbortSignal.any([originalSignal,deadline]):deadline};
-      try{auctionSave({...auctionState,pending:{...pending,phase:'submitted',key:body.idempotencyKey,expiresAt:auctionView.model.endsAt}});}
+      try{auctionSave({...auctionState,pending:{...pending,phase:'submitted',key:body.idempotencyKey,expiresAt:auctionView.model.endsAt,
+        finalDailyUnit:auctionView.model.boughtToday+1===auctionView.model.perUserDaily}});}
       catch(error){auctionIssue='拍卖原请求无法持久保存，已阻止提交';work.confirming=false;schedule();throw error;}
       work.sent=true;
       if(auctionSummary){auctionSummary.submitted=true;auctionSummary.submitDelayMs=Date.now()-pending.at;}
@@ -18907,11 +23186,16 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
   },true);
 
+  function updateModuleHints() {
+    for(const update of [farmHint,shelterHint,stockHint]){
+      try{update();}catch{}
+    }
+  }
   function step() {
     if (host.hidden === onPage()) host.hidden = !onPage();
     if (enabled && sharedGroupPaused(PREF)) setEnabled(false,accountStopReason());
-    if(!enabled||pageFrozen){releaseLock?.();return;}
-    syncDialogAnimations();
+    syncDialogAnimations(enabled&&!pageFrozen);
+    if(!enabled||pageFrozen){releaseLock?.();if(!pageFrozen)updateModuleHints();return;}
     if(enabled&&active&&onPage()&&!pageFrozen&&!accountStopReason()&&!stateFault('expedition')){
       try{if(auctionStep()){
         if(auctionExclusive)log.pulse(status.textContent,{auction:true,pendingAuction:Boolean(auctionState.pending),rounds:auctionState.rounds.length});
@@ -18921,11 +23205,12 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     pollReadSessions();
     const handingOff=enabled&&active&&inShelter()&&shelterWorkConfirm&&!shelterWorkConfirm.manual&&
       !shelterWorkConfirm.clicked&&shelterRead&&shelterRead.startedAt>=shelterWorkConfirm.at&&Date.now()-shelterRead.at<=1500;
-    if(!handingOff)for(const update of [farmHint,shelterHint,stockHint,()=>cultivation.update()]){
-      try{update();}catch{/* A display fault cannot stop action reconciliation. */}
+    if(!handingOff){
+      updateModuleHints();
+      try{cultivation.update();}catch{}
     }
     if (!cultivation.onPage()) cultivation.cancel();
-    if (!inStock() && (stockEntryAt || stockController || stockRead)) {
+    if (!inStock() && (stockEntryAt || stockController&&!stockController.background || stockRead&&!stockRead.background)) {
       cancelStockRead();stockEntryAt=0;stockLeave=false;stockActions=0;
     }
     if (!inShelter() && (shelterEntryAt || shelterController || shelterRead)) {
@@ -18935,7 +23220,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       shelterWork = null; shelterStaffHold = false;shelterBuildWork=null;shelterRecallWork=null;shelterRescueWork=null;
     }
     if(!handingOff){
-      if(logSummaryDay!==Math.floor((Date.now()+8*3600000)/86400000))try{renderLogIncome();}catch{}
+      refreshIncomeDay();
       if(onPage())try{log.receipts();}catch{/* Display failures must not pause native actions. */}
     }
     if (accountStopReason()) {
@@ -19020,7 +23305,9 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         if ((!time.canBurst || q.burst === 0 || q.burst < q.burstMax || localStorage.getItem(BURST_DAY) === time.day) &&
             running && claimPageState(q, fields, errors).allUnderway && !overduePatrol(running) && maybeVisitScheduled(running)) return;
       }
-      waitForIdlePage('等待远征页面和额度加载', { pageLoading: true,
+      const blockedForm=q&&!fields.root&&!fields.absent&&!document.hidden&&!plan&&!claimWait&&!farmPlan&&!farmWritesInFlight&&
+        !remainingNativeDialogs().length&&!nativePending().length;
+      waitForIdlePage(blockedForm?'自动组队派遣表单不可见或不唯一':'等待远征页面和额度加载', { pageLoading: !blockedForm,
         ...(!q ? { quotaRead } : {}),
         missing: { quota: !q, form: !fields.root, count: !fields.count, burst: !fields.burst, preference: !fields.high } });
       return;
@@ -19141,6 +23428,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         });
         return;
       }
+      if(shelterEnabled&&shelterDefenseEnabled(shelterCampaign)){
+        rememberExpeditionTime(running);
+        if(shelterStandby(Date.now(),Math.min(...scheduledVisits().map(visit=>visit.at))))return;
+      }
       say(burstUsed || q.burst < q.burstMax ? '今日突发已使用或额度不完整；持续等待远征归来' : '远征进行中；突发等待北京时间 1 点');
       return;
     }
@@ -19206,9 +23497,16 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   function acquire() {
     if (acquiring || pageFrozen) return;
     acquiring = true;
-    navigator.locks.request(LOCK, { ifAvailable: true }, async lock => {
-      if (!lock || !enabled || !onPage() || pageFrozen) { if (enabled && onPage() && !pageFrozen) say('另一挂机标签页正在运行'); return; }
+    const request=new AbortController();
+    releaseLock=()=>request.abort();
+    const takeLock=async lock=>{
+      if(request.signal.aborted||!enabled||!onPage()||pageFrozen)return;
+      if(!lock){
+        say('另一挂机标签页正在运行，等待接力');
+        return navigator.locks.request(LOCK,{signal:request.signal},takeLock);
+      }
       await navigator.locks.request('arkengine:auto-encounter:tab:v1', { ifAvailable: true }, async legacyLock => {
+        if(request.signal.aborted)return;
         if (!legacyLock || !enabled || !onPage() || pageFrozen) {
           if (enabled && onPage() && !pageFrozen) say('旧修仙标签页仍在运行，请关闭或更新旧页');
           return;
@@ -19216,11 +23514,13 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
         if(shelterReload()){cancelShelterRead();cancelQueued();}
         stockReload();
         active = true;
-        try { await new Promise(resolve => { releaseLock = resolve; schedule(); }); }
+        try { await new Promise(resolve => { releaseLock = resolve; schedule(true); }); }
         finally { active = false; releaseLock = null; cultivation.cancel(); cancelFarmRead(); cancelShelterRead(); cancelShelterAuxReads(); cancelShelterWatch(); cancelStockRead(); cancelQueued(); }
       });
-    }).catch(() => setEnabled(false, '无法取得远征运行锁，请刷新后重试'))
-      .finally(() => { acquiring = false; });
+    };
+    navigator.locks.request(LOCK,{ifAvailable:true},takeLock).catch(error=>{
+      if(!request.signal.aborted||error.name!=='AbortError')setEnabled(false,'无法取得远征运行锁，请刷新后重试');
+    }).finally(()=>{acquiring=false;releaseLock=null;});
   }
   function schedule(immediate=false) {
     schedule.run??=createPageScheduler(() => {
@@ -19239,20 +23539,39 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       }
     },()=>Boolean(auctionWindow&&!auctionWindow.sent)||enabled&&auctionToggle.checked&&
       auctionState.pending?.phase!=='submitted'&&auctionState.doneDay!==auctionCore.day(Date.now())&&auctionCore.visit(auctionView?.model,Date.now()).active);
-    schedule.run(immediate===true||Boolean(shelterWorkConfirm&&shelterRead&&
+    const readDue=enabled&&active&&shelterEnabled&&shelterPending&&!shelterRead&&!shelterController&&
+      shelterReadAt>0&&Date.now()>=shelterReadAt&&schedule.lastReadDeadline!==shelterReadAt&&inShelter();
+    if(readDue)schedule.lastReadDeadline=shelterReadAt;
+    const deadlineDue=enabled&&active&&schedule.deadline>0&&Date.now()>=schedule.deadline;
+    if(deadlineDue)schedule.deadline=null;
+    schedule.run(immediate===true||!enabled||readDue||deadlineDue||Boolean(shelterWorkConfirm&&shelterRead&&
       queued?.key===`shelter:work-confirm:${shelterWorkConfirm.id}`&&queued.dueAt<=Date.now()&&
       shelterRead.startedAt>=shelterWorkConfirm.at&&Date.now()-shelterRead.at<=1500));
   }
   function scheduleNextEvent() {
     clearTimeout(schedule.nextTimer);schedule.nextTimer=null;
+    schedule.deadline=null;
     if(!enabled||pageFrozen||!onPage()){armWakeup(null);return;}
     const now=Date.now(),auctionVisit=auctionToggle.checked?auctionCore.visit(auctionView?.model,now):null;
     const dates=[queued?.dueAt,nextStepAt,cultivation.nextWakeAt(),shelterReadAt,shelterWatchAt,farmState.nextAt,shelterState.nextAt,stockLedger.nextAt,
+      !stockController&&!stockRead&&stockReadFailures>0?stockReadAt:null,
+      idleWait?.loadHeldAt==null?idleWait?.loadDeadline:null,farmReadNextAt,
       ...(auctionVisit?[auctionReadAt,auctionRecoveryReadAt,auctionVisit.opensAt,auctionVisit.releaseAt,auctionVisit.closesAt]:[]),
       shelterUiWait? shelterUiWait.at+15000:null,
       ...[shelterWork,shelterBuildWork,shelterRecallWork,shelterRescueWork].flatMap(w=>w?
         [w.openedAt?w.openedAt+5000:null,w.closeAt?w.closeAt+5000:null,w.closeUnavailableAt?w.closeUnavailableAt+15000:null]:[])];
+    if(farmEnabled&&farmPlan&&farmReloadPlanHere!==farmPlan&&inFarm()){
+      if(farmChangedAt)dates.push(farmChangedAt+1500);
+      if(!farmPlan.reloaded)dates.push(farmPlan.at+30001);
+      else if(farmReviewStartedAt)dates.push(Math.max(farmEntryAt,farmReviewStartedAt)+10001);
+    }
+    if(claimWait&&navigator.onLine&&/^\/activities\/expedition\/?$/.test(location.pathname)){
+      dates.push(claimWait.reviewAt??claimWait.at+(claimWait.reloaded?60001:30001));
+      if(claimStable)dates.push(claimStable.at+2000);
+    }
+    for(const session of readSessions)if(!session.signal.aborted)dates.push(session.deadline);
     const next=Math.min(now+idleWakeCadence(),...dates.filter(at=>Number.isFinite(at)&&at>now));
+    schedule.deadline=next;
     schedule.nextTimer=setTimeout(()=>schedule(),Math.max(50,next-now));
     armWakeup(next);
   }
@@ -19267,9 +23586,20 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   function idleWakeCadence() {
     return auctionExclusive||shelterEnabled&&shelterDefenseEnabled(shelterCampaign)?30000:60000;
   }
-  subscribeWakeup(schedule,onPage,()=>enabled,()=>{if(!auctionExclusive)cultivation.observe();},idleWakeCadence);
+  subscribeWakeup(schedule,onPage,()=>enabled,()=>{
+    if(inFarm())try{log.receipts('farm-sale');}catch{}
+    if(enabled&&!auctionExclusive)cultivation.observe();
+  },idleWakeCadence);
+  document.addEventListener('visibilitychange',()=>{if(active&&idleWait?.loadDeadline)schedule(true);});
+  for(const event of ['offline','online'])window.addEventListener(event,()=>{
+    if(!claimWait)return;
+    claimStable=null;
+    if(queued?.key==='retry-claim')cancelQueued();
+    if(enabled&&active&&!pageFrozen&&onPage())schedule(true);
+  });
   document.addEventListener('freeze', () => {
     pageFrozen = true;
+    syncDialogAnimations(false);
     auctionRecovery?.controller.abort();
     cancelFarmRead(); cancelShelterRead(); cancelShelterAuxReads(); cancelShelterWatch(); cancelStockRead(); cancelQueued(); releaseLock?.();
   });
@@ -19280,13 +23610,15 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
   document.addEventListener('resume', resumePage);
   window.addEventListener('pageshow', resumePage);
   window.navigation?.addEventListener('currententrychange',()=>{
-    if(!inShelter()&&(shelterCaravanLoading||shelterSocialReads.size))cancelShelterAuxReads();
+    if(!inFarm()&&(farmMarketLoading||farmMarket))cancelFarmRead();
+    if(!inShelter()&&(shelterIndustryLoading||shelterCaravanLoading||shelterSocialReads.size))cancelShelterAuxReads();
   });
   window.addEventListener('pagehide', () => { auctionRecovery?.controller.abort();cancelFarmRead(); cancelShelterRead(); cancelShelterAuxReads(); cancelShelterWatch(); cancelStockRead(); cancelQueued(); releaseLock?.(); });
   window.addEventListener('storage', event => {
     if ([AUCTION_PREF,AUCTION_STATE].includes(event.key)) {schedule();return;}
     if (event.key === PREF) {
-      enabled = event.newValue !== 'false';
+      enabled = sharedEnabledAfterEvent(event,enabled);
+      if (event.newValue === 'false') { cultivation.cancel(); cancelQueued(); }
       toggle.textContent = enabled ? '暂停全部自动操作' : '开始全部自动操作';
       if (!enabled) { cancelFarmRead(); cancelShelterRead(); cancelShelterAuxReads(); cancelShelterWatch(); cancelStockRead(); cancelQueued(); releaseLock?.(); say(accountStopReason()||'已暂停'); }
     } else if ([FARM_PREF,FARM_CROP,FARM_STATE].includes(event.key)) {
@@ -19299,6 +23631,8 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
       cancelQueued();
     } else if ([STOCK_CONFIG,STOCK_LEDGER].includes(event.key)) {
       stockReload();if(event.key===STOCK_CONFIG)stockFillSettings();cancelStockRead();cancelQueued();
+    } else if (event.key===SHELTER_DIAGNOSTICS) {
+      setPanelProperty(shelterFields.diagnostics,'checked',event.newValue==='true');return;
     } else if ([SHELTER_PREF,SHELTER_STATE,SHELTER_PENDING,SHELTER_STAFF,SHELTER_GEAR,SHELTER_OPTIMIZE,SHELTER_POPULATION,SHELTER_LEVEL_TARGET,SHELTER_EXPLORE_CLAIM,SHELTER_CONSTRUCTION,SHELTER_CAMPAIGN].includes(event.key)) {
       if(shelterReload()){cancelShelterRead();cancelQueued();}
     } else return;
@@ -19327,10 +23661,10 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
           write(STOCK_CONFIG,JSON.stringify(next));stockReload();stockFillSettings();
         }else{
           const next=shelterRecommended();
-          if(Object.keys(shelterConstruction).length===7&&
+          if(Object.keys(JSON.parse(localStorage.getItem(SHELTER_CONSTRUCTION))||{}).length===7&&
             ['build','upgrade','dig'].every(k=>shelterConstruction[k]===false)&&
             ['scrapLimit','partsLimit','scrapReserve','partsReserve'].every(k=>shelterConstruction[k]===0))
-            next.construction={build:true,upgrade:true,dig:true,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0};
+            next.construction={...next.construction,build:true,upgrade:true,dig:true,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0};
           write(SHELTER_PREF,'false');shelterEnabled=false;
           for(const [key,value] of [[SHELTER_STAFF,'population'],[SHELTER_POPULATION,String(next.population)],
             [SHELTER_POPULATION_CONTINUOUS,'false'],[SHELTER_LEVEL_TARGET,'auto'],[SHELTER_GEAR,'true'],
@@ -19350,6 +23684,7 @@ function createCultivationAutomation({ host, shadow, ownsLock, automationEnabled
     }
   }
   applyAutomationDefaults();
+  try{shelterHint();}catch{}
   if (!enabled) say(accountStopReason()||'已暂停');
   schedule();
 })();

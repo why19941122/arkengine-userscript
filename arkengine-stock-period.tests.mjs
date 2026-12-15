@@ -152,7 +152,11 @@ export async function stockPeriodTests({t,setupStock,reloadStock,evaluate,pulse,
     assert.equal(await evaluate(`${ledger}.periodArchive.ledger.entries[0].id`),'old-raw-proof');
     // With no new buy there is no transaction-triggered second read. Retention
     // runs on the next scheduled visit after the original rows were archived.
-    await pulse(300001);await drive(`${ledger}.entries.length===0 && ${done}`,'scheduled retention after activation');
+    const due=await evaluate(`${ledger}.nextAt`);
+    assert.ok(await evaluate(`${due}>clock&&${due}<=clock+3600000`));
+    await pulse(await evaluate(`${due}-clock-1`));
+    assert.equal(await evaluate(`${ledger}.entries[0].id`),'old-raw-proof');
+    await pulse(1);await drive(`${ledger}.entries.length===0 && ${done}`,'scheduled retention after activation');
     const p=await evaluate(`${ledger}`);
     assert.equal(p.periodArchive.ledger.entries[0].id,'old-raw-proof');
     assert.equal(p.periodArchive.ledger.entries[0].debit,123);

@@ -80,6 +80,7 @@ export async function sodaAuctionTests({t,setupAuction,reloadAuction,evaluate,pu
   });
   await t.test('v136拍卖：先取消升级二次确认与房间详情，再守候汽水且不发送旧升级',async()=>{
     const fixture=readyCampaignConstructionScene(),timestamp=Date.parse('2026-11-20T19:55:00+08:00');
+    fixture.construction.dig=false;
     fixture.view.serverTime=timestamp;fixture.view.state.lastSettledAt=timestamp;
     await setupAuction(`clock=${timestamp};am.view.auction.live=false;sm.view=${JSON.stringify(fixture.view)};
       sm.ui20261121=true;sm.ui20261109=true;sm.tutorial=false;sm.dailyIncomplete=true;sm.achievementIncomplete=true;
@@ -347,10 +348,18 @@ export async function sodaAuctionTests({t,setupAuction,reloadAuction,evaluate,pu
   await t.test('汽水拍卖：遵守动态每日限额，次日晚间自动恢复',async()=>{
     await setupAuction('am.view.auction.perUserDaily=1;');await ready();
     await until(()=>evaluate(`${state}?.doneDay==='2026-11-20'`),'actual daily quota');
+    await fresh('clock+=600000;am.view.auction.released+=3;am.view.auction.available=3;');
+    assert.equal(await evaluate('am.posts.length'),1);
     await evaluate(`clock=Date.parse('2026-11-21T20:00:00+08:00');am.view.auction.startsAt='2026-11-21T20:00:00+08:00';
       am.view.auction.endsAt='2026-11-21T21:00:00+08:00';am.view.auction.boughtToday=0;am.view.auction.available=3;
       am.view.auction.released=3;sm.tab='避难所';renderFeature();`);await pulse(0);
     await until(()=>evaluate('am.posts.length===2'),'next evening automatically resumes');
+  });
+  for(const mode of ['sold','empty'])await t.test('汽水拍卖：每日一瓶未确认成交不能记作拍满 '+mode,async()=>{
+    await setupAuction(`am.view.auction.perUserDaily=1;am.mode='${mode}';`);await ready();
+    await until(()=>evaluate(`${state}.pending?.unknown||${state}.rejected`),'rejection or unknown outcome');
+    assert.equal(await evaluate(`${state}.doneDay`),'');assert.equal(await evaluate('am.view.auction.boughtToday'),0);
+    assert.equal(await evaluate('am.posts.length'),1);
   });
   await t.test('汽水拍卖：余额不足继续守候降价，售罄后不会离开或误买市场',async()=>{
     await setupAuction('am.tokens=300000;');await pulse(0);

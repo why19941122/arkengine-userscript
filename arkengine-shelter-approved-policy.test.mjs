@@ -21,6 +21,47 @@ test('出生后原家庭先于快速就业：仅对真实可交接的全10家庭
   state.resources.food=0;assert.equal(ready(),null);
 });
 
+function recoveryFamily(mode,resource='food'){
+  const session=setup(),state=session.f.view.state,people=state.residents;
+  session.context.shelterStaffMode=mode;session.f.campaign.training=false;
+  state.rooms=state.rooms.filter(room=>room.id<=5);
+  for(const room of state.rooms)room.level=1;
+  state.residents=people.slice(0,8);
+  for(const parent of people.slice(5,7))for(const stat of Object.keys(parent.stats))parent.stats[stat]=10;
+  const food=resource==='food';people[food?1:2].stats[food?'agi':'per']=7;
+  Object.assign(people[7],{roomId:food?2:3,deadAt:1,hp:0});
+  session.context.shelterState.families=mode==='family'?[{a:6,b:7,room:5}]:[];
+  return session;
+}
+
+test('生育补供：只差新生儿余量时由其他工人接岗，补完后父母才能逐人入住',()=>{
+  for(const mode of ['family','population'])for(const resource of ['food','water']){
+    const session=recoveryFamily(mode,resource),people=session.f.view.state.residents;
+    const choose=()=>session.api.staff(session.m()),first=choose();
+    assert.deepEqual([first.id,first.room],[4,resource==='food'?2:3],mode+resource);
+    assert.equal(choose().id,first.id);assert.equal(people[3].roomId,4);
+    people[3].roomId=first.room;session.tick();
+    for(const id of [6,7]){
+      const action=choose();assert.deepEqual([action.id,action.room],[id,5]);
+      people[id-1].roomId=action.room;session.tick();
+    }
+    assert.ok(session.m().production[resource]>=9*1.2);
+  }
+});
+
+test('生育补供：当前短缺、没有替补、心情不足或库存不够时不为生育让出首选供给工',()=>{
+  for(const mode of ['family','population'])for(const reason of ['shortage','no-worker','mood','stock']){
+    const session=recoveryFamily(mode),state=session.f.view.state,people=state.residents;
+    if(reason==='shortage')people[1].stats.agi=6;
+    if(reason==='no-worker')for(const worker of people.slice(3,5))worker.locked=true;
+    if(reason==='mood')people[6].happiness=49;
+    if(reason==='stock')state.resources.food=17;
+    const action=session.api.staff(session.m());
+    if(mode==='family'&&reason==='mood')assert.equal(action,null);
+    else assert.deepEqual([action.id,action.room],[6,2],mode+reason);
+  }
+});
+
 test('自动护士仅在已核准撤岗时直返原宿舍；不接管人工医务岗',()=>{
   const x=setup(),state=x.f.view.state;
   const parents=state.residents.filter(person=>[8,9].includes(person.id));
@@ -101,9 +142,20 @@ test('默认建设日志：分别保留规划目标与未选生产房，未规�
   assert.equal(real.materials.partsPerHour,actual.m.production.parts);assert.equal(real.materials.scrapCap,actual.m.caps.scrap);
   assert.equal(real.materials.netScrapPerHour,actual.m.production.scrap-6*actual.m.production.parts);assert.ok(Object.hasOwn(real.basis,'openFloors'));
   assert.notEqual(real.productionStatus,'not-evaluated');
-  const events=[],context={log:{add:(...args)=>events.push(args)},localStorage:{getItem:()=>null}};
-  vm.runInNewContext(source.slice(source.indexOf('  function shelterCheckLog('),source.indexOf('  function shelterHandoffIdentity('))+';shelterCheckLog',context)('检查',{constructionCheck:check,developmentNext:plan.next});
+  const events=[],prefs=new Map(),context={log:{add:(...args)=>events.push(args)},localStorage:{getItem:key=>prefs.get(key)??null},
+    logBytes:data=>Buffer.byteLength(JSON.stringify(data))};
+  const pref=source.match(/const SHELTER_DIAGNOSTICS\s*=[^;]+;/)[0];
+  const record=vm.runInNewContext(pref+source.slice(source.indexOf('  function shelterCheckLog('),source.indexOf('  function shelterHandoffIdentity('))+';shelterCheckLog',context);
+  const detail={constructionCheck:check,developmentNext:plan.next};
+  record('检查',detail);
   assert.deepEqual(Object.keys(events[0][2]),['constructionCheck']);assert.ok(JSON.stringify(check).length<2500);
+  prefs.set('arkengine:auto-shelter:diagnostics:v1','true');record('详细检查',detail);
+  assert.deepEqual(events[1][2],detail);
+  prefs.set('arkengine:auto-shelter:diagnostics:v1','false');record('关闭后',{...detail,batchLearning:{xp:12}});
+  assert.deepEqual(Object.keys(events[2][2]),['constructionCheck','batchLearning']);
+  record('接续',{attention:{homeHurt:1},employmentContinuation:{residentId:6,roomId:4,recheckMs:5000}});
+  assert.equal(events[3][2].attention.homeHurt,1);
+  assert.deepEqual(Object.keys(events[3][2].employmentContinuation),['recheckMs']);
 });
 
 test('在线优化预算：截止或200人大矩阵不保存半成品，不缓存为无解，闲人使用已核对首选',()=>{

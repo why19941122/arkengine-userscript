@@ -23,7 +23,7 @@ export function stockSnapshotsFromLog(log) {
       !Array.isArray(d.snapshot.stocks)||!Array.isArray(d.snapshot.ticks))throw Error('Invalid observation frame');
     const schema=Object.hasOwn(d,'observationVersion')?d.observationVersion:1,reading=d.reading??null;
     if(![1,2].includes(schema)||schema===1&&reading!==null||schema===2&&(!reading||typeof d.observationId!=='string'||!d.observationId.trim()||
-      !Number.isSafeInteger(reading.generation)||reading.generation<1||!['scan','pre-submit','reconcile'].includes(reading.phase)||
+      !Number.isSafeInteger(reading.generation)||reading.generation<1||!['scan','background','pre-submit','reconcile'].includes(reading.phase)||
       !Number.isSafeInteger(at)||at<0||!['marketAt','balanceAt','freshnessAt'].every(k=>Number.isSafeInteger(reading[k])&&reading[k]>=0&&reading[k]<=at)||
       reading.freshnessAt!==Math.min(reading.marketAt,reading.balanceAt)))throw Error('Invalid observation availability or reading metadata');
     if(!frames.has(id))frames.set(id,{at,total,parts:new Map(),schema,reading,version:event.version??log.version??null,settings:d.settings??null});

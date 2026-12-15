@@ -21,6 +21,8 @@ export async function shelterStaffTests({t,setupShelter,reloadShelter,evaluate,p
   const family = `${scene}localStorage.setItem('arkengine:auto-shelter:staff:v1','family');
     sm.view.state.residents.push(...[6,7].map(id=>({...structuredClone(adult),id,name:'家人'+id,roomId:5,
       romance:{partnerId:id===6?7:6,progress:.4}})));`;
+  const preparedParents = `for(const parent of sm.view.state.residents.filter(person=>[6,7].includes(person.id)))
+    for(const stat of Object.keys(parent.stats))parent.stats[stat]=10;`;
   await t.test('避难所弹窗恢复：居民详情标题变化或缺少调岗控件，关闭本轮窗口继续远征',async()=>{
     for(const wrong of ['title','control']){
       await setupShelter(`${scene}sm.quickAssign=false;const open=openResident;window.openResident=id=>{
@@ -30,17 +32,25 @@ export async function shelterStaffTests({t,setupShelter,reloadShelter,evaluate,p
       assert.equal(await evaluate(pending),null);assert.equal(await evaluate(`document.querySelector('[data-staff-dialog]')`),null);
     }
   });
-  await t.test('避难所弹窗恢复：关闭首次未生效时只补一次，持续失败明确暂停并保留窗口',async()=>{
+  await t.test('避难所弹窗恢复：关闭首次未生效时只补一次，持续失败无原单则返回远征退避一分钟',async()=>{
     for(const stuck of [false,true]){
       await setupShelter(`${scene}sm.quickAssign=false;const open=openResident;window.openResident=id=>{
         open(id);const d=document.querySelector('[data-staff-dialog]');d.querySelector('h2').textContent='新版居民详情';
         const b=d.querySelector('button[aria-label="关闭"]'),close=b.onclick;b.onclick=()=>{
           sm.closeAttempts=(sm.closeAttempts||0)+1;if(!${stuck}&&sm.closeAttempts>1)close();};};`);
       if(stuck){
-        await drive(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')==='false'`,'failed closure stops');
-        await pulse(20000);assert.equal(await evaluate('sm.closeAttempts'),2);
-        assert.equal(await evaluate(`!!document.querySelector('[data-staff-dialog]')`),true);
-      }else{await drive(done,'second close completes');assert.equal(await evaluate('sm.closeAttempts'),2);}
+        await evaluate(`window.addEventListener('pagehide',()=>sessionStorage.setItem('staff-close-exit',JSON.stringify({
+          attempts:sm.closeAttempts,calls:sm.calls,pending:${pending},recovery:${state}.windowRecovery,nextAt:${state}.nextAt,at:clock
+        })),{once:true})`);
+        await drive(`location.pathname==='/activities/expedition'&&!!sessionStorage.getItem('staff-close-exit')`,'failed closure returns');
+        const proof=await evaluate(`JSON.parse(sessionStorage.getItem('staff-close-exit'))`);
+        assert.equal(proof.attempts,2);assert.deepEqual(proof.calls,[]);assert.equal(proof.pending,null);
+        assert.deepEqual(proof.recovery,{count:1,at:proof.at});assert.equal(proof.nextAt,proof.at+60000);
+        assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')`),'true');
+        continue;
+      }
+      await drive(done,'second close completes');assert.equal(await evaluate('sm.closeAttempts'),2);
+      assert.equal(await evaluate(`${state}.windowRecovery??null`),null);
       assert.deepEqual(await evaluate('sm.calls'),[]);assert.equal(await evaluate(pending),null);
     }
   });
@@ -310,7 +320,7 @@ export async function shelterStaffTests({t,setupShelter,reloadShelter,evaluate,p
 
   await t.test('原家庭恢复：家人倒下时两种生育模式均保留记录，跨刷新后救回可重新成对返宿舍',async()=>{
     for(const staffMode of ['family','population']){
-      await setupShelter(`${recoveringFamily}localStorage.setItem('arkengine:auto-shelter:staff:v1','${staffMode}');`);
+      await setupShelter(`${recoveringFamily}${preparedParents}localStorage.setItem('arkengine:auto-shelter:staff:v1','${staffMode}');`);
       const fixtureSearch=await evaluate('location.search');
       await drive(done,'original family waits for recovery',200);
       assert.deepEqual(await evaluate(`${state}.families`),[{a:6,b:7,room:5}]);
@@ -333,6 +343,7 @@ export async function shelterStaffTests({t,setupShelter,reloadShelter,evaluate,p
       sm.view.state.residents.find(p=>p.id===7).roomId=null;
       sm.view.state.residents.push({...structuredClone(adult),id:8,name:'新居民',roomId:null,romance:null});`);
     await drive(done,'retain family rather than replace down partner',200);
+    assert.equal(await evaluate(`${state}.parentPreparation.pairs.some(pair=>[pair.a,pair.b].includes(7))`),false);
     assert.equal(await evaluate(`${moves}.some(c=>c.residentId===7&&c.roomId===5)`),false);
     assert.equal(await evaluate('sm.view.state.residents.find(p=>p.id===7).romance'),null);
     assert.deepEqual(await evaluate(`${state}.families`),[{a:6,b:7,room:5}]);
@@ -348,7 +359,7 @@ export async function shelterStaffTests({t,setupShelter,reloadShelter,evaluate,p
 
   await t.test('生育心情：原配对在两种生育模式下都等两人达到50再返宿舍',async()=>{
     for(const staffMode of ['family','population']){
-      await setupShelter(`${family}localStorage.setItem('arkengine:auto-shelter:staff:v1','${staffMode}');sm.confirmFamily=true;
+      await setupShelter(`${family}${preparedParents}localStorage.setItem('arkengine:auto-shelter:staff:v1','${staffMode}');sm.confirmFamily=true;
         sm.view.state.residents.filter(p=>p.id>=6).forEach(p=>{p.romance=null;p.roomId=1;});
         sm.view.state.residents.find(p=>p.id===6).happiness=49;
         localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'已记录配对',vaultNo:77,families:[{a:6,b:7,room:5}]}));`);
@@ -426,17 +437,20 @@ export async function shelterStaffTests({t,setupShelter,reloadShelter,evaluate,p
       assert.deepEqual(await evaluate(`sm.view.state.residents.filter(p=>p.roomId===3).map(p=>p.id)`),[2,5,6]);
     }
   });
+  const returningFamily=`${scene}sm.confirmFamily=true;sm.view.state.residents[4].roomId=3;
+    for(const worker of sm.view.state.residents.filter(person=>![2,5].includes(person.id)))worker.locked=true;
+    for(const parent of sm.view.state.residents.filter(person=>[2,5].includes(person.id)))
+      for(const stat of Object.keys(parent.stats))parent.stats[stat]=10;
+    localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'原家庭待轮换',vaultNo:77,families:[{a:2,b:5,room:5}]}));`;
   await t.test('人员管理额外驻留：先落实有效岗位，再按实际替补产出轮换原家庭',async()=>{
-    for(const [replacements,ready] of [[1,false],[2,false],[2,true]]){
-      await setupShelter(`${scene}localStorage.setItem('arkengine:auto-shelter:staff:v1','family');sm.confirmFamily=true;
-        sm.view.state.residents[4].roomId=3;
-        sm.view.state.residents.push(...[6,7].slice(0,${replacements}).map(id=>({...structuredClone(adult),id,name:'接替居民'+id,roomId:3})));
-        sm.view.state.residents.filter(p=>p.roomId===3).forEach(p=>p.stats.agi=2);
-        if(${ready})sm.view.state.rooms.find(r=>r.id===3).width=2;
-        localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'原家庭待轮换',vaultNo:77,families:[{a:2,b:5,room:5}]}));`);
+    for(const [replacements,agility,width,ready] of [[1,2,1,false],[2,0,1,false],[2,2,1,true],[2,2,2,true]]){
+      await setupShelter(`${returningFamily}localStorage.setItem('arkengine:auto-shelter:staff:v1','family');
+        sm.view.state.residents.push(...[6,7].slice(0,${replacements}).map(id=>({...structuredClone(adult),id,name:'接替居民'+id,roomId:3,stats:{...adult.stats,agi:${agility}}})));
+        sm.view.state.rooms.find(r=>r.id===3).width=${width};`);
       await drive(done,'original family checks actual replacement count',200);
+      assert.equal(replacements*8*(.5+agility/10)>=(6+replacements)*1.2,ready);
       if(!ready){
-        assert.deepEqual(await evaluate(`${moves}.filter(c=>c.roomId===5)`),[]);
+        assert.deepEqual(await evaluate(`${moves}.filter(c=>c.roomId===5).map(c=>c.residentId)`),[],`替补 ${replacements} 人，敏捷 ${agility}`);
         assert.equal(await evaluate(`sm.view.state.residents.find(p=>p.id===2).romance`),null);
       }else{
         assert.deepEqual(await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`),[[2,5],[5,5]]);
@@ -447,18 +461,21 @@ export async function shelterStaffTests({t,setupShelter,reloadShelter,evaluate,p
   });
   await t.test('人员管理额外驻留：原家庭按安全顺序返宿舍，不能只保证两人都离岗后的产量',async()=>{
     for(const staffMode of ['family','population']){
-      await setupShelter(`${scene}localStorage.setItem('arkengine:auto-shelter:staff:v1','${staffMode}');sm.confirmFamily=true;
-        sm.view.state.residents[4].roomId=3;sm.view.state.residents[4].stats.agi=0;
+      await setupShelter(`${returningFamily}localStorage.setItem('arkengine:auto-shelter:staff:v1','${staffMode}');
+        sm.view.state.residents[4].happiness=50;sm.view.state.rooms[4].level=2;
         sm.view.state.residents.push(...[6,7].map(id=>({...structuredClone(adult),id,name:'接替居民'+id,roomId:3,hp:id===6?50:100,
           stats:{str:3,per:3,end:3,cha:3,int:3,agi:id===6?0:10,lck:3}})));
-        localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'原家庭待轮换',vaultNo:77,families:[{a:2,b:5,room:5}]}));`);
+        sm.view.state.residents.push(...[2,4,1,1,1].map((roomId,index)=>({...structuredClone(adult),id:8+index,name:'固定居民'+index,roomId,locked:true})));`);
       await drive(done,'parents leave in an order that preserves current food supply',200);
-      assert.deepEqual(await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`),[[5,1],[2,1],[2,5],[5,5]],staffMode);
+      assert.deepEqual(await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`),[[5,5],[2,5]],staffMode);
       assert.equal(await evaluate('sm.view.state.residents.find(p=>p.id===2).romance?.partnerId'),5);
       const residents=await evaluate('sm.view.state.residents');
+      const foodRate=id=>{const worker=residents.find(person=>person.id===id);return 8*(.5+worker.stats.agi/10)*(.6+.4*worker.happiness/100);};
+      const minimum=residents.length*1.2;
+      assert.ok(foodRate(5)+foodRate(6)<minimum && foodRate(6)+foodRate(7)>=(residents.length+1)*1.2);
       for(const positions of await evaluate('sm.snapshots')){
-        const food=positions.filter(p=>p.room===3).slice(0,2).reduce((n,p)=>n+8*(.5+residents.find(r=>r.id===p.id).stats.agi/10),0);
-        assert.ok(food>=8.4-1e-9,`${staffMode} current food ${food}`);
+        const food=positions.filter(p=>p.room===3).slice(0,2).reduce((total,person)=>total+foodRate(person.id),0);
+        assert.ok(food>=minimum-1e-9,`${staffMode} current food ${food}`);
       }
     }
   });
@@ -485,7 +502,7 @@ export async function shelterStaffTests({t,setupShelter,reloadShelter,evaluate,p
     await drive(done,'unidentified pregnancy preserved',200);assert.ok(await evaluate(`${moves}.every(c=>![6,7].includes(c.residentId))`));
   });
   await t.test('人员管理：已有配对从待产到生产，再在冷却结束后成对返回宿舍',async()=>{
-    await setupShelter(family);await drive(done,'remember existing family',150);
+    await setupShelter(`${family}${preparedParents}`);await drive(done,'remember existing family',150);
     await evaluate(`sm.view.state.residents.filter(p=>p.id>=6).forEach(p=>{p.romance=null;p.familyCooldownUntil=clock+3600000;});
       sm.view.state.births=[{id:1,roomId:5,dueAt:clock+1000}];${check};`);
     await drive(`location.pathname==='/shelter'`,'pending birth visit');await drive(done,'birth kept');
@@ -501,7 +518,7 @@ export async function shelterStaffTests({t,setupShelter,reloadShelter,evaluate,p
   });
   await t.test('人员管理：供应或人口容量不足时原配对留在生产岗位',async()=>{
     for(const constraint of [`sm.view.state.rooms[4].width=1;`,`sm.view.state.resources.food=0;`]){
-      await setupShelter(`${family}sm.view.state.residents.filter(p=>p.id>=6).forEach(p=>{p.romance=null;p.roomId=1;});
+      await setupShelter(`${family}${preparedParents}sm.view.state.residents.filter(p=>p.id>=6).forEach(p=>{p.romance=null;p.roomId=1;});
         localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'已记录配对',vaultNo:77,families:[{a:6,b:7,room:5}]}));${constraint}`);
       await drive(done,'family return constrained',150);
       assert.ok(await evaluate(`${moves}.every(c=>c.roomId!==5)`));
@@ -602,14 +619,15 @@ export async function shelterStaffTests({t,setupShelter,reloadShelter,evaluate,p
       assert.equal(await evaluate(`${moves}.length`),0);assert.ok(await evaluate(`sm.calls.some(c=>c.type==='claim_achievement')`));
     }
   });
-  await t.test('快速就业证据：人口模式目标损坏时只领奖，不绕过普通人员管理去调岗',async()=>{
+  await t.test('快速就业证据：无效的旧人口目标不覆盖固定上限，资料齐全时仅补实际空岗并领奖',async()=>{
     await setupShelter(`${scene}sm.achievementIncomplete=false;
       localStorage.setItem('arkengine:auto-shelter:staff:v1','population');
       localStorage.setItem('arkengine:auto-shelter:population:v1','invalid');`);
-    await drive(done,'invalid population target holds fast employment',150);
-    assert.deepEqual(await evaluate(moves),[]);
+    await drive(done,'fixed population limit ignores legacy target',150);
+    assert.deepEqual(await evaluate(`${moves}.map(c=>[c.residentId,c.roomId])`),[[5,1]]);
     assert.ok(await evaluate(`sm.calls.some(c=>c.type==='claim_achievement')`));
-    assert.match(await evaluate(`${panel}.getElementById('shelter-staff-status').textContent`),/人口目标无效/);
+    assert.deepEqual(await evaluate(`['value','disabled'].map(key=>${panel}.getElementById('shelter-population')[key])`),['200',true]);
+    assert.equal(await evaluate(pending),null);
     assert.equal(await evaluate('localStorage.getItem("arkengine:auto-shelter:enabled:v1")'),'true');
   });
   await t.test('快速就业证据：打开居民窗口后资料缺失，取消未提交调岗；修复重读后只派一次',async()=>{

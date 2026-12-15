@@ -43,6 +43,19 @@ test('救援拒绝恢复：事件已结束仍保留原单，但不残留该事�
   assert.equal(state.context.shelterState.rescueRecovery.original.id,state.original.id);
 });
 
+test('救援拒绝恢复：同房同类事件仅在新开始时间明确时解除旧停发',()=>{
+  for(const mode of ['missing','earlier','same','future','invalid','new']){
+    const state=setup(),before=state.original.before.serverTime;
+    state.model.state.rooms[0].incident.startedAt={earlier:before-1,same:before,future:state.now+1,invalid:String(before+1),new:before+1}[mode];
+    assert.equal(state.api.recover(state.model),true);
+    const saved=state.context.shelterState;
+    assert.equal(saved.rescueStops.length,mode==='new'?0:1,mode);
+    assert.equal(state.context.shelterRescueSkipped.has('1:raiders'),mode!=='new',mode);
+    if(mode!=='new')assert.equal(saved.rescueStops[0].observedAt,before);
+    assert.deepEqual(structuredClone(saved.rescueRecovery.original),state.original);
+  }
+});
+
 test('救援拒绝恢复：未知传输、陈旧读取、错误归属及重试响应不能解除全局等待',()=>{
   for(const boundary of ['transport','success','server','conflict','auth','rate','unfinished','old-read','old-model','stale','vault','unbound',
     'key','bound-time','retry','emergency','active','frozen','account']){

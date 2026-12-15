@@ -98,9 +98,10 @@ export async function stockRetentionTests({t,setupStock,reloadStock,evaluate,unt
     await evaluate(`window.__arkTestLogs.append({at:clock,group:'expedition',type:'startup-barrier',data:{}},null,false)`);
     const counts=await evaluate('startupReads');
     assert.deepEqual(counts,{buckets:0,decompressions:0},'collapsed panels need totals, not historical payloads');
+    const summary=await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.querySelector('#log-summary summary').textContent`);
+    assert.match(summary,/修仙：钻石 0 · 代币 17/);
+    assert.match(summary,/远征\/农场：钻石 0 · 代币 17/);
     for(const group of ['cultivate','expedition']){
-      const id=group==='cultivate'?'cultivate-log-summary':'log-summary';
-      assert.match(await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('${id}').textContent`),/代币 17/);
       assert.deepEqual(await evaluate(`JSON.parse(sessionStorage.getItem('arkengine:auto-log:v1:${group}:outbox'))`),[]);
     }
     await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('local-log').open=true;`);

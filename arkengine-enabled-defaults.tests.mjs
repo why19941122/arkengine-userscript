@@ -15,21 +15,39 @@ export async function enabledDefaultsTests({t,setupShelter,reloadShelter,setupSt
   const click=id=>evaluate(`${panel}.getElementById('${id}').click();`);
   const stockDefault={trade:true,predict:false,observeOnly:false,tradeLimit:400000,predictionLimit:0,stake:0,reserve:1000,
     netEfficiency:true,autoBudget:true,riskLimit:400000,positionLimit:400000,lossLimit:100000};
-  const constructionDefault={build:true,upgrade:true,dig:true,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0};
+  const world={worldGrowth:true,worldStaff:true,worldClaims:true};
+  const constructionDefault={...world,build:true,upgrade:true,dig:true,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0};
+
+  await t.test('大世界默认：首次配置开启发展、补岗、受限领取和普通探险，不开商队或解除总暂停',async()=>{
+    await setupShelter(activate('shelter')+paused);
+    assert.deepEqual(await read(constructionKey),constructionDefault);
+    const campaign=await read(campaignKey);
+    assert.equal(campaign.explore,true);assert.equal(campaign.sodaEfficiency,true);assert.equal(campaign.caravanDaily,false);
+    await click('shelter-toggle');await reloadShelter();
+    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')`),'false');
+    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+  });
 
   await t.test('默认启用：全新安装自动配齐股市及避难所，保留总暂停且无需点击推荐',async()=>{
     await setupShelter(fresh+paused);await pulse(10000);
     assert.deepEqual(await read(stockKey),stockDefault);
     assert.deepEqual(await read(constructionKey),constructionDefault);
     const campaign=await read(campaignKey);
-    for(const key of ['explore','quests','training','medical','radio','combatGear','defense','dailyGoals','help','craftDaily','sodaEfficiency'])assert.equal(campaign[key],true,key);
+    for(const key of ['explore','quests','training','medical','combatGear','defense','dailyGoals','help','craftDaily','sodaEfficiency'])assert.equal(campaign[key],true,key);
+    assert.equal(campaign.radio,false);
     assert.equal(campaign.caravanDaily,false,'材料不换代币');
-    for(const key of ['enabled','gear','optimize','explore-claim','population-continuous'])
+    for(const key of ['enabled','gear','optimize','explore-claim'])
       assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:${key}:v1')`),'true',key);
+    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population-continuous:v1')`),'false');
     assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:staff:v1')`),'population');
     assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:level-target:v1')`),'auto');
-    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population:v1')`),'30');
-    assert.equal(await evaluate(`${panel}.getElementById('shelter-campaign-defense').checked`),true);
+    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population:v1')`),'200');
+    for(const field of ['campaign-defense','world-growth','world-staff','world-claims','level-continuous'])
+      assert.equal(await evaluate(`${panel}.getElementById('shelter-${field}').checked`),true,field);
+    assert.equal(await evaluate(`${panel}.getElementById('shelter-campaign-radio').checked`),false);
+    assert.equal(await evaluate(`${panel}.getElementById('shelter-population').value`),'200');
+    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
     assert.equal(await evaluate(`${panel}.getElementById('stock-trade').checked`),true);
     assert.equal(await evaluate('sm.reads'),0);assert.deepEqual(await evaluate('sm.calls'),[]);
   });
@@ -54,7 +72,7 @@ export async function enabledDefaultsTests({t,setupShelter,reloadShelter,setupSt
       localStorage.setItem('${ledgerKey}',JSON.stringify(${JSON.stringify(saved)}));`);
     assert.deepEqual(await read(stockKey),{...config,trade:true,predict:false,observeOnly:false,autoBudget:true,netEfficiency:true,
       riskLimit:400000,positionLimit:400000,lossLimit:100000});
-    assert.deepEqual(await read(constructionKey),{...construction,budgetMode:'daily'});
+    assert.deepEqual(await read(constructionKey),{...construction,...world,budgetMode:'daily'});
     assert.deepEqual(await read(ledgerKey),saved);
     await evaluate(`const c=JSON.parse(localStorage.getItem('${stockKey}'));c.riskLimit=0;c.positionLimit=2000;c.lossLimit=500;
       localStorage.setItem('${stockKey}',JSON.stringify(c));${activate('stock')}`);

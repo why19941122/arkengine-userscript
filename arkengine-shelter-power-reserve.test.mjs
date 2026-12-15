@@ -17,7 +17,7 @@ function setup(v=powerPrerequisiteView()){
   const context={structuredClone,objectState:x=>x!==null&&typeof x==='object'&&!Array.isArray(x),
     shelterResources:{power:'电力',food:'食物',water:'净水',scrap:'废料',parts:'零件',stimpak:'治疗针'},
     shelterStaffMode:'production',shelterStaffHold:'',shelterOptimize:false,shelterGear:false,shelterPopulationTarget:14,shelterLevelTarget:10,
-    shelterConstruction:{build:true,upgrade:true,dig:true,scrapLimit:10000,partsLimit:100,scrapReserve:0,partsReserve:0},
+    shelterConstruction:{build:true,upgrade:true,dig:false,budgetMode:'daily',scrapLimit:10000,partsLimit:100,scrapReserve:0,partsReserve:0},
     shelterState:{campaign:{roles:[],trips:[],attempts:[],heals:[],trainingRest:[]}},shelterPending:null,shelterRead:null,shelterCaravanNote:'',
     shelterConstructionNote:'',shelterStaffNote:'',shelterPopulationNote:'',shelterSocialNote:'',Date,
     crypto:{randomUUID:()=>String(v.serverTime)},log:{add:()=>{}},workshopAutomatic:()=>true};
@@ -36,14 +36,17 @@ test('满岗供电扩产：当前电力够用但下一工程缺电，满级发�
   const m=api.model(v);assert.equal(m.demand.power,74.5);assert.equal(m.production.power,90.72);
   assert.ok(m.production.power>=m.demand.power*1.2&&m.production.power<76*1.2);
   assert.equal(api.staff(m),null,'原发电满岗满级，现有房间无法通过调岗补足');
-  const before=JSON.stringify(v),c=api.construction(m);
-  assert.ok(c,'必须把已确认的工程供电缺口转成实际发电扩产');
-  assert.equal(c.kind,'dig');assert.equal(c.purpose.type,'power');assert.equal(c.floor,9);
-  assert.ok(c.purpose.gain>0,'必须有可安全接替的真实工人，不能只建空房');
+  const before=JSON.stringify(v),planned=api.development(m,30,api.campaign(m),10).next.project;
+  assert.equal(planned.kind,'dig');assert.equal(planned.purpose.type,'power');assert.equal(planned.floor,9);
+  assert.ok(planned.purpose.gain>0,'必须有可安全接替的真实工人，不能只建空房');
+  assert.equal(api.construction(m),null);
+  context.shelterConstruction.dig=true;
+  const c=api.construction(m);assert.equal(c.continuousDig,true);assert.equal(c.floor,planned.floor);
   assert.equal(JSON.stringify(v),before,'规划不预支库存、不提前调岗');
   v.state.resources.scrap-=c.cost.scrap;
   v.state.digging={floor:9,doneAt:v.serverTime+3600000};
   assert.notEqual(api.construction(api.model(v))?.kind,'dig','正在下挖不重复付费，可让路给独立工程');
+  context.shelterConstruction.dig=false;
   v.state.digging=null;v.state.depth=9;v.progress.score+=3;
   v.state.rooms.push({...v.state.rooms.find(r=>r.type==='elevator'),id:2009,floor:9});
   // 新楼层出现后可先执行耗电更低且合法的仓库；最多两格便用尽原供电余量，随后必须补发电。
@@ -128,39 +131,45 @@ test('工程供电准备：开工后由施工预留接续，取消自动升级�
     else{assert.ok(next);assert.equal(next.from,1);assert.equal(next.room,4,'关闭未开工项目后可恢复回收岗位');}
   }
 });
-test('扩层供电准备：下挖目标房缺电时先补员，确认新楼层后接续建房，期间不虚增电力消耗',()=>{
+test('扩层供电准备：先下挖，确认新楼层后补电再建仓，期间不虚增电力消耗',()=>{
   const {v,context,api}=setup(digPowerPrerequisiteView()),m=api.model(v);
   const p=api.development(m,14,api.campaign(m),10);assert.equal(p.next.kind,'dig');
   assert.equal(m.demand.power,69);assert.ok(m.production.power>=69*1.2&&m.production.power<69.5*1.2);
   assert.match(p.next.reason,/目标仓库：扩建后电力余量不足/);
+  context.shelterConstruction.dig=true;
+  assert.equal(api.staff(api.model(v)),null);const dig=api.construction(api.model(v));
+  assert.equal(dig.kind,'dig');assert.equal(dig.floor,8);assert.equal(dig.continuousDig,true);
+  v.state.resources.scrap-=dig.cost.scrap;
+  context.shelterState.constructionLedger=[{id:'dig',at:Date.now(),...dig.cost}];
+  context.shelterConstruction.dig=false;
+  v.state.depth=8;v.state.rooms.push({...v.state.rooms.find(r=>r.type==='elevator'),id:1108,floor:8});
+  v.progress={level:8,score:173,next:174};
+  assert.equal(api.construction(api.model(v)),null,'缺电不能开工仓库');
   let moves=0;
   for(;moves<4;moves++){
     const a=api.staff(api.model(v));if(!a)break;
     if(!moves){assert.equal(a.room,1);assert.equal(a.from,4);}
     v.state.residents.find(p=>p.id===a.id).roomId=a.room;
   }
-  assert.ok(moves>0&&moves<4,'应通过有限安全调岗解锁下挖，而非始终等待或循环往返');
-  const dig=api.construction(api.model(v));assert.ok(dig);assert.equal(dig.kind,'dig');assert.equal(dig.floor,8);
+  assert.ok(moves>0&&moves<4,'应通过有限安全调岗解锁仓库，而非始终等待或循环往返');
   assert.equal(api.model(v).demand.power,69,'预留不写入实际耗电');
-  v.state.resources.scrap-=dig.cost.scrap;
-  context.shelterState.constructionLedger=[{id:'dig',at:Date.now(),...dig.cost}];
-  // 单独注入已确认扩层的后状态，验证接续；不假定或推导真实下挖工期。
-  v.state.depth=8;v.state.rooms.push({...v.state.rooms.find(r=>r.type==='elevator'),id:1108,floor:8});
-  v.progress={level:8,score:173,next:174};
-  assert.equal(api.model(v).demand.power,69);
   const build=api.construction(api.model(v));assert.ok(build);assert.equal(build.kind,'build');assert.equal(build.type,'storage');
   assert.equal(build.floor,8);assert.equal(v.state.resources.scrap,88000-dig.cost.scrap);
   assert.equal(context.shelterPopulationTarget,14);
 });
-test('扩层供电准备：下挖关闭、额度不足或原操作待核对时不为未来房间提前占人',()=>{
+test('扩层供电准备：下挖关闭、预留不足或原操作待核对时不为未来房间提前占人',()=>{
   for(const change of [
     ({context})=>context.shelterConstruction.dig=false,
-    ({context})=>context.shelterConstruction.scrapLimit=Math.ceil(120*8**1.4)-1,
+    ({context,v})=>context.shelterConstruction.scrapReserve=v.state.resources.scrap,
     ({context})=>context.shelterPending={id:'pending-dig'}
-  ]){const s=setup(digPowerPrerequisiteView());change(s);assert.equal(s.api.staff(s.api.model(s.v)),null);}
+  ]){
+    const scene=setup(digPowerPrerequisiteView());scene.context.shelterConstruction.dig=true;change(scene);
+    const model=scene.api.model(scene.v);assert.equal(scene.api.staff(model),null);assert.equal(scene.api.construction(model),null);
+  }
 });
-test('扩层供电准备：只开下挖时也处理当前阶段供电条件，关闭下挖后停止额外准备',()=>{
+test('扩层供电准备：只开下挖不为未来仓库补电，关闭后不再下挖',()=>{
   const {v,context,api}=setup(digPowerPrerequisiteView());context.shelterConstruction.build=false;context.shelterConstruction.upgrade=false;
-  assert.equal(api.staff(api.model(v))?.room,1);
-  context.shelterConstruction.dig=false;assert.equal(api.staff(api.model(v)),null);
+  context.shelterConstruction.dig=true;
+  assert.equal(api.staff(api.model(v)),null);assert.equal(api.construction(api.model(v)).continuousDig,true);
+  context.shelterConstruction.dig=false;assert.equal(api.staff(api.model(v)),null);assert.equal(api.construction(api.model(v)),null);
 });

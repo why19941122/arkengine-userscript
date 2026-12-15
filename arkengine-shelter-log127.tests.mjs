@@ -31,7 +31,7 @@ export async function shelterLog127Tests({t,setupShelter,reloadShelter,evaluate,
   });
   await t.test('131过期调岗：跨业务期限后在同次访问重读重选，只发一次',async()=>{
     const view=campaignView();view.state.resources.scrap=10;view.state.rooms.find(r=>r.id===4).width=2;
-    view.state.residents[0].familyCooldownUntil=view.serverTime+630000;
+    for(const person of view.state.residents)if(person.roomId===null)person.familyCooldownUntil=view.serverTime+630000;
     await setupShelter(scene({view,state:record(),campaign:{},construction:disabled})+`sm.quickAssign=false;`);
     await drive(`!!document.querySelector('[data-staff-dialog]')`,'first resident dialog');
     const id=await evaluate(`Number(document.querySelector('[data-staff-dialog]').dataset.staffDialog)`);

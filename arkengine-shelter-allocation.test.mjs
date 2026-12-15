@@ -13,6 +13,25 @@ const {model,find,project,sequence}=vm.runInNewContext(`${table}\n${modelCode}\n
   shelterResources:{power:'电力',food:'食物',water:'净水',scrap:'废料',parts:'零件',stimpak:'治疗针'}});
 const now=2000000000,keys=['power','food','water'],types=['power','diner','water','scrap'];
 const rules={power:['str',12],diner:['agi',8],water:['per',8],scrap:['end',8]};
+test('普通换位：腾位后重新比较最初两岗和终点，装备、属性或剩余增益变化时停止旧方案',()=>{
+  const stepCode=source.slice(source.indexOf('  function shelterSwapStep('),source.indexOf('  function planShelterSwap('));
+  const run=vm.runInNewContext(`${table}\n${modelCode}\n${allocationCode}\n${stepCode}
+    let held='';const holdShelterStaff=message=>{held=message;};
+    (view=>{held='';const action=shelterSwapStep(shelterModel(view),()=>true);return {action,reason:held};})`,{
+      staffRoomTypes:types,shelterResources:{power:'电力',food:'食物',water:'净水',scrap:'废料',parts:'零件',stimpak:'治疗针'},
+      shelterOptimize:true,objectState:value=>value!==null&&typeof value==='object'&&!Array.isArray(value),
+      shelterState:{swap:{id:'ordinary',at:now,people:[{id:1,room:4},{id:2,room:1}],step:1,
+        moves:[{id:1,room:null},{id:2,room:4},{id:1,room:1}]}}});
+  const view=scene([resident(1,null,{end:1}),resident(2,1,{end:10}),resident(3,1,{str:10}),resident(4,2,{agi:10}),
+    resident(5,3,{per:10}),resident(6,4,{end:5})]);
+  const candidate=view.state.residents[1];
+  assert.equal(run(view).action?.id,2);
+  candidate.stats.end=4;assert.equal(run(view).action?.id,2);
+  candidate.stats.end=3;assert.equal(run(view).action,null);
+  candidate.stats.end=0;candidate.outfitId=101;view.state.items.push({id:101,slot:'outfit',bonus:{end:10}});
+  assert.equal(run(view).action?.id,2);
+  candidate.outfitId=null;assert.equal(run(view).action,null);assert.match(run(view).reason,/增益/);
+});
 const resident=(id,roomId=null,stats={})=>({id,name:`居民${id}`,roomId,away:null,deadAt:null,adultAt:0,xp:0,happiness:100,
   outfitId:null,stats:{str:3,per:3,end:3,cha:3,int:3,agi:3,lck:3,...stats}});
 function scene(people=[]) {

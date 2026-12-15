@@ -264,8 +264,9 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
   const lateTab = label => `sm.delayedTab=true;const originalRender=renderShelter;
     window.renderShelter=()=>{originalRender();if(sm.delayedTab)
       [...document.querySelectorAll('[role="tablist"] button')].find(b=>b.textContent.startsWith('${label}'))?.remove();};`;
+  const diagnostics=`localStorage.setItem('arkengine:auto-shelter:diagnostics:v1','true');`;
   const lastCollection = `(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>e.type==='shelter-check').at(-1).data.collection`;
-  const developmentScene = `${quiet}const s=sm.view.state,base=s.rooms[0],adult=s.residents[0];s.depth=3;s.digging=null;sm.view.progress.level=8;
+  const developmentScene = `${quiet}${diagnostics}const s=sm.view.state,base=s.rooms[0],adult=s.residents[0];s.depth=3;s.digging=null;sm.view.progress.level=8;
     s.rooms=[...[1,2,3].map(floor=>({...base,id:100+floor,type:'elevator',floor,col:1})),
       ...['power','diner','water','scrap'].map((type,i)=>({...base,id:i+1,type,floor:1,col:i+2})),
       {...base,id:5,type:'quarters',floor:2,col:2,width:3},{...base,id:6,type:'storage',floor:3,col:2}];
@@ -274,7 +275,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:false,upgrade:false,dig:false,scrapLimit:10000,partsLimit:100,scrapReserve:0,partsReserve:0}));`;
   await t.test('避难所只读规划额度：材料充足但零额度不报可开工，刷新不消费也不把攒料时间当额度恢复',async()=>{
     await setupShelter(`${developmentScene}s.resources.scrap=1000;
-      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:true,upgrade:true,dig:true,scrapLimit:0,partsLimit:0,scrapReserve:0,partsReserve:0}));`);
+      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:true,upgrade:true,dig:false,scrapLimit:0,partsLimit:0,scrapReserve:0,partsReserve:0}));`);
     const fixtureSearch=await evaluate('location.search');
     const verify=async()=>{
       const advice=await evaluate(`${state}.development`);
@@ -523,7 +524,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
       [`sm.view.state.rooms[0].stored=30;sm.view.state.resources.scrap=2100;`,'capacity-blocked'],
       [`sm.view.state.rooms[0].stored=30;const originalRender=renderShelter;window.renderShelter=()=>{originalRender();
         [...game.querySelectorAll('button')].filter(b=>b.textContent==='全部收取'||b.getAttribute('aria-label')==='收取废料').forEach(b=>b.remove());};`,'controls-not-ready']]) {
-      await setupShelter(`${quiet}${seed}`);await drive(done,'production reason logged');
+      await setupShelter(`${quiet}${diagnostics}${seed}`);await drive(done,'production reason logged');
       const collection=await evaluate(lastCollection),room=collection.rooms[0];
       assert.equal(room.reason,reason);assert.equal(room.id,1);
       assert.ok(Number.isFinite(room.stored)&&room.batch>0&&Number.isFinite(room.rate));
@@ -534,12 +535,20 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     }
   });
   await t.test('避难所产出诊断：领取确认后记录新库存，不把已收取产出继续显示为待领',async()=>{
-    await setupShelter(`${quiet}sm.view.state.rooms[0].stored=30;`);await drive(done,'collect and refresh production diagnostics');
+    await setupShelter(`${quiet}sm.view.state.rooms[0].stored=30;`);
+    const toggle=`${panel}.getElementById('shelter-diagnostics')`;
+    assert.equal(await evaluate(`${toggle}.checked`),false);
+    await evaluate(`${toggle}.click()`);await drive(done,'collect and refresh production diagnostics');
+    assert.equal(await evaluate(`${toggle}.checked`),true);
+    const next=await evaluate(`${state}.nextAt`);
+    await evaluate(`${toggle}.click()`);
+    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:diagnostics:v1')`),'false');
+    assert.equal(await evaluate(`${state}.nextAt`),next);
     assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['collect_all']);
     assert.equal(await evaluate(`${lastCollection}.rooms[0].stored`),0);
     assert.equal(await evaluate(`${lastCollection}.rooms[0].reason`),'not-full');
   });
-  const pausedSeason=`${quiet}sm.view.state.season.points=120;
+  const pausedSeason=`${quiet}sm.ui20261109=true;sm.view.state.season.points=120;
     window.shelterTransport=async(u,o)=>{const response=await fetch(u,o);
       if(JSON.parse(o.body).action.tier===1)await new Promise(resolve=>{window.continueOldBatch=resolve;});return response;};`;
   const oldSnapshot=kind=>`${quiet}
@@ -608,7 +617,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     assert.equal(await evaluate('sm.view.state.resources.scrap'),449);
   });
   await t.test('避难所批次持久化：发送进度无法保存时不发请求，保留原记录并暂停',async()=>{
-    await setupShelter(`${quiet}sm.view.state.season.points=60;const save=Storage.prototype.setItem;
+    await setupShelter(`${quiet}sm.ui20261109=true;sm.view.state.season.points=60;const save=Storage.prototype.setItem;
       Storage.prototype.setItem=function(k,v){if(k==='arkengine:auto-shelter:pending:v1'&&JSON.parse(v)?.sentCount>0)throw Error('fixture write blocked');
         return save.call(this,k,v);};`);
     await drive(`sm.calls.length>0||${enabled}==='false'`,'journal or original transport reached');
@@ -625,7 +634,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     assert.deepEqual(await evaluate('sm.calls.map(c=>c.tier)'),[1,2]);assert.equal(await evaluate(enabled),'true');
   });
   await t.test('避难所批次恢复：未知首档跨刷新只核对已发送范围，不补领首档或后档',async()=>{
-    await setupShelter(`${quiet}sm.view.state.season.points=120;sm.mode='unknown';`);
+    await setupShelter(`${quiet}sm.ui20261109=true;sm.view.state.season.points=120;sm.mode='unknown';`);
     await drive('sm.calls.length===1','unknown first tier sent');
     const original=await evaluate(pending);assert.equal(original.sentCount,1);
     await reloadShelter();await drive(waiting,'only attempted prefix awaits reconciliation');
@@ -633,7 +642,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     assert.deepEqual(restored.targets,[1]);assert.equal(restored.sentCount,1);assert.equal(await evaluate('sm.calls.length'),1);
   });
   await t.test('避难所批次兼容：缺少发送进度的旧记录保留全部目标，不推断未发送',async()=>{
-    await setupShelter(`${quiet}sm.view.state.season.points=120;sm.view.state.season.claimedFree=[1];
+    await setupShelter(`${quiet}sm.ui20261109=true;sm.view.state.season.points=120;sm.view.state.season.claimedFree=[1];
       localStorage.setItem('arkengine:auto-shelter:pending:v1',JSON.stringify({id:'legacy-batch',kind:'season',targets:[1,2],vaultNo:77,
         at:clock-60000,before:{collected:0,serverTime:clock-60000,day:'2026-10-10',month:'2026-10'}}));`);
     const original=await evaluate(pending);await drive(waiting,'legacy batch remains conservative');
@@ -641,7 +650,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
   });
   await t.test('避难所批次校验：损坏的发送进度保留原文且不发送',async()=>{
     for(const count of [0,-1,1.5,'1',3,null]){
-      await setupShelter(`${quiet}sm.view.state.season.points=120;
+      await setupShelter(`${quiet}sm.ui20261109=true;sm.view.state.season.points=120;
         localStorage.setItem('arkengine:auto-shelter:pending:v1',JSON.stringify({id:'broken-batch',kind:'season',targets:[1,2],vaultNo:77,
           sentCount:${JSON.stringify(count)},at:clock-60000,before:{collected:0,day:'2026-10-10',month:'2026-10'}}));`);
       const raw=await evaluate(`localStorage.getItem('arkengine:auto-shelter:pending:v1')`);
@@ -680,8 +689,8 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
   await t.test('避难所周期发送：首请求发出前已换日或换月，撤销旧目标并重新预约',async()=>{
     for(const kind of ['daily','season']){
       const oldDay=kind==='daily'?'2026-10-10':'2026-10-31',newDay=kind==='daily'?'2026-10-11':'2026-11-01';
-      await setupShelter(`${quiet}clock=Date.parse('${oldDay}T23:59:45+08:00');sm.view.state.lastSettledAt=clock;
-        sm.view.state.daily.day='${oldDay}';${kind==='daily'?`sm.dailyIncomplete=false;sm.view.state.daily.claimed=[1,2];`:`sm.view.state.season.points=60;`}
+      await setupShelter(`${quiet}clock=Date.parse('${oldDay}T23:59:00+08:00');sm.view.state.lastSettledAt=clock;
+        sm.view.state.daily.day='${oldDay}';${kind==='daily'?`sm.dailyIncomplete=false;sm.view.state.daily.claimed=[1,2];`:`sm.ui20261109=true;sm.view.state.season.points=60;`}
         window.shelterTransport=(u,o)=>{clock=Date.parse('${newDay}T00:00:01+08:00');sm.view.state.lastSettledAt=clock;
           sm.dailyIncomplete=true;sm.view.state.daily={day:'${newDay}',claimed:[]};sm.view.state.season={month:'${newDay.slice(0,7)}',points:0,claimedFree:[]};
           return fetch(u,o);};`);
@@ -691,7 +700,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     }
   });
   await t.test('避难所周期排队：重新读取已换日但旧按钮还可点时，不沿用旧目标',async()=>{
-    await setupShelter(`${quiet}clock=Date.parse('2026-10-10T23:59:45+08:00');sm.view.state.lastSettledAt=clock;
+    await setupShelter(`${quiet}clock=Date.parse('2026-10-10T23:59:00+08:00');sm.view.state.lastSettledAt=clock;
       sm.dailyIncomplete=false;sm.view.state.daily.claimed=[1,2];`);
     await drive(`/随机等待.*今日目标/.test(${panel}.getElementById('status').textContent)`,'old daily button queued');
     await evaluate(`clock=Date.parse('2026-10-11T00:00:01+08:00');sm.view.state.lastSettledAt=clock;
@@ -706,8 +715,8 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     assert.equal(await evaluate('sm.calls[0].type'),'claim_objective');
   });
   await t.test('避难所周期批次：首档后换月只核对已发送档，重新读取后才处理新赛季',async()=>{
-    await setupShelter(`${quiet}clock=Date.parse('2026-10-31T23:59:45+08:00');sm.view.state.lastSettledAt=clock;
-      sm.view.state.daily.day='2026-10-31';sm.view.state.season.points=120;
+    await setupShelter(`${quiet}clock=Date.parse('2026-10-31T23:59:00+08:00');sm.view.state.lastSettledAt=clock;
+      sm.ui20261109=true;sm.view.state.daily.day='2026-10-31';sm.view.state.season.points=120;
       window.shelterTransport=(u,o)=>fetch(u,o).then(response=>{if(!sm.rolled&&JSON.parse(o.body).action.tier===1){
         sm.rolled=true;clock=Date.parse('2026-11-01T00:00:01+08:00');sm.view.state.lastSettledAt=clock;
         sm.view.state.daily.day='2026-11-01';sm.view.state.season={month:'2026-11',points:0,claimedFree:[]};}return response;});`);
@@ -721,7 +730,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
   });
   await t.test('避难所周期迟到批次：只读等待后跨月回执到达，撤销未发送档且保留已发送结果',async()=>{
     await setupShelter(`${quiet}clock=Date.parse('2026-10-31T23:59:00+08:00');sm.view.state.lastSettledAt=clock;
-      sm.view.state.daily.day='2026-10-31';sm.view.state.season.points=120;
+      sm.ui20261109=true;sm.view.state.daily.day='2026-10-31';sm.view.state.season.points=120;
       const previous=window.fetch,drawShelter=renderShelter;
       window.renderShelter=()=>location.pathname==='/shelter'?drawShelter():renderExp();
       window.fetch=(u,o)=>{const response=previous(u,o);return u==='/api/shelter/action'?
@@ -737,7 +746,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
   await t.test('避难所周期人工暂停：跨月迟到回执不解除独立或总暂停，也不改人工停止说明',async()=>{
     for(const control of ['shelter-toggle','toggle']){
       await setupShelter(`${quiet}clock=Date.parse('2026-10-31T23:59:00+08:00');sm.view.state.lastSettledAt=clock;
-        sm.view.state.daily.day='2026-10-31';sm.view.state.season.points=120;
+        sm.ui20261109=true;sm.view.state.daily.day='2026-10-31';sm.view.state.season.points=120;
         const previous=window.fetch,drawShelter=renderShelter;
         window.renderShelter=()=>location.pathname==='/shelter'?drawShelter():renderExp();
         window.fetch=(u,o)=>{const response=previous(u,o);return u==='/api/shelter/action'?
@@ -796,7 +805,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     }
   });
   await t.test('避难所跨周期部分批次：仅首档成功的凭据不能确认其他档，新赛季相同档也不补全',async()=>{
-    await setupShelter(`${quiet}sm.view.state.season.points=120;sm.mode='partial';`);
+    await setupShelter(`${quiet}sm.ui20261109=true;sm.view.state.season.points=120;sm.mode='partial';`);
     await drive(waiting,'partial season waits');
     assert.deepEqual(await evaluate(`${pending}.result.rewardProofs.map(p=>p.target)`),[1]);
     const original=await evaluate(pending);
@@ -909,7 +918,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
       [`sm.view.state.rooms[0].stored=30;`,{type:'collect',roomId:1},'collect'],
       [`sm.tutorial=true;`,{type:'claim_tutorial',step:2},'tutorial'],
       [`sm.dailyIncomplete=false;`,{type:'claim_objective',index:2},'daily'],
-      [`sm.view.state.season.points=60;`,{type:'claim_season',tier:1,premium:true},'season'],
+      [`sm.ui20261109=true;sm.view.state.season.points=60;`,{type:'claim_season',tier:1,premium:true},'season'],
       [`sm.achievementIncomplete=false;`,{type:'claim_achievement',id:'depth-10'},'achievement'],
       [`sm.view.state.rooms[0].stored=30;`,{type:'collect_all',spend:100},'collect']
     ];
@@ -1292,7 +1301,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     await drive(done,'medical preparation advice');
     let advice=await evaluate(`${state}.development`);
     assert.match(advice,/在家 1 名伤员.*治疗针不足/);
-    assert.match(advice.split('\n').find(l=>l.includes('新建一格医务室')),/300 废料.*3 级解锁/);
+    assert.match(advice,/\d+\. .*新建一格医务室：300 废料.*3 级解锁/);
     assert.deepEqual(await evaluate('sm.calls'),[]);
     await pulse(1000);
     await evaluate(`document.querySelector('a[href="/shelter"]').click();history.replaceState({},'','/shelter'+${JSON.stringify(fixtureSearch)});`);
@@ -1365,6 +1374,11 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     const reads=await evaluate('sm.reads');
     await pulse(1000);await evaluate(`history.replaceState({},'','/shelter'+sm.fixtureSearch);renderShelter();`);
     await reloadShelter();await drive(settled?done:waiting,'original collection after fresh read',180);
+    if(settled){
+      assert.deepEqual(await evaluate('sm.calls'),calls);
+      await evaluate(`clock=Math.max(clock,${state}.nextAt+1);`);
+      await drive(`sm.reads>${reads}&&(${done})`,'confirmed collection checked at original deadline',180);
+    }
     if(!settled){
       assert.equal(await evaluate('sm.reads'),reads,'refresh respects the existing unknown-receipt backoff');
       await evaluate(`clock=Math.max(clock,${state}.nextAt+1);`);
@@ -1386,7 +1400,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     await drive(done,'workshop cannot spend missing scrap');assert.deepEqual(await evaluate('sm.calls'),[]);
   });
   await t.test('避难所共享供料：不把同一废料承诺给两房，新快照确认后收取并跨刷新去重',async()=>{
-    await setupShelter(`${quiet}sm.fixtureSearch=location.search;
+    await setupShelter(`${quiet}${diagnostics}sm.fixtureSearch=location.search;
       localStorage.setItem('arkengine:auto-shelter:staff:v1','off');
       const originalRoom=sm.view.state.rooms[0],originalPerson=sm.view.state.residents[0];
       sm.view.state.rooms=[1,2].map(id=>({...originalRoom,id,type:'workshop',floor:id,col:2,stored:2.9}));
@@ -1516,13 +1530,17 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
       sm.view.state.season.claimedFree=[1,2,3,4];sm.view.state.items=Array.from({length:20},(_,id)=>({id}));`);
     await drive(done,'overflow rewards skipped');assert.deepEqual(await evaluate('sm.calls'),[]);
   });
-  await t.test('避难所：默认不开启且修仙路由不会运行避难所',async()=>{
+  await t.test('避难所：已应用默认值后不擅自补开，暂停奇遇时不抢占未领取的选项',async()=>{
     for(const path of ['/activities/expedition','/cultivate']){
-      await setupShelter(`localStorage.removeItem('arkengine:auto-shelter:enabled:v1');localStorage.setItem('arkengine:auto-encounter:enabled:v1','false');`,path);
+      await setupShelter(`localStorage.removeItem('arkengine:auto-shelter:enabled:v1');localStorage.setItem('arkengine:auto-encounter:enabled:v1','false');
+        if(location.pathname==='/cultivate'){
+          const choice=document.createElement('section');choice.id='cultivation-encounter';choice.textContent='尚未领取的奇遇';document.body.append(choice);
+        }`,path);
       if(path==='/cultivate')await evaluate(`localStorage.setItem('arkengine:auto-shelter:enabled:v1','true');window.dispatchEvent(new StorageEvent('storage',{key:'arkengine:auto-shelter:enabled:v1',newValue:'true'}));`);
       for(let i=0;i<3;i++)await pulse(10000);
       assert.equal(await evaluate('sm.reads'),0);assert.deepEqual(await evaluate('sm.calls'),[]);
       assert.equal(await evaluate('location.pathname'),path);
+      if(path==='/cultivate')assert.equal(await evaluate(`document.getElementById('cultivation-encounter').textContent`),'尚未领取的奇遇');
     }
   });
   await t.test('避难所：暂停总开关、独立开关或离开路由后丢弃迟到读取',async()=>{
@@ -1588,17 +1606,26 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     assert.equal(await evaluate(pending),null);assert.equal(await evaluate('sm.calls.length'),1);
   });
   await t.test('避难所：免费档部分成功后不整批重放，其他功能保持开启',async()=>{
-    await setupShelter(`${quiet}sm.view.state.season.points=300;sm.mode='partial';`);
+    await setupShelter(`${quiet}sm.ui20261109=true;sm.view.state.season.points=120;sm.mode='partial';`);
     await drive(waiting,'partial season retained');
     assert.deepEqual(await evaluate('sm.calls.map(c=>c.tier)'),[1,2]);assert.deepEqual(await evaluate(`${pending}.targets`),[1,2]);
     assert.notEqual(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
   });
-  await t.test('避难所：读取网络故障预约稍后检查，结构变化仅暂停避难所',async()=>{
+  await t.test('避难所：读取网络故障预约稍后检查，结构变化仅只读复查，恢复后才领取',async()=>{
     await setupShelter('sm.readError=true;');await drive(done,'network isolation');assert.equal(await evaluate(enabled),'true');
     assert.deepEqual(await evaluate('sm.calls'),[]);
-    await setupShelter('delete sm.view.state.resources.scrap;');
-    await drive(`${enabled}==='false' && location.pathname==='/activities/expedition'`,'schema isolation');
+    await setupShelter('sm.tutorial=false;sm.dailyIncomplete=true;sm.achievementIncomplete=true;delete sm.view.state.resources.scrap;');
+    await drive(done,'schema isolation');
+    assert.equal(await evaluate(enabled),'true');
+    assert.match(await evaluate(`${state}.note`),/resources\.scrap.*一分钟后只读复查/);
+    const reads=await evaluate('sm.reads');
+    assert.equal(reads,3);
+    await pulse(10000);assert.equal(await evaluate('sm.reads'),reads);
     assert.notEqual(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');assert.deepEqual(await evaluate('sm.calls'),[]);
+    await evaluate(`sm.view.state.resources.scrap=269;clock=${state}.nextAt;window.dispatchEvent(new Event('focus'));`);
+    await drive(`sm.calls.length===1&&${done}`,'valid schema after read-only appointment');
+    assert.deepEqual(await evaluate('sm.calls.map(action=>action.type)'),['collect_all']);
+    assert.equal(await evaluate(pending),null);
   });
   await t.test('避难所读取恢复：临时截断响应保持开启，预约期间不反复读取，数据恢复后继续领取',async()=>{
     await setupShelter(`${quiet}sm.view.state.rooms[0].stored=30;sm.malformedRead=true;`);
@@ -1652,10 +1679,16 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     }
   });
   await t.test('避难所：手动弹窗不关闭、不切页，关闭后继续',async()=>{
-    await setupShelter(`const d=document.createElement('div');d.setAttribute('role','dialog');d.innerHTML='<h2>升级房间？</h2><button>确认</button>';document.body.append(d);`);
-    for(let i=0;i<3;i++)await pulse(30000);
-    assert.equal(await evaluate('sm.reads'),0);assert.equal(await evaluate('location.pathname'),'/shelter');
+    await setupShelter(`const d=document.createElement('div');d.setAttribute('role','dialog');d.innerHTML='<h2>升级房间？</h2><button>确认</button>';
+      sm.manualClicks=0;d.onclick=()=>sm.manualClicks++;document.body.append(d);`);
+    await drive(`${panel}.getElementById('status').textContent.includes('请手动处理')`,'manual shelter dialog held');
+    await pulse(30000);assert.equal(await evaluate('sm.reads'),0);
+    await pulse(30000);await pulse(30000);
+    await until(()=>evaluate(`(async()=>(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.some(event=>event.type==='shelter-dialog-observation'))()`),'read-only dialog observation');
+    assert.deepEqual(await evaluate(`({reads:sm.reads,calls:sm.calls,clicks:sm.manualClicks,path:location.pathname,open:!!document.querySelector('[role="dialog"]')})`),
+      {reads:1,calls:[],clicks:0,path:'/shelter',open:true});
     await evaluate(`document.querySelector('[role="dialog"]').remove()`);await drive(done,'manual dialog dismissed',150);
+    assert.ok(await evaluate('sm.reads>1'));
   });
   await t.test('避难所：缺少旧版引导状态可读取，人员建议区分儿童、待产与闲置成人',async()=>{
     await setupShelter(`${quiet}delete sm.view.state.tutorial;sm.view.state.births=[{id:1,dueAt:clock+90000}];
