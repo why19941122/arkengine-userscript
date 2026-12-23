@@ -83,6 +83,7 @@ window.fetch=async (url,options)=>{
    if(sm.receipts[envelope.idempotencyKey])return new Response(JSON.stringify(sm.receipts[envelope.idempotencyKey]));
    if(sm.mode==='unknown'||sm.recallUnknown&&a.type==='explore_recall'||sm.xpUnknown&&a.type==='use_dismissal_xp'||sm.assignUnknown&&a.type==='assign'||sm.equipUnknown&&a.type==='equip'||sm.inspectionUnknown&&a.type==='safety_inspection')return new Promise(()=>{});
    if(sm.mode==='error'||sm.mode==='partial'&&a.type==='claim_season'&&a.tier>1)return new Response('{}',{status:503});
+   if(sm.mode==='reject-rescue'&&a.type==='rescue_incident')return new Response(JSON.stringify({error:'本轮无法执行该操作'}),{status:400});
    settleShelterResources();const s=sm.view.state;
    if(a.type==='collect_all'||a.type==='collect'){
      if(sm.simulateResources){
@@ -161,6 +162,11 @@ window.fetch=async (url,options)=>{
      const merge=sm.mergeStorage&&a.room==='storage'&&s.rooms.find(room=>room.type==='storage'&&room.floor===a.floor&&room.col+room.width===a.col&&room.level===1&&!room.separate);
      if(merge)merge.width++;
      else s.rooms.push({id:Math.max(...s.rooms.map(r=>r.id))+1,type:a.room,trainStat:a.trainStat,floor:a.floor,col:a.col,width:1,level:1,stored:0,builtAt:clock+(s.builderHired?480000:600000),upgradeAt:null,incident:null,unpowered:false});
+   } else if(a.type==='repair_room'){
+     const r=s.rooms.find(room=>room.id===a.roomId),units=r.width*r.level*(sm.repairFactor??1);
+     const scrap=Math.max(30,Math.round(120*units)),parts=Math.max(1,Math.round(3*units));
+     if(!r.damaged||s.resources.scrap<scrap||s.resources.parts<parts)throw Error('错误维修');
+     s.resources.scrap-=scrap;s.resources.parts-=parts;r.damaged=false;
    } else if(a.type==='upgrade'){
      const r=s.rooms.find(r=>r.id===a.roomId),base=fixtureRoomPrices[r?.type];
      if(!r||!base||r.level>=3||r.upgradeAt!==null)throw Error('错误升级');
@@ -300,6 +306,10 @@ window.openConstruction=(kind,target)=>{
    const base=fixtureRoomPrices[r.type],parts=r.level===1?0:15*r.width;
    const management=sm.collapsedManagement?document.createElement('details'):d;
    if(management!==d){management.innerHTML='<summary>管理</summary>';d.append(management);}
+   if(r.damaged){
+     const units=r.width*r.level*(sm.repairFactor??1),scrap=Math.max(30,Math.round(120*units))+(sm.wrongRepairPrice||0),parts=Math.max(1,Math.round(3*units));
+     actionButton(management,'立即维修（'+scrap.toLocaleString('en-US')+' 废料 · '+parts+' 零件）',{type:'repair_room',roomId:r.id});
+   }
    actionButton(management,'升到 '+(r.level+1)+' 级 · '+(Math.ceil(base*r.width*(r.level===1?2.5:6))+(sm.wrongConstructionPrice||0)).toLocaleString('en-US')+' 废料'+(parts?' '+parts+' 零件':'')+' · 1小时0分',{type:'upgrade',roomId:r.id});
  }else{
    const cost=Math.ceil(120*(s.depth+1)**1.4),p=document.createElement(sm.ui20261109?'div':'p');

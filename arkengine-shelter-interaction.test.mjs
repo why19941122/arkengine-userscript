@@ -10,7 +10,7 @@ function interaction(overrides={}){
   const handlers=new Map(),counts={scans:0,schedules:0,holds:0,cancels:0,stops:0},windows=[];
   const context={document:{querySelectorAll(){counts.scans++;return windows;},addEventListener(type,handler){
     if(!handlers.has(type))handlers.set(type,[]);handlers.get(type).push(handler);
-  }},visible:()=>true,inShelter:()=>true,host:{},shelterWorkConfirm:null,shelterWork:null,shelterRecallWork:null,
+  }},visible:()=>true,inShelter:()=>true,inWorkshop:()=>false,host:{},shelterWorkConfirm:null,shelterWork:null,shelterRecallWork:null,
     shelterSocialWork:null,shelterBuildWork:null,shelterRescueWork:null,shelterCampaignEditing:false,campaignActive:()=>false,
     shelterExploreClaim:false,shelterConstruction:{},shelterStaffMode:'production',shelterState:{},shelterExploreManualUntil:0,
     cancelQueued(){counts.cancels++;},schedule(){counts.schedules++;},log:{add(){}},finishNativeWindowEntrance(){},
@@ -59,6 +59,15 @@ test('交互精简：截图键、脚本事件和面板操作不转移窗口归�
   assert.equal(fixture.counts.scans,0);assert.equal(work.manual,undefined);assert.equal(fixture.counts.schedules,0);
 });
 
+test('工坊接管：截图键和面板操作不中断生产，实际页面点击立即交还',()=>{
+  let stops=0;
+  const fixture=interaction({inWorkshop:()=>true,inShelter:()=>false,clearWorkshopVisit(){stops++;}});
+  fixture.emit('keydown','outside',{key:'PrintScreen'});
+  fixture.emit('keydown','outside',{key:'s',metaKey:true,shiftKey:true});
+  fixture.emit('pointerdown','inside',{composedPath:()=>[fixture.context.host]});
+  assert.equal(stops,0);
+  fixture.emit('pointerdown');assert.equal(stops,1);assert.equal(fixture.counts.cancels,1);
+});
 test('弹窗绑定：迟到窗口仍可绑定，隐藏及旧窗口忽略，多个新窗口保持歧义保护',()=>{
   let windows=[],scans=0;const context={document:{querySelectorAll(){scans++;return windows;}},visible:item=>!item.hidden,finishNativeWindowEntrance(){}};
   const bind=vm.runInNewContext(extract('shelterBindDialog')+'\nshelterBindDialog',context);

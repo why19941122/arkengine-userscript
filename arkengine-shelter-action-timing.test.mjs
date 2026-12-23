@@ -59,8 +59,21 @@ test('确认倒计时撤销后重新开始，旧唤醒不能授权新目标',()=
   assert.equal(x.api.ready('shelter:work-confirm:new','confirm'),false);
   assert.equal(x.context.queued.dueAt,11000);assert.deepEqual(x.calls,['wake']);
 });
+test('调岗准备时间只抵扣同一轮等待，点击冷却、取消及独立确认仍然有效',()=>{
+  const clock=setup(.9999),key='shelter:assign:5,4';clock.context.shelterEmergency=()=>false;
+  clock.at(3100);assert.equal(clock.api.ready(key,'assign',100),false);
+  assert.equal(clock.context.queued.dueAt,5100);
+  clock.at(5099);assert.equal(clock.api.ready(key,'assign'),false);
+  clock.at(5100);assert.equal(clock.api.ready(key,'assign'),true);
+  clock.api.cancel();assert.equal(clock.api.ready(key,'assign'),false);assert.equal(clock.context.queued.dueAt,10100);
+  clock.at(6100);clock.context.nextStepAt=6600;clock.api.cancel();
+  assert.equal(clock.api.ready(key,'assign',100),false);assert.equal(clock.context.queued.dueAt,6600);
+  clock.at(6600);clock.api.offer(key,'assign',()=>clock.calls.push('current'));
+  assert.deepEqual(clock.calls,['current']);assert.equal(clock.api.ready('shelter:work-confirm:5','confirm'),false);
+  assert.equal(clock.context.queued.dueAt,11600);
+});
 test('纯界面提速：仅明确列出的准备动作等待半秒，离开避难所仍用原等待',()=>{
-  for(const key of ['shelter:staff-tab','shelter:staff-open:5','shelter:staff-page:5:2','shelter:campaign-person',
+  for(const key of ['shelter:staff-tab','shelter:staff-open:5','shelter:staff-all-rooms:5','shelter:staff-page:5:2','shelter:campaign-person',
     'shelter:construction-open','shelter:recall-open','shelter:quest-page:select:2','shelter:tab:1']){
     const x=setup(.9999);x.context.shelterEmergency=()=>false;x.context.nextStepAt=0;
     x.api.offer(key,'prepare',()=>x.calls.push('old'));
@@ -75,7 +88,7 @@ test('提交与未知动作不走准备提速：确认、派遣、治疗、建�
     'shelter:explore-recall:11','shelter:quest-start:1','shelter:upgrade:4','shelter:build:water','shelter:dig:8',
     'shelter:help-submit:7','shelter:caravan:1','shelter:collect:all','shelter:daily:1','shelter:season:1',
     'shelter:visit','shelter:return','shelter:staff-open:5:confirm','shelter:construction-open:submit',
-    'shelter:campaign-new-action','stock:buy','dispatch:route:1']){
+    'shelter:staff-all-rooms:0','shelter:staff-all-rooms:5:submit','shelter:campaign-new-action','stock:buy','dispatch:route:1']){
     const x=setup(.9999);x.context.shelterEmergency=()=>false;
     assert.equal(x.api.preparation(key),false,key);x.api.offer(key,'submit',()=>{});
     assert.equal(x.context.queued.dueAt,5100,key);

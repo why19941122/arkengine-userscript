@@ -15,7 +15,7 @@ export async function enabledDefaultsTests({t,setupShelter,reloadShelter,setupSt
   const click=id=>evaluate(`${panel}.getElementById('${id}').click();`);
   const stockDefault={trade:true,predict:false,observeOnly:false,tradeLimit:400000,predictionLimit:0,stake:0,reserve:1000,
     netEfficiency:true,autoBudget:true,riskLimit:400000,positionLimit:400000,lossLimit:100000};
-  const world={worldGrowth:true,worldStaff:true,worldClaims:true,worldLife:true};
+  const world={worldGrowth:true,worldStaff:true,worldClaims:true,worldLife:true,worldProduction:true};
   const constructionDefault={...world,build:true,upgrade:true,dig:true,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0};
 
   await t.test('大世界默认：首次配置开启发展、补岗、受限领取和普通探险，不开商队或解除总暂停',async()=>{
@@ -43,7 +43,7 @@ export async function enabledDefaultsTests({t,setupShelter,reloadShelter,setupSt
     assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:staff:v1')`),'population');
     assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:level-target:v1')`),'auto');
     assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population:v1')`),'200');
-    for(const field of ['campaign-defense','campaign-training','world-growth','world-staff','world-life','world-claims','level-continuous'])
+    for(const field of ['campaign-defense','campaign-training','world-growth','world-staff','world-life','world-claims','world-production','level-continuous'])
       assert.equal(await evaluate(`${panel}.getElementById('shelter-${field}').checked`),true,field);
     assert.equal(await evaluate(`${panel}.getElementById('shelter-campaign-radio').checked`),false);
     assert.equal(await evaluate(`${panel}.getElementById('shelter-population').value`),'200');
@@ -102,15 +102,35 @@ export async function enabledDefaultsTests({t,setupShelter,reloadShelter,setupSt
     assert.equal(await evaluate(`localStorage.getItem('${enabledKey}')`),'false');
     assert.deepEqual(await evaluate('sm.calls'),[]);
   });
-  await t.test('默认启用：旧全零关闭模板升级后获得有效额度，保存数字和账本不被重置',async()=>{
+  await t.test('默认启用：未标记的旧全零建设预算仍为零，保留关闭项、原预约及账本',async()=>{
     const config={trade:false,predict:false,tradeLimit:0,predictionLimit:0,stake:0,reserve:0};
     const construction={build:false,upgrade:false,dig:false,scrapLimit:0,partsLimit:0,scrapReserve:0,partsReserve:0};
     const saved={nextAt:12345,note:'保留原预约',constructionLedger:[{id:'original',at:1,scrap:300,parts:5}]};
     await setupShelter(fresh+paused+`localStorage.setItem('${stockKey}',JSON.stringify(${JSON.stringify(config)}));
       localStorage.setItem('${constructionKey}',JSON.stringify(${JSON.stringify(construction)}));
       localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify(${JSON.stringify(saved)}));`);
-    assert.deepEqual(await read(stockKey),stockDefault);assert.deepEqual(await read(constructionKey),constructionDefault);
-    assert.deepEqual(await read('arkengine:auto-shelter:schedule:v1'),saved);
+    assert.deepEqual(await read(stockKey),stockDefault);
+    for(let pass=0;pass<2;pass++){
+      if(pass)await reloadShelter();
+      assert.deepEqual(await read(constructionKey),{...construction,...world,budgetMode:'daily'});
+      assert.deepEqual(await read('arkengine:auto-shelter:schedule:v1'),saved);
+      assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
+      assert.deepEqual(await evaluate('sm.calls'),[]);
+    }
+  });
+  await t.test('默认启用：无初装标记只补缺项，预算有余额也保留独立关闭项及手动目标',async()=>{
+    const campaign={...oldCampaign,explore:false,training:false,defense:false,sodaEfficiency:false};
+    const construction={...oldConstruction,upgrade:true,worldGrowth:false};
+    const saved={gear:'false',optimize:'false','explore-claim':'false','level-target':'12'};
+    await setupShelter(activate('shelter')+oldSetup(campaign,construction)+`
+      for(const [k,v] of Object.entries(${JSON.stringify(saved)}))localStorage.setItem('arkengine:auto-shelter:'+k+':v1',v);`);
+    await reloadShelter();
+    assert.deepEqual(await read(constructionKey),{...construction,budgetMode:'daily',worldStaff:true,worldLife:true,worldProduction:true});
+    const migrated=await read(campaignKey);
+    for(const [k,v] of Object.entries(campaign))assert.equal(migrated[k],v,k);
+    for(const [k,v] of Object.entries(saved))assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:${k}:v1')`),v,k);
+    assert.equal(await evaluate(`localStorage.getItem('${enabledKey}')`),'false');
+    assert.deepEqual(await evaluate('sm.calls'),[]);
   });
   await t.test('默认启用：保留自定零额度和更严限制，超出四十万本金及十万亏损的配置收紧',async()=>{
     const config={trade:false,predict:true,observeOnly:true,tradeLimit:9000,predictionLimit:700,stake:50,reserve:2500,

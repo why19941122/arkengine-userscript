@@ -513,7 +513,7 @@ test('长期发展：集中练级不牺牲散热增产，不调去待收整批�
   room.stored=api.model(view).rooms.find(row=>row.id===room.id).batch;assert.equal(next(),null);
 });
 
-test('真实200人规模：供给有余可腾出人手，退休评估保护父母/锁定者且传承满级停止建议',()=>{
+test('真实200人规模：供给有余可腾出人手，退休评估保护觉醒居民、父母和锁定者',()=>{
   const v=fullRosterAllocationView(200),s=v.state;
   for(const p of s.residents){p.xp=2523;p.stats={str:10,per:10,end:10,cha:10,int:10,agi:10,lck:10};p.hp=303;}
   s.legacy.points=0;const m=api.model(v),before=JSON.stringify(v);
@@ -522,6 +522,12 @@ test('真实200人规模：供给有余可腾出人手，退休评估保护父�
   const advice=api.retirement(m,[1,2,3]);assert.ok(advice);assert.ok(advice.candidates.length);
   assert.ok(advice.candidates.every(p=>p.id>3&&p.points===2));assert.equal(advice.automatic,false);
   assert.equal(JSON.stringify(v),before);
+  const awakened=new Set(advice.candidates.map(person=>person.id));
+  for(const person of s.residents)if(awakened.has(person.id))person.awakened=true;
+  const next=api.retirement(api.model(v),[1,2,3]);
+  assert.ok(next.candidates.length>0);assert.ok(next.candidates.every(person=>!awakened.has(person.id)));
+  s.residents.forEach(person=>person.awakened=true);assert.equal(api.retirement(api.model(v)).candidates.length,0);
+  s.residents.forEach(person=>person.awakened=false);
   s.residents.forEach(p=>p.locked=true);assert.equal(api.retirement(api.model(v)).candidates.length,0);
   s.legacy.perks.production=10;assert.equal(api.retirement(api.model(v)),null);
 });

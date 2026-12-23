@@ -183,6 +183,24 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
     assert.ok(found&&sent&&confirmed);assert.equal(sent.data.raidId,found.data.id);assert.equal(confirmed.data.raidId,found.data.id);
     assert.ok(sent.data.elapsedMs>=0&&sent.data.elapsedMs<30000);assert.ok(confirmed.data.elapsedMs>=sent.data.elapsedMs);
   });
+  await t.test('跨页防守巡检：旧事件过期且重读失败，不阻止远征领取，恢复后重新核对再救援',async()=>{
+    const events=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`;
+    await setupFeatures(raidWatch+`
+      const dialog=document.createElement('div');dialog.id='owner-dialog';dialog.setAttribute('role','dialog');
+      dialog.textContent='人工确认';document.body.append(dialog);`);
+    await drive(`${events}.some(row=>row.type==='shelter-raid-detected')`,'patrol detects raid behind dialog');
+    await evaluate('sm.readError=true;');await pulse(31000);
+    await drive(`${events}.some(row=>row.type==='shelter-watch-read-wait')`,'next patrol fails');
+    await pulse(16000);
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+    await evaluate(`document.getElementById('owner-dialog').remove();model.runs[0].done=true;renderExp();`);
+    await drive(`model.calls.some(call=>call.type==='claim')`,'stale raid must not block a returned team',12);
+    assert.deepEqual(await evaluate('sm.calls'),[]);assert.deepEqual(await evaluate('km.calls'),[]);
+    const retryAt=await evaluate(`${events}.find(row=>row.type==='shelter-watch-read-wait').data.nextAt`);
+    await evaluate(`sm.readError=false;clock=${retryAt};sm.view.state.lastSettledAt=clock;`);await pulse();
+    await drive(`sm.calls.some(call=>call.type==='rescue_incident'&&call.roomId===90)`,'fresh raid triggers rescue',40);
+    assert.equal(await evaluate(`model.calls.filter(call=>call.type==='claim').length`),1);
+  });
   await t.test('跨页防守巡检：人工弹窗阻止切页及卖出，关闭后立即转向防守',async()=>{
     await setupFeatures(raidWatch+`const d=document.createElement('div');d.id='owner-dialog';d.setAttribute('role','dialog');d.textContent='人工确认';document.body.append(d);`,'/stock');
     await pulse(35000);
@@ -271,6 +289,8 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
       sm.view.state.rooms.push(door);sm.beforeConstructionView=structuredClone(sm.view);sm.staleConstruction=true;
       localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({...JSON.parse(localStorage.getItem('arkengine:auto-stock:config:v1')),trade:false,predict:false}));
       localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'检查原工程'}));
+      // 固定旧快照前排除普通生产调岗，确保第一笔为工程，保留防守复岗授权。
+      localStorage.setItem('arkengine:auto-shelter:staff:v1','off');
       localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:true,upgrade:true,dig:true,scrapLimit:10000,partsLimit:100,scrapReserve:0,partsReserve:0}));
       const fixtureFetch=window.fetch;window.fetch=async(url,options)=>{
         const response=await fixtureFetch(url,options);

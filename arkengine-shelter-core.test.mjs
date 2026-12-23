@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
-import {campaignView,fullRosterAllocationView,worldFurnaceView,worldGrowthView,worldLifeView,worldAcademyView,syncWorldLevel} from './arkengine-shelter-campaign.fixture.mjs';
+import {campaignView,fullRosterAllocationView,worldFurnaceView,worldGrowthView,worldLevelStorageView,worldLifeView,worldExpansionView,worldAcademyView,syncWorldLevel} from './arkengine-shelter-campaign.fixture.mjs';
 
 const source=readFileSync(new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
 const table=source.match(/const shelterRooms = [\s\S]*?;/)[0];
@@ -13,8 +13,8 @@ const construction=vm.runInNewContext(`${table}\n${buildTable}\n${functions}\n${
   objectState:x=>x!==null&&typeof x==='object'&&!Array.isArray(x),
   shelterResources:{scrap:'废料',parts:'零件'}});
 const {world,project,model,future,industry,forecast,reserves,report,collectable,plan,render,proof,rewardProof,rewardConfirmed,periodCurrent,operations,explorers,exploreProof,exploreConfirmed,pendingWait,released,without,safe}=vm.runInNewContext(`${table}\n${buildTable}\n${functions}\n({project:shelterStoredProjection,model:shelterModel,future:shelterFutureCollection,
-  world:{works:shelterWorldWorks,projects:shelterWorldProjects,plan:shelterWorldPlan,text:shelterWorldPlanText,trial:shelterWorldTrial,
-    development:shelterWorldDevelopment,growthText:shelterWorldGrowthText,level:shelterLevelProgress,
+  world:{repair:shelterWorldRepair,works:shelterWorldWorks,projects:shelterWorldProjects,plan:shelterWorldPlan,text:shelterWorldPlanText,trial:shelterWorldTrial,
+    development:shelterWorldDevelopment,growthText:shelterWorldGrowthText,level:shelterLevelProgress,summary:shelterLifeSummary,
     confirmed:shelterLifeConfirmed,duties:shelterLifeDuties,life:shelterLifePlan,lifeReport:shelterLifeReport,outlook:shelterLifeOutlook,
     rows:shelterLayoutRows,move:shelterLayoutMove,search:shelterLayoutSearch,layout:shelterLayoutPlan,layoutText:shelterLayoutText,
     splits:shelterLayoutSplits,links:shelterLayoutLinks,order:shelterOrderReport,
@@ -305,6 +305,32 @@ test('大世界建设：升级按宽度停产，工人缩短工期，产速、�
   furnace.level=2;assert.equal(upgrade().cost.scrap,8400);assert.equal(upgrade().cost.parts,30);
   assert.ok(Math.abs(upgrade().hours-4.8)<1e-9);
   furnace.upgradeQueuedAt=now+1;assert.equal(upgrade(),undefined);
+});
+test('大世界巡检：工坊只读预览分别核对两次读档的时间、日期和避难所编号',()=>{
+  const at=Date.parse('2026-12-16T12:00:00+08:00'),midnight=Date.parse('2026-12-17T00:00:00+08:00');
+  const m={now:at,view:{vaultNo:77},state:{daily:{day:'2026-12-16'}}};
+  const data={serverTime:at},industry={at,vaultNo:77,day:m.state.daily.day,data};let local=at+60000;
+  const current=vm.runInNewContext(functions+'\nshelterIndustryCurrent',{
+    shelterVisitPeriod:{industry},Date:class extends Date{static now(){return local;}}});
+  assert.equal(current(m,at),data);assert.equal(current(m,undefined),null);
+  local++;assert.equal(current(m,at),null);local=at+10000;
+  assert.equal(current({...m,view:{vaultNo:78}},at),null);
+  assert.equal(current({...m,state:{daily:{day:'2026-12-17'}}},at),null);
+  assert.equal(current({...m,now:midnight-10000},at),null);
+  data.serverTime=midnight-10000;assert.equal(current(m,local),null);
+  data.serverTime=at;assert.equal(current(m,local),data);
+});
+test('大世界维修：执行费用与港口协同一致，受损房停运、空岗或所在层布局冲突时跳过',()=>{
+  const {state,furnace,current}=constructionScene();
+  furnace.damaged=true;furnace.level=2;
+  const port={...state.rooms[0],type:'drone_bay',id:310,floor:3,col:2,level:1};
+  state.rooms.push(port,{...port,type:'storage',id:311,col:3});
+  state.residents[3].roomId=port.id;
+  const quote=world.repair(current());
+  assert.deepEqual([quote.id,quote.cost.scrap,quote.cost.parts],[furnace.id,306,8]);
+  furnace.unpowered=true;assert.equal(world.repair(current()),null);furnace.unpowered=false;
+  furnace.col=3;assert.equal(world.repair(current()),null);furnace.col=4;
+  state.residents[4].roomId=null;state.residents[5].roomId=null;assert.equal(world.repair(current()),null);
 });
 test('大世界建设：维修减免乘算，空岗受损炉不抢修，未值班无人机港不给施工位和折扣',()=>{
   const {state,furnace,current,proposals}=constructionScene();
@@ -617,6 +643,102 @@ test('长期发展：七项各六格三级按84席调度，满席跳过，已在
   rooms[1].damaged=false;rooms[1].upgradeQueuedAt=now+1000;assert.equal(next(),undefined);
   delete rooms[1].upgradeQueuedAt;view.state.resources.water=10;assert.equal(next(),undefined);
 });
+test('大世界待命：最后一席先给只剩这一门可学的居民，另一人能接上第二门',()=>{
+  const view=worldLifeView(true),{state}=view,record={},config={...lifeConfig,training:true,optimize:true};
+  state.rooms.push({...state.rooms.at(-1),id:5002,col:3,trainStat:'int'});
+  syncWorldLevel(view);
+  state.resources.scrap=model(view).caps.scrap*.7;
+  state.residents[3].roomId=5001;
+  state.residents[7].roomId=5002;state.residents[7].stats.int=7;
+  for(const person of state.residents.slice(0,-2))person.locked=true;
+  state.residents.at(-2).stats.int=9;state.residents.at(-1).stats.end=3;
+  const next=()=>develop(view,config,record).choice;
+  const first=next();assert.deepEqual([first?.id,first?.from,first?.room],[200,null,5001]);
+  confirmLife(view,record,first);
+  const second=next();assert.deepEqual([second?.id,second?.from,second?.room],[199,null,5002]);
+  confirmLife(view,record,second);
+  assert.equal(state.residents.filter(person=>person.roomId===null).length,0);
+  for(const room of [5001,5002])assert.equal(state.residents.filter(person=>person.roomId===room).length,2);
+});
+test('大世界待命：没有匹配课程先补回收空岗，再抽在岗工人训练；不绕过优化开关和九成仓',()=>{
+  const view=worldLifeView(true),{state}=view,config={...lifeConfig,training:true,optimize:true};
+  state.resources.scrap=model(view).caps.scrap*.7;
+  for(const person of state.residents.slice(-2))person.stats.end=10;
+  const next=changes=>develop(view,{...config,...changes}).choice;
+  assert.equal(next({optimize:false})?.worldDuty?.type,'training');
+  const job=next();assert.equal(job?.from,null);
+  assert.equal(state.rooms.find(room=>room.id===job.room)?.type,'scrap');
+  state.resources.scrap=model(view).caps.scrap*.9;
+  assert.equal(next()?.worldDuty?.type,'training');
+});
+test('大世界待命：有可核对的上次课程进度只续训该项，不挤入生产岗',()=>{
+  const view=worldLifeView(true),resident=view.state.residents.at(-2),config={...lifeConfig,training:true,optimize:true};
+  for(const person of view.state.residents)if(person!==resident)person.locked=true;
+  Object.assign(resident,{trainingStat:'end',training:.4});
+  const next=()=>develop(view,config);
+  assert.equal(next().choice?.worldDuty?.stat,'end');
+  resident.trainingStat='int';assert.notEqual(next().choice?.id,resident.id);
+  resident.trainingStat='end';resident.locked=true;
+  assert.ok(next().standbyReasons['锁定'].includes(resident.id));
+  resident.locked=false;resident.hp=60;assert.notEqual(next().choice?.id,resident.id);
+  resident.hp=100;view.state.resources.food=0;assert.notEqual(next().choice?.id,resident.id);
+});
+test('大世界待命：已有休眠或受损回收站不再开工，有净盈余也不为待命居民扩建',()=>{
+  const view=worldLifeView(),state=view.state,config={...lifeConfig,optimize:true,build:true};
+  const stations=state.rooms.filter(room=>room.type==='scrap');
+  state.resources.scrap=model(view).caps.scrap*.45;
+  const plan=()=>{const snapshot=model(view);return world.life(snapshot,config,{},world.works(snapshot),'production');};
+  for(const station of stations)station.sleeping=true;
+  assert.ok(!plan().needScrap);assert.equal(plan().recycleHold?.reason,'休眠');
+  for(const station of stations){station.sleeping=false;station.damaged=true;}
+  assert.ok(!plan().needScrap);assert.equal(plan().recycleHold?.reason,'受损');
+  const generators=state.rooms.filter(room=>room.type==='power');
+  for(const [index,station] of stations.entries()){
+    station.damaged=false;
+    const empty=station.width*2-state.residents.filter(person=>person.roomId===station.id).length;
+    for(const person of state.residents.filter(person=>person.roomId===generators[index].id).slice(0,empty))person.roomId=station.id;
+    assert.equal(state.residents.filter(person=>person.roomId===station.id).length,station.width*2);
+  }
+  const snapshot=model(view),result=plan();
+  assert.ok(snapshot.production.power>snapshot.demand.power);
+  assert.ok(snapshot.production.scrap>4*snapshot.production.parts);
+  assert.equal(result.standby.available,2);
+  assert.equal(result.needScrap,false);
+});
+test('大世界待命：锁定、家庭、任务、伤员及保供不足不列为可入训人选',()=>{
+  const view=worldLifeView(true),{state}=view,config={...lifeConfig,training:true,optimize:true};
+  const next=record=>develop(view,config,record);
+  for(const record of [{familyReserved:[199]},{campaign:{assignmentHolds:[{id:199}]}},{campaign:{defenseManual:[199]}}]){
+    const result=next(record);assert.equal(result.choice?.id,200);
+    assert.deepEqual({...result.standby},{total:2,excluded:1,supplyHeld:0,available:1,trainable:1});
+  }
+  state.residents.at(-2).locked=true;state.residents.at(-1).hp=60;
+  assert.equal(next().standby.excluded,2);
+  state.residents.at(-1).hp=100;state.resources.water=1;
+  assert.deepEqual({...next().standby},{total:2,excluded:1,supplyHeld:1,available:0,trainable:0});
+});
+test('大世界待命：200人中12人待命，8人入训、2人回收，锁定和家庭预留留在原地',()=>{
+  const view=worldLifeView(true),{state}=view,config={...lifeConfig,training:true,optimize:true};
+  const recycling=new Set(state.rooms.filter(room=>room.type==='scrap').map(room=>room.id));
+  const waiting=[...state.residents.filter(person=>recycling.has(person.roomId)).slice(0,10),...state.residents.slice(-2)];
+  const record={familyReserved:[waiting[11].id]};
+  state.rooms.at(-1).width=4;syncWorldLevel(view);
+  state.resources.scrap=model(view).caps.scrap*.7;
+  for(const [index,person] of waiting.entries())Object.assign(person,{roomId:null,xp:0,hp:100,locked:index===10,
+    stats:{...waiting[11].stats,end:index===8||index===9?10:9}});
+  assert.equal(state.residents.length,200);
+  const assigned=new Set();
+  for(let step=0;step<10;step++){
+    const {standby,choice}=develop(view,config,record);
+    assert.equal(standby.total,12-step);assert.equal(standby.excluded,2);
+    assert.equal(standby.trainable,Math.max(0,8-step));
+    assert.equal(choice?.from,null);assert.ok(!assigned.has(choice.id));
+    assert.ok(step<8?choice.room===5001:recycling.has(choice.room));
+    assigned.add(choice.id);confirmLife(view,record,choice);
+  }
+  assert.deepEqual(state.residents.filter(person=>person.roomId===null).map(person=>person.id),[199,200]);
+  assert.equal(record.worldDuties.length,8);
+});
 test('长期发展：历史预备家庭只补原配偶的缺项，满属性后仍按原配对分轮入住',()=>{
   const view=worldAcademyView(),record={parentPreparation:{version:1,pairs:[{a:199,b:200,target:10,at:now-60000}]}};
   const student=view.state.residents.at(-2),other=view.state.residents[17];
@@ -628,6 +750,28 @@ test('长期发展：历史预备家庭只补原配偶的缺项，满属性后�
   assert.deepEqual([first.id,first.worldDuty.partner].sort(),[199,200]);
   confirmLife(view,record,first);assert.equal(next()?.id,first.worldDuty.partner);
   view.state.residents.find(person=>person.id===first.worldDuty.partner).locked=true;assert.notEqual(next()?.id,other.id);
+});
+test('大世界练级：净水有盈余但不足两成时可同类调岗，不减产、不抽走供给工去训练',()=>{
+  const view=worldLifeView(),{state}=view,policy={...lifeConfig,worldClaims:true,optimize:true,training:true};
+  const water=new Set(state.rooms.filter(room=>room.type==='water').map(room=>room.id));
+  const workers=state.residents.filter(person=>water.has(person.roomId));
+  for(const person of workers.slice(13))Object.assign(person,{roomId:null,locked:true});
+  const plan=changes=>{
+    const snapshot=model(view);
+    return world.life(snapshot,{...policy,...changes},{},world.works(snapshot,true),'production');
+  };
+  const before=model(view),life=plan();
+  assert.ok(before.production.water>200&&before.production.water<240);
+  assert.equal(life.available.length,0);assert.equal(life.train,undefined);
+  assert.match(life.level?.reason??'',/集中同类同级生产岗位.*多 18 经验/);
+  for(const change of [{optimize:false},{worldClaims:false}])assert.equal(plan(change).level,undefined);
+  state.resources.water=399;assert.equal(plan().level,undefined);state.resources.water=1500;
+  const destination=state.rooms.find(room=>room.id===life.level.room);
+  assert.equal(destination.type,'power');
+  confirmLife(view,{},life.level);
+  for(const [key,rate] of Object.entries(model(view).production))assert.ok(Math.abs(rate-before.production[key])<1e-8);
+  for(const person of workers.slice(10,13))person.roomId=null;
+  assert.ok(model(view).production.water<200);assert.equal(plan().level,undefined);
 });
 test('长期发展：200人食物时产在200至240之间，先补餐厅余量再恢复训练，不削减其他供给',()=>{
   const view=worldLifeView(true),config={...lifeConfig,training:true},record={};
@@ -778,6 +922,35 @@ test('大世界持续发展：仓库合并列、停产升级、建筑工人和�
   assert.equal(next.target,22);assert.equal(next.choice.kind,'dig');assert.equal(next.choice.points,3);
   assert.equal(develop(view,{...digging,budgetMode:'daily'}).choice,undefined);
   assert.equal(develop(view,{...digging,scrapReserve:30000}).choice,undefined);
+});
+test('冶炼炉不开工时按格记录首个原因，停机和在建不算运行',()=>{
+  const m=model(worldGrowthView()),base=m.state.rooms[0];
+  const extras=[{upgradeQueuedAt:now-1000,unpowered:true},{damaged:true},{sleeping:true},{unpowered:true},{},{builtAt:now+1000}];
+  m.state.rooms.push(...extras.map((fields,i)=>({...base,type:'smelter',id:9000+i,width:2,level:1,builtAt:now-1000,
+    upgradeAt:null,upgradeQueuedAt:null,incident:null,craft:null,damaged:false,unpowered:false,sleeping:false,...fields})));
+  const row=world.summary(m).facilities.smelter;
+  assert.deepEqual({...row.inactive},{queued:2,damaged:2,sleeping:2,unpowered:2,unstaffed:2});
+  assert.equal(row.building,2);
+  assert.equal(row.levels.reduce((sum,n)=>sum+n,0),row.operating+10);
+});
+test('排队升级逐笔预留，余位可开独立工程，费用异常和额度不足不放行',()=>{
+  const view=worldGrowthView(),room=view.state.rooms.find(r=>r.id===2004);
+  room.upgradeQueuedAt=now-600000;
+  const policy={worldPriority:'drone_bay',budgetMode:'daily',scrapLimit:1200};
+  const after=develop(view,policy);
+  assert.equal(after.queue.scrap,200);assert.equal(after.available.scrap,1000);
+  assert.equal(after.choice?.type,'drone_bay',world.growthText(after));
+  assert.equal(develop(view,{...policy,scrapLimit:1199}).choice,undefined);
+  const allow=limit=>construction.allow(after.choice,model(view),{...growthConfig,...policy,scrapLimit:limit},{},null,now);
+  assert.equal(allow(1200),'');
+  assert.match(allow(1199),/排队/);
+  room.upgradeAt=now+5000;
+  assert.match(allow(1200),/排队/);
+  assert.match(develop(view).reason,/排队/);
+  room.upgradeAt=null;room.upgradeQueuedAt=now+1;
+  assert.match(develop(view).reason,/排队/);
+  room.upgradeQueuedAt=now-600000;room.level=3;
+  assert.match(develop(syncWorldLevel(view)).reason,/排队/);
 });
 test('大世界持续发展：等待排队和满施工位，不重复造港，完工后单人补岗才增加施工位',()=>{
   const view=worldGrowthView(),{state}=view,port={...state.rooms[0],id:4000,type:'drone_bay',floor:25,col:6,width:1,level:1,builtAt:now+600000};
@@ -1009,11 +1182,172 @@ test('大世界持续发展：首日有硬缺口才给在产炉再补一人，�
   state.residents[39].away=null;
   assert.equal(develop(view,{build:false,upgrade:false,dig:false}).choice.id,200);
 });
-test('大世界持续发展：下层成本超过废料仓容先扩仓，不为刷分重复造仓或突破零件留底',()=>{
+for(const [type,resource,cost] of [['fusion_reactor','power',1320],['hydroponics','food',900]]){
+  test(`大世界扩建：${type} 满岗且普通房一格补不齐才扩建，按已有格数报价`,()=>{
+    const view=worldExpansionView(type),{state}=view,config={...lifeConfig,build:true,upgrade:true};
+    const next=changes=>develop(syncWorldLevel(view),{...config,...changes},{},null).choice;
+    const before=model(view),original=structuredClone(view);
+    assert.ok(before.production[resource]>=before.demand[resource]&&before.production[resource]<before.demand[resource]*1.2);
+    const choice=next();
+    assert.deepEqual([choice?.kind,choice?.type,choice?.cost.scrap,choice?.floor],['build',type,cost,25]);
+    assert.deepEqual(view,original);
+    for(const change of [{worldLife:false},{worldStaff:false},{build:false},{worldGrowth:false},{budgetMode:'daily',scrapLimit:cost-1}])
+      assert.notEqual(next(change)?.type,type);
+    const unit=state.rooms.find(room=>room.id===6001);
+    for(const flag of ['damaged','sleeping','unpowered']){
+      unit[flag]=true;assert.notEqual(next()?.type,type);delete unit[flag];
+    }
+    unit.builtAt=now+600000;assert.notEqual(next()?.type,type);unit.builtAt=now;
+    const worker=state.residents.find(person=>person.roomId===unit.id);
+    worker.roomId=null;
+    const fill=next();assert.equal(fill?.kind,'assign');assert.equal(fill.room,unit.id);
+    worker.roomId=unit.id;
+    for(const person of state.residents)person.locked=true;
+    assert.notEqual(next()?.type,type);
+  });
+}
+test('大世界扩建：原岗有人外出不算满班，施工中为新设施留唯一人手，有替补或取消授权则释放',()=>{
+  const view=worldExpansionView(),{state}=view;
+  const step=changes=>develop(syncWorldLevel(view),{...lifeConfig,build:true,...changes},{},null);
+  const worker=state.residents.find(person=>person.roomId===6001);
+  worker.away={};assert.notEqual(step().choice?.type,'fusion_reactor');worker.away=null;
+  assert.equal(step().choice?.type,'fusion_reactor');
+  state.rooms.push({...state.rooms[0],id:6003,type:'fusion_reactor',level:1,width:1,floor:25,col:6,builtAt:now+600000});
+  for(const person of state.residents)person.locked=person.id!==199;
+  assert.deepEqual(Array.from(step().keepHome),[199]);
+  for(const change of [{worldLife:false},{worldStaff:false},{build:false}])assert.equal(step(change).keepHome,undefined);
+  state.residents.at(-1).locked=false;assert.equal(step().keepHome,undefined);
+});
+test('大世界扩建：核聚变须有科技和散热空间，普通发电够用则选择低价项目，达标即停',()=>{
+  const view=worldExpansionView(),{state}=view,config={...lifeConfig,build:true};
+  const next=()=>develop(syncWorldLevel(view),config,{},null).choice;
+  view.env.unlockedTechs=[];assert.equal(next()?.type,'power');view.env.unlockedTechs=['tech_fusion_core'];
+  const store=state.rooms.find(room=>room.id===2004),tower=state.rooms.find(room=>room.id===6002);
+  store.width=3;tower.width=5;assert.equal(next()?.type,'power');store.width=1;tower.width=1;
+  const staff=state.residents.filter(person=>person.roomId===1);
+  for(const person of staff)person.stats.str=10;
+  assert.equal(next()?.type,'power');
+  for(const person of staff)Object.assign(person,{xp:7203,hp:443});
+  assert.ok(!['fusion_reactor','power'].includes(next()?.type));
+});
+test('大世界扩建：冶炼炉只为真实首日缺口扩产，空岗、受损或已够用不再建',()=>{
+  const view=worldLifeView(),{state}=view,furnace=state.rooms.find(room=>room.id===2001);
+  view.env.unlockedTechs=[];furnace.width=1;
+  for(const person of state.residents.slice(0,2)){
+    person.stats.str=0;Object.assign(person,{outfitId:null,xp:0,hp:100,happiness:100});
+  }
+  state.rooms.push({...furnace,id:6001,type:'freight_hub',floor:27,col:2},{...furnace,id:6002,type:'air_scrubber',floor:27,col:3});
+  state.residents.at(-2).roomId=6002;
+  const next=changes=>develop(syncWorldLevel(view),{...lifeConfig,build:true,steelTarget:10,...changes},{},null).choice;
+  const choice=next();assert.equal(choice?.type,'smelter');assert.equal(choice.cost.scrap,840);
+  assert.notEqual(next({steelTarget:0})?.type,'smelter');
+  furnace.damaged=true;assert.notEqual(next()?.type,'smelter');furnace.damaged=false;
+  state.residents[1].roomId=null;assert.equal(next()?.room,furnace.id);state.residents[1].roomId=furnace.id;
+  state.resources.parts=120;assert.notEqual(next()?.type,'smelter');
+});
+test('大世界扩建：只在阵列容量不足一天时追加，已有阵列可升级则先升',()=>{
+  const view=worldAcademyView(),{state}=view;
+  state.resources.parts=0;
+  for(const room of state.rooms.filter(room=>room.type==='power'))room.level=1;
+  state.rooms[0].type='water';state.rooms[4].type='water';
+  for(const person of state.residents){person.stats.str=10;person.locked=true;}
+  const bank={...state.rooms[0],id:8001,type:'battery_bank',floor:27,col:2,width:1,level:1};
+  state.rooms.push(bank,{...bank,id:8002,type:'freight_hub',col:3});
+  state.rooms.find(room=>room.id===2004).level=3;
+  const next=changes=>develop(syncWorldLevel(view),{...lifeConfig,build:true,...changes},{},null).choice;
+  const choice=next();assert.equal(choice?.type,'battery_bank');assert.equal(choice.cost.scrap,600);
+  assert.equal(next({upgrade:true})?.id,bank.id);
+  bank.upgradeAt=now+3600000;assert.notEqual(next()?.type,'battery_bank');bank.upgradeAt=null;
+  for(const room of state.rooms.filter(room=>room.type==='power'))room.level=3;
+  assert.notEqual(next()?.type,'battery_bank');
+});
+test('大世界扩建：同层已有冷却仍过热才加塔，现有塔可升级先升级',()=>{
+  const view=worldLifeView(),{state}=view,furnace=state.rooms.find(room=>room.id===2001);
+  furnace.level=3;furnace.width=3;
+  const tower={...furnace,id:6001,type:'cooling_tower',width:1,level:1,col:5};
+  state.rooms.push(tower,{...tower,id:6002,type:'storage',col:6});
+  state.residents.at(-2).roomId=tower.id;
+  const next=changes=>develop(syncWorldLevel(view),{...lifeConfig,build:true,...changes},{},null).choice;
+  const choice=next();assert.deepEqual([choice?.type,choice?.floor,choice?.col,choice?.cost.scrap],['cooling_tower',26,7,780]);
+  assert.equal(next({upgrade:true})?.id,tower.id);
+  furnace.level=1;assert.notEqual(next()?.type,'cooling_tower');
+});
+test('大世界追级：下挖期间不缺仓容也可建仓，停追、达到目标、缺额度或关闭授权时不建',()=>{
+  const view=worldLevelStorageView(),policy={worldStaff:false,steelTarget:0};
+  const next=(changes={},target='auto')=>develop(view,{...policy,...changes},{},target).choice;
+  const industrial=world.plan(model(view),{...growthConfig,...policy});
+  assert.equal(industrial.storage.pick,undefined);
+  assert.equal(industrial.storage.choices.find(row=>row.kind==='build').thirdGain,0);
+  const step=next();
+  assert.equal(step?.type,'storage');
+  assert.deepEqual([step.kind,step.floor,step.col,step.cost.scrap,step.points],['build',25,6,112,1]);
+  assert.equal(next({},view.progress.level+1)?.type,'storage');
+  for(const target of [null,view.progress.level])assert.equal(next({},target),undefined);
+  for(const change of [{worldGrowth:false},{build:false},{budgetMode:'daily',scrapLimit:111},
+    {scrapReserve:view.state.resources.scrap-111}])assert.equal(next(change),undefined);
+  view.state.digging=null;assert.equal(next()?.type,'storage');
+  assert.equal(next({build:false})?.kind,'dig');
+});
+test('大世界追级：仓库排队满一分钟并预留费用后，独立楼层仍能建仓',()=>{
+  const view=worldLevelStorageView(),store=view.state.rooms.find(room=>room.id===4001);
+  store.level=2;
+  const policy={worldStaff:false,steelTarget:0,budgetMode:'daily',scrapLimit:592,partsLimit:15};
+  const next=changes=>develop(syncWorldLevel(view),{...policy,...changes});
+  store.upgradeQueuedAt=now-59999;
+  assert.equal(next().choice,undefined);
+  store.upgradeQueuedAt=now-60000;
+  const plan=next(),step=plan.choice;
+  assert.deepEqual([plan.queue.scrap,plan.queue.parts,plan.available.scrap,plan.available.parts],[480,15,112,0]);
+  assert.deepEqual([step?.kind,step?.type,step?.floor,step?.col],['build','storage',25,6]);
+  assert.notEqual(step.floor,store.floor);
+  assert.equal(next({scrapLimit:591}).choice,undefined);
+  assert.equal(next({build:false}).choice,undefined);
+});
+test('大世界追级：建仓和异层升级可与下挖并行，避免在建格、同层冲突和重复预支',()=>{
+  const view=worldLevelStorageView(),{state}=view,policy={worldStaff:false,steelTarget:0};
+  const next=()=>develop(syncWorldLevel(view),policy);
+  const store=state.rooms.find(room=>room.id===4001);store.level=2;
+  const pending={...store,id:4002,floor:25,col:6,level:1,builtAt:now+600000};
+  state.rooms.push(pending);
+  const upgrade=next().choice;
+  assert.equal(upgrade?.kind,'upgrade');assert.equal(upgrade.id,store.id);
+  assert.equal(upgrade.cost.parts,15);
+  store.upgradeAt=now+10800000;assert.equal(next().choice,undefined);
+  pending.builtAt=now;
+  const step=next().choice;
+  assert.deepEqual([step?.kind,step?.type,step?.floor,step?.col],['build','storage',25,7]);
+  state.rooms.push({...pending,id:4003,col:7,builtAt:now+600000});
+  assert.equal(next().choice,undefined);
+  store.upgradeQueuedAt=now;assert.match(next().reason,/排队/);
+});
+test('大世界追级：在途分数足够就不再建仓，保留工业扩仓和资金保护',()=>{
+  const view=worldLevelStorageView(),policy={worldStaff:false,steelTarget:0};
+  view.state.rooms.find(room=>room.id===4000).level=1;
+  view.state.rooms.find(room=>room.id===4001).level=1;
+  const result=develop(syncWorldLevel(view),policy);
+  assert.ok(result.progress.committed>=result.progress.next);
+  assert.equal(result.choice,undefined);assert.match(result.reason,/在途/);
+});
+test('大世界追级：只剩冶炼炉相邻位置时不为等级分挤掉散热位',()=>{
+  const view=worldLevelStorageView(),{rooms}=view.state,policy={worldStaff:false,steelTarget:0,upgrade:false};
+  rooms.find(room=>room.id===2004).width=3;
+  rooms.find(room=>room.id===4001).width=5;
+  const snapshot=model(syncWorldLevel(view));
+  assert.deepEqual(Array.from(world.works(snapshot).sites,site=>site.previous?.type),['smelter']);
+  const result=develop(view,policy);
+  assert.ok(result.progress.committed<result.progress.next);
+  assert.equal(result.choice,undefined);
+  rooms.find(room=>room.id===4001).width=4;
+  assert.equal(develop(syncWorldLevel(view),policy).choice?.floor,27);
+});
+test('大世界持续发展：下层成本超过废料仓容先扩仓，不突破建造日额或零件留底',()=>{
   const view=worldGrowthView(),{state}=view,policy={worldStaff:false,upgrade:false,steelTarget:0};
   state.rooms=state.rooms.filter(room=>room.type!=='smelter');
   for(const person of state.residents.slice(0,2))person.roomId=null;
-  assert.equal(develop(syncWorldLevel(view),{...policy,dig:false,budgetMode:'daily',scrapLimit:100}).choice,undefined);
+  const daily={...policy,dig:false,budgetMode:'daily',scrapLimit:100};
+  assert.equal(develop(syncWorldLevel(view),daily,{},null).choice,undefined);
+  assert.equal(develop(view,{...daily,spent:{scrap:5}}).choice,undefined);
+  assert.equal(develop(view,{...daily,spent:{scrap:4}}).choice?.cost.scrap,96);
   const store=state.rooms.find(room=>room.id===2004);store.level=2;
   const upgrade={...policy,build:false,upgrade:true,dig:false};syncWorldLevel(view);
   assert.equal(develop(view,{...upgrade,partsReserve:12}).choice,undefined);
@@ -1869,6 +2203,18 @@ test('发展规划零件：空房无产出、外出占位不当空岗，补料�
   p=plan(model(view));assert.match(render(p),/另外消耗 90 废料/);assert.match(render(p),/废料不足.*89/);
   assert.match(render(p),/持续供料和收取/);
 });
+test('发展规划医疗：开启生产或训练不隐藏缺针建议，也不把手动建议变成自动工程',()=>{
+  const {state:s,view}=developmentScene();s.residents[0].hp=25;s.resources.scrap=1500;
+  const campaign={enabled:true,projects:[],reserved:[],constructionPolicy:{build:true,budgetMode:'stock'}};
+  const manual=plan(model(view),14,campaign);
+  assert.equal(manual.medicalAdvice.type,'medbay');assert.match(render(manual),/手动医疗建议.*医务室/);
+  assert.equal(manual.candidates.some(c=>c.type==='medbay'),false);
+  assert.equal(manual.constructionBasis.requestedProduction.includes('medbay'),false);
+  assert.notEqual(manual.next.project?.type,'medbay');
+  const active=plan(model(view),14,{...campaign,medical:true});
+  assert.equal(active.medicalAdvice,undefined);assert.doesNotMatch(render(active),/手动医疗建议/);
+});
+
 test('发展规划医疗：只有已知在家伤员且无针时准备医务室，列出建造前提且不改状态',()=>{
   const {state:s,view}=developmentScene();s.residents[0].hp=25;view.progress.level=2;
   const before=JSON.stringify(view),p=plan(model(view)),medical=p.candidates.find(c=>c.type==='medbay');
@@ -2326,7 +2672,28 @@ test('探险留仓：每队分开向上取整，六队累计，领取后只释�
   assert.equal(next.ready.length,0);
   assert.deepEqual({...next.reserve},{scrap:255,parts:15,stimpak:5,items:5});
 });
-test('探险留仓：未召回、倒下、委托、深渊和不能核实的背包不占普通探险预留',()=>{
+test('探险留仓：未召回的普通队只预留携针和背包针，召回时不重复扣减',()=>{
+  const {view,state}=explorerScene(),trip=state.explorers[0];
+  Object.assign(trip,{abyss:false,returnAt:null,recalledAt:null});
+  const before=explorers(model(view));
+  assert.deepEqual({...before.reserve},{scrap:0,parts:0,stimpak:3,items:0});
+  assert.equal(before.ready.length,0);
+  Object.assign(trip,{recalledAt:now-1000,returnAt:now+600000});
+  assert.deepEqual({...explorers(model(view)).reserve},{scrap:51,parts:3,stimpak:3,items:1});
+  Object.assign(trip,{recalledAt:null,returnAt:null,startedAt:now+1});
+  assert.equal(explorers(model(view)).reserve.stimpak,0);
+});
+test('探险留仓：治疗针浮点尾差不多算一支，真实超额仍然拦截',()=>{
+  const {view,state}=explorerScene(),snapshot=model(view);snapshot.caps.stimpak=548;
+  for(const [stock,missing] of [[545.0000000000002,0],[545.00001,1],[548.0000000000002,3]]){
+    state.resources.stimpak=stock;
+    const shortages=[];
+    assert.equal(world.rewardCapacity(snapshot)({stimpak:3},0,shortages),missing===0);
+    assert.deepEqual(shortages,missing?[`治疗针 ${missing}`]:[]);
+    assert.equal(world.rewardCapacity(snapshot)({stimpak:0}),stock<=548+1e-9);
+  }
+});
+test('探险留仓：召回时间矛盾、倒下、委托、深渊和不能核实的背包不占普通探险预留',()=>{
   for(const change of [{returnAt:null},{recalledAt:null},{recalledAt:now+1},{recalledAt:now-3600001},
     {abyss:true},{commission:true},{loot:null},{residentId:99},{stimpaks:99}]){
     const {view,state}=explorerScene();

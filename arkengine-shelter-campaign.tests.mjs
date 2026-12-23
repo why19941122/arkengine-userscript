@@ -4554,8 +4554,21 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       assert.ok(!await evaluate(`sm.calls.some(a=>a.type==='dig'||a.type==='claim_objective')`));
     }
   });
+  // 只测互助时显式关掉独立的自动补岗，保留总动作数断言。默认组合另测每个动作和目标。
+  const helpOnly=extra=>scene({help:true},`localStorage.setItem('arkengine:auto-shelter:staff:v1','off');${extra}`);
+  await t.test('每日互助浏览器：默认先补岗再互助，刷新后两种动作都不重复',async()=>{
+    await setupShelter(scene({help:true},`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors.slice(0,1))};`));
+    for(let i=0;i<2;i++){
+      if(i)await reloadCampaign();
+      await settle('default staff and help');
+      assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.residentId??null,c.roomId??null,c.target??null])'),
+        [['assign',5,4,null],['help',null,null,1]]);
+      assert.equal(await evaluate(`${state}.social.entries.filter(e=>e.rewarded).length`),1);
+      assert.equal(await evaluate('sm.view.state.resources.scrap'),113);
+    }
+  });
   await t.test('每日互助浏览器：跳过受助上限，按成功回执领五次，刷新不重复且没有点赞',async()=>{
-    await setupShelter(scene({help:true},`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors)};sm.neighbors[0].helpBlocked='对方今天受助已达上限';sm.neighbors[1].reason='target_limit';`));
+    await setupShelter(helpOnly(`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors)};sm.neighbors[0].helpBlocked='对方今天受助已达上限';sm.neighbors[1].reason='target_limit';`));
     await drive(`(${state}?.social?.entries.filter(e=>e.rewarded).length||0)===5`,'five rewarded neighbors',180);await settle('social done');
     assert.equal(await evaluate('sm.calls.filter(a=>a.type===\'help\').length'),6);
     assert.ok(!await evaluate('sm.calls.some(a=>a.target===1)'));assert.equal(await evaluate('sm.view.state.resources.scrap'),165);
@@ -4603,7 +4616,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate(`${state}.social.entries.some(e=>e.target===1)`),false);
   });
   await t.test('每日互助浏览器：自己奖励用尽即停，次日重新核对',async()=>{
-    await setupShelter(scene({help:true},`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors)};sm.neighbors[0].reason='self_limit';`));
+    await setupShelter(helpOnly(`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors)};sm.neighbors[0].reason='self_limit';`));
     await settle('self quota stops');assert.equal(await evaluate('sm.calls.length'),1);assert.equal(await evaluate(`${state}.social.stopped`),true);
     await reloadCampaign();await settle('self quota explanation survives reload');
     assert.equal(await evaluate('sm.calls.length'),1);
@@ -4624,7 +4637,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   };
   await t.test('每日互助浏览器：未知结果跨刷新保留且不补发，错误目标发送前拦截',async()=>{
     for(const extra of ['sm.helpUnknown=true;','sm.helpWrongTarget=999;']){
-      await setupShelter(scene({help:true},`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors.slice(0,1))};${extra}`));
+      await setupShelter(helpOnly(`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors.slice(0,1))};${extra}`));
       await drive(`Boolean(${state}?.social?.pending)`,'social pending saved');
       const before=await evaluate(`${state}.social.pending`);await settle('unknown social yields');
       const count=await evaluate('sm.calls.length');
@@ -4640,11 +4653,11 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     }
   });
   await t.test('每日互助浏览器：手动弹窗及关闭开关不接管，满仓不消费奖励',async()=>{
-    await setupShelter(scene({help:true},`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors)};`));
+    await setupShelter(helpOnly(`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors)};`));
     await drive(`!!document.querySelector('[data-social-dialog]')`,'neighbor before disable');
     await evaluate(`const cfg=JSON.parse(localStorage.getItem('${key}'));cfg.help=false;localStorage.setItem('${key}',JSON.stringify(cfg));`);
     await settle('help disabled before post');assert.deepEqual(await evaluate('sm.calls'),[]);
-    await setupShelter(scene({help:true},`s.resources.scrap=6360;sm.neighbors=${JSON.stringify(neighbors)};`));
+    await setupShelter(helpOnly(`s.resources.scrap=6360;sm.neighbors=${JSON.stringify(neighbors)};`));
     await settle('full storage preserves social reward');assert.deepEqual(await evaluate('sm.calls'),[]);
   });
   await t.test('每日互助浏览器：原对象已帮助只读解除未知，不假报奖励也不重发原对象',async()=>{
@@ -4657,18 +4670,18 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.match(await evaluate(`${state}.social.entries.find(e=>e.target===1).reason`),/原奖励未知/);
   });
   await t.test('每日互助浏览器：回执记账失败后刷新不重发，手动接手原窗口即停止自动点击',async()=>{
-    await setupShelter(scene({help:true},`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors)};
+    await setupShelter(helpOnly(`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors)};
       const original=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k==='arkengine:auto-shelter:schedule:v1'&&JSON.parse(v)?.social?.entries?.some(e=>e.rewarded))throw Error('fixture ledger failure');return original.call(this,k,v);};`));
     await drive(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')==='false'`,'social receipt storage failure');
     assert.equal(await evaluate('sm.calls.length'),1);assert.ok(await evaluate(`${state}.social.pending`));
-    await setupShelter(scene({help:true},`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors)};`));
+    await setupShelter(helpOnly(`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors)};`));
     await drive(`!!document.querySelector('[data-social-dialog]')`,'social manual takeover');
     await evaluate(`document.querySelector('[data-social-dialog] button').focus();`);await trustedStaffKey();
     await pulse(10000);assert.deepEqual(await evaluate('sm.calls'),[]);
     assert.ok(await evaluate(`!!document.querySelector('[data-social-dialog]')`));
   });
   await t.test('每日互助浏览器：原生指纹准备迟到，暂停后不发送；明确未发送的记录刷新可释放',async()=>{
-    await setupShelter(scene({help:true},`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors)};sm.delayHelpSend=true;`));
+    await setupShelter(helpOnly(`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors)};sm.delayHelpSend=true;`));
     await drive(`typeof sm.releaseHelpSend==='function'`,'native help preparation delayed');
     await evaluate(`const cfg=JSON.parse(localStorage.getItem('${key}'));cfg.help=false;localStorage.setItem('${key}',JSON.stringify(cfg));`);
     await pulse(16000);await evaluate('sm.releaseHelpSend();');await pulse(1000);
@@ -4683,7 +4696,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
   await t.test('整合互助浏览器：资格读取失败与旧版不完整记录都可在后续访问恢复',async()=>{
     for(const legacy of [false,true]){
-      await setupShelter(scene({help:true},`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors.slice(0,1))};
+      await setupShelter(helpOnly(`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors.slice(0,1))};
         sm.failVisit=${!legacy};const originalVisit=window.fetch;
         window.fetch=(url,options)=>String(url).startsWith('/api/shelter/social/visit')&&sm.failVisit?
           Promise.resolve(new Response('{}',{status:503})):originalVisit(url,options);
@@ -4701,7 +4714,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     }
   });
   await t.test('整合互助浏览器：旧准备未结束不创建替代操作，迟到后不发送，后续访问可恢复',async()=>{
-    await setupShelter(scene({help:true},`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors.slice(0,1))};sm.delayHelpSend=true;`));
+    await setupShelter(helpOnly(`s.resources.scrap=100;sm.neighbors=${JSON.stringify(neighbors.slice(0,1))};sm.delayHelpSend=true;`));
     await drive(`typeof sm.releaseHelpSend==='function'`,'old help prepare');
     const original=await evaluate(`${state}.social.pending.id`);
     await pulse(16000);await settle('expired unsent help exits');
@@ -5476,6 +5489,35 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       if(label==='预算不足')assert.match(await evaluate(`${panel}.getElementById('shelter-world').textContent`),/预留 2880 废料、50 零件/);
     });
   }
+  for(const duplicate of [false,true])await t.test(`三星商队：延迟卡片${duplicate?'重复按钮不交易':'加载后只交一次'}`,async()=>{
+    await setupShelter(scene(supplies,supplyScene+`const original=renderShelter;window.renderShelter=()=>{
+      original();if(sm.tab!=='商队')return;
+      const root=[...document.querySelectorAll('section')].find(node=>node.querySelector('h2')?.textContent==='今日商队');
+      const heading=document.createElement('h3');heading.textContent='今日商队';root.firstChild.replaceWith(heading);
+      for(const field of root.querySelectorAll('input'))field.name='reward';
+      const row=root.querySelector('li:last-child'),card=document.createElement('div');card.append(...row.childNodes);row.replaceWith(card);
+      if(${duplicate})card.append(card.querySelector('button').cloneNode(true));
+      sm.cardAt??=clock;card.hidden=clock-sm.cardAt<2500;
+      if(card.hidden)window.revealCard=()=>{card.hidden=false;};
+    };`));
+    await drive(`typeof revealCard==='function'`,'waiting for the caravan offer');await pulse(2800);await evaluate('revealCard()');
+    await settle('caravan card settled');
+    assert.deepEqual(await evaluate('sm.calls.map(row=>[row.type,row.slot,row.rewardMode])'),duplicate?[]:[['caravan',7,'supplies']]);
+  });
+  await t.test('阻塞接续：三星商队报价暂时失败，一分钟后核对新报价才交付一次',async()=>{
+    await setupShelter(scene(supplies,supplyScene+`const originalFetch=window.fetch;sm.quoteReads=0;
+      window.fetch=(url,options)=>{
+        if(url==='/api/shelter/caravan'&&options?.method!=='POST'&&++sm.quoteReads===1)return Promise.resolve(new Response('{}',{status:503}));
+        return originalFetch(url,options);};`));
+    await settle('temporary caravan quote failure');
+    assert.deepEqual(await evaluate('sm.calls'),[]);assert.equal(await evaluate('sm.quoteReads'),1);
+    const check=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(event=>event.type==='shelter-check').at(-1)?.data`);
+    assert.equal(check.visit.waitMs,60000);assert.equal(check.visit.nextKind,'caravan');
+    await evaluate(`clock=${state}.nextAt+1;sm.view.state.lastSettledAt=clock;renderExp()`);await pulse();
+    await drive(`sm.calls.length>0&&location.pathname==='/activities/expedition'&&${state}.nextAt>clock`,'fresh caravan quote');
+    assert.deepEqual(await evaluate('sm.calls.map(row=>[row.type,row.slot,row.rewardMode])'),[['caravan',7,'supplies']]);
+    assert.equal(await evaluate(`${state}.caravan.pending`),null);
+  });
   await t.test('三星商队：未知原单跨日不重放',async()=>{
     await setupShelter(scene(supplies,supplyScene+'sm.caravanUnknown=true;'));await settle('three-star unknown');
     const before=await evaluate(`${state}.caravan.pending`);assert.equal(before.slot,7);assert.ok(before.key);
@@ -5655,7 +5697,8 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   await t.test('汽水额度浏览器：网页零额度只挡汽水新派，周任务仍能运行',async()=>{
     await setupShelter(scene({explore:true,quests:true,sodaEfficiency:true},`sm.view.drops.perUserDaily=0;`));
     await settle('weekly work continues with zero soda quota');
-    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['quest_start']);assert.match(await evaluate(`${state}.campaignNote`),/每日汽水上限为0/);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.team??[c.residentId,c.roomId]])'),[['assign',[5,4]],['quest_start',[4,6]]]);
+    assert.match(await evaluate(`${state}.campaignNote`),/每日汽水上限为0/);
   });
   await t.test('汽水额度浏览器：原领取请求键保存失败不发送，原待确认记录保留',async()=>{
     await setupShelter(scene({explore:true,sodaEfficiency:true},`${sodaReturn}sm.sodaAmount=1;
@@ -5786,8 +5829,9 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
   await t.test('综合调度浏览器：普通探险先出发，周任务另选队并记次数',async()=>{
     await setupShelter(scene({explore:true,quests:true}));await settle('combined missions');
-    const calls=await evaluate('sm.calls');assert.deepEqual(calls.map(a=>a.type),['explore_start','quest_start']);
-    assert.ok(!calls[1].team.includes(calls[0].residentId));assert.equal(await evaluate(`${state}.campaign.attempts.length`),1);assert.equal(await evaluate(pending),null);
+    const calls=await evaluate('sm.calls');assert.deepEqual(calls.map(a=>a.type),['assign','explore_start','quest_start']);
+    assert.deepEqual([calls[0].residentId,calls[0].roomId,calls[1].residentId,calls[2].team],[6,4,5,[4,6]]);
+    assert.ok(!calls[2].team.includes(calls[1].residentId));assert.equal(await evaluate(`${state}.campaign.attempts.length`),1);assert.equal(await evaluate(pending),null);
   });
   const fourExplorerScene=extra=>scene({explore:true},`Object.assign(sm.view,${JSON.stringify(fourExplorerView())});
     sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;sm.ui20261109=true;sm.simulateResources=true;${extra||''}`);
@@ -5932,8 +5976,9 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   await t.test('出征武器交接浏览器：已占用武器帮助周任务达标，确认后仅原队出征',async()=>{
     await setupShelter(scene({quests:true,combatGear:true,chance:82},`s.items=[{id:102,slot:'weapon',name:'值班武器',damage:[10,15]}];s.residents[0].weaponId=102;`));
     await settle('borrow weapon then quest');const calls=await evaluate('sm.calls');
-    assert.deepEqual(calls.map(a=>a.type),['equip','quest_start']);assert.equal(calls[0].itemId,102);
-    assert.ok(calls[1].team.includes(calls[0].residentId));assert.equal(await evaluate(pending),null);
+    assert.deepEqual(calls.map(a=>a.type),['assign','equip','quest_start']);
+    assert.deepEqual([calls[0].residentId,calls[0].roomId,calls[1].itemId,calls[1].residentId,calls[2].team],[5,4,102,4,[4,5,6]]);
+    assert.ok(calls[2].team.includes(calls[1].residentId));assert.equal(await evaluate(pending),null);
   });
   await t.test('出征武器交接浏览器：保住留守主力枪，选择安全的次强枪出征',async()=>{
     await setupShelter(scene({explore:true,combatGear:true,defense:true},`
@@ -6170,10 +6215,12 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await setupShelter(scene({quests:true}));await drive(done,'weekly starts');
     await evaluate(`const q=sm.view.state.quests[0];q.status='failed';q.returnAt=clock-1;`);
     await pulse(await evaluate(`${state}.nextAt-clock+1000`));await drive(done,'failed weekly claimed');
-    assert.deepEqual(await evaluate('sm.calls.map(a=>a.type)'),['quest_start','quest_claim'],JSON.stringify(await diagnose()));assert.equal(await evaluate('sm.view.state.quests.length'),0);
+    const actions=await evaluate('sm.calls.map(a=>[a.type,a.team??a.runId??[a.residentId,a.roomId]])');
+    assert.deepEqual(actions.map(a=>a[0]),['assign','quest_start','quest_claim','assign']);
+    assert.deepEqual(actions[0][1],[5,4]);assert.deepEqual(actions[1][1],[4,6]);assert.equal(await evaluate('sm.view.state.quests.length'),0);
     await pulse(1000);await evaluate(`history.replaceState({},'','/shelter'+sm.fixtureSearch);renderShelter();`);
     await reloadShelter();await pulse(await evaluate(`Math.max(1000,${state}.nextAt-clock+1000)`));await drive(done,'weekly attempt survives reload');
-    assert.equal(await evaluate('sm.calls.length'),2);
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.team??a.runId??[a.residentId,a.roomId]])'),actions);
   });
   for(const mode of ['一致','占用冲突','响应未知'])await t.test('小队领取回执：只用原回执确认释放与记账 '+mode,async()=>{
     await setupShelter(scene({quests:true},`sm.ui20261109=true;sm.modernQuestReturn=true;s.residents[5].away={kind:'quest'};
@@ -6251,12 +6298,15 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await setupShelter(scene({quests:true},`sm.ui20261109=true;sm.modernQuestReturn=true;s.residents[5].away={kind:'quest'};
       s.quests=[{id:91,questId:'w1',team:[6],status:'returning',returnAt:clock-1,snapshot:structuredClone(sm.view.env.quests[0])}];`));
     await drive(`/随机等待.*领取归来废土小队/.test(${panel}.getElementById('status').textContent)`,'squad claim queued');
-    await evaluate(`{const s=sm.view.state;${change==='机器人收仓'?`s.handies=[{floor:1}];s.rooms.find(r=>r.id===4).stored=63;s.lastSettledAt=clock-600000;s.resources.scrap=6360-30;`:
+    await evaluate(`{const s=sm.view.state;${change==='机器人收仓'?`sm.simulateResources=true;s.handies=[{floor:1}];s.rooms.find(r=>r.id===4).stored=63;s.lastSettledAt=clock-600000;s.resources.scrap=6360-30;`:
       change==='队员变动'?`s.residents[5].away=null;`:`s.quests[0].status='active';`}}`);
     await settle('recheck queued squad claim');
     assert.deepEqual(await evaluate(`sm.calls.filter(call=>call.type==='quest_claim')`),[]);
     assert.equal(await evaluate('sm.view.state.quests[0].id'),91);assert.equal(await evaluate(pending),null);
-    if(change==='机器人收仓')assert.match(await evaluate(`${panel}.getElementById('shelter-operations').textContent`),/归来小队奖励可能溢出/);
+    if(change==='机器人收仓'){
+      assert.equal(await evaluate('sm.view.state.resources.scrap'),6360);
+      assert.match(await evaluate(`${panel}.getElementById('shelter-operations').textContent`),/归来小队奖励可能溢出/);
+    }
   });
   for(const variant of ['完成','失败','冲突','重复','旧版'])await t.test('十二月归队：核对新徽标、队员与领取，同轮仍实际补岗 '+variant,async()=>{
     await setupShelter(scene({quests:true},`sm.ui20261109=true;sm.modernQuestReturn=${variant!=='旧版'};sm.questInTransit=${variant==='冲突'};sm.duplicateQuestReturn=${variant==='重复'};
@@ -6672,7 +6722,11 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       await setupShelter(scene({},`s.rooms.push({id:30,type:'${type}',floor:3,col:2,width:1,level:1,builtAt:0,stored:0,upgradeAt:null,incident:null,unpowered:false});
         s.residents[4].roomId=30;s.resources.parts=100;
         localStorage.setItem('arkengine:auto-shelter:staff:v1','production');localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');`));
-      await settle('historical '+type+' released to production');
+      // 现有回收站仅余一席，基础供应没有缺口。下一轮多一座回收站后两人都应就业。
+      await settle('historical '+type+' first available job');
+      assert.equal(await evaluate('sm.view.state.residents.filter(p=>p.roomId===4).length'),2,type);
+      await evaluate('sm.view.state.rooms.push({...sm.view.state.rooms.find(r=>r.id===4),id:31,floor:4,col:2})');
+      await pulse(await evaluate(`${state}.nextAt-clock+1000`));await settle('recheck historical '+type+' workers');
       const moves=await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.residentId===5).map(c=>c.roomId)');
       assert.ok(moves.length>0&&!moves.includes(30),type);
       assert.equal(new Set(moves).size,moves.length,type+'不得反复释放或返旧岗');
@@ -6890,11 +6944,16 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await settle('dig for region unlock');assert.equal(await evaluate('sm.view.state.digging.floor'),10);
     assert.ok(await evaluate('sm.calls.filter(c=>c.type==="explore_start").every(c=>c.tier===0)'));
   });
-  await t.test('发展决策浏览器：有预算也不在缺少留守医疗时挖入第20层',async()=>{
-    await setupShelter(scene({explore:true,tier:2},`${construction}s.depth=19;s.resources.scrap=12000;
+  for(const continuous of [false,true])await t.test('发展决策浏览器：第20层缺少留守医疗时'+(continuous?'持续下挖按库存只开工一次':'普通区域规划标记野兽风险且不开工'),async()=>{
+    await setupShelter(scene({explore:true,tier:2},`${constructionSettings(continuous)}s.depth=19;s.resources.scrap=12000;
       sm.view.drops.tierPermille=[50,70,100];Object.assign(s.rooms.find(r=>r.type==='storage'),{width:3,floor:4,col:2});s.resources.stimpak=20;
       const template=s.residents[4];for(let id=7;id<=8;id++)s.residents.push({...structuredClone(template),id,name:'居民'+id});`));
-    await settle('beast threshold blocked');assert.ok(!await evaluate('sm.calls.some(c=>c.type==="dig")'));
-    assert.match(await evaluate(`${state}.development`),/野兽/);
+    await settle('region plan vs continuous dig');
+    assert.equal(await evaluate('sm.calls.filter(c=>c.type==="dig").length'),continuous?1:0);
+    if(continuous){
+      assert.equal(await evaluate('sm.view.state.digging.floor'),20);
+      assert.equal(await evaluate('sm.view.state.resources.scrap'),12000-Math.ceil(120*Math.pow(20,1.4)));
+      assert.equal(await evaluate(pending),null);
+    }else assert.match(await evaluate(`${state}.development`),/野兽/);
   });
 }

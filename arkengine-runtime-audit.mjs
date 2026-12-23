@@ -77,6 +77,12 @@ export function auditRuntime(log,version){
     e.data.finishedAt<=e.at&&['queue-to-result-wall-clock','request-to-result-wall-clock'].includes(e.data.timingScope);
   const timers=planning.filter(timingKnown);
   const construction=checks.filter(e=>e.data.developmentNext?.status);
+  const readBlocked=checks.filter(({data})=>Array.isArray(data.blocking?.active)&&data.blocking.active.some(row=>row?.kind==='read'));
+  const afterConstruction=checks.filter(({data})=>data.visit?.constructionConfirmed===true);
+  const lateStarts=events.filter(e=>e.type==='shelter-visit-late'&&!e.data?.truncated);
+  const cancelledBeforeSend=events.filter(({type,data})=>type==='shelter-work-cancelled'&&data?.phase==='prepared'&&!data.truncated);
+  const returned=events.filter(({type,data})=>type==='shelter-block-recovered'&&data?.kind==='returning'&&
+    data.reason==='native-arrived'&&!data.truncated);
   const decisions=events.filter(e=>e.type==='shelter-decision');
   return {kind:'runtime-observation-audit',eventVersion:version,exportedVersion:log.version??null,
     coverage:{events:span(events),checks:span(checks),decisions:span(decisions),duplicatesRemoved,invalidEvents,
@@ -84,6 +90,13 @@ export function auditRuntime(log,version){
     visits:{...stats(visits.map(e=>e.data.visit.elapsedMs)),withoutDuration:checks.length-visits.length,
       zeroConfirmedChecks:checks.filter(e=>e.data.confirmedActions===0).length,
       meaning:'Duration of observed visits includes valid work, UI waits, requests and planning; zero actions is not proof of waste.'},
+    waiting:{readBlockedChecks:readBlocked.length,readBlockedVisits:stats(readBlocked.map(({data})=>data.visit?.elapsedMs)),
+      constructionConfirmedChecks:afterConstruction.length,
+      afterConstruction:stats(afterConstruction.map(({data,at})=>data.visit.waitMs??(integer(data.nextAt)?data.nextAt-at:null))),
+      lateStarts:stats(lateStarts.map(e=>e.data?.lateMs)),
+      cancelledBeforeSend:cancelledBeforeSend.length,returningUntilArrival:stats(returned.map(({data})=>data.blockedMs)),
+      nextKinds:counts(checks.map(({data})=>data.visit?.nextKind).filter(kind=>typeof kind==='string'&&kind)),
+      meaning:'Read-blocked visits include all work. Construction waits are scheduled delays (older logs: nextAt minus check time), not measured lateness or lost time.'},
     construction:{states:counts(construction.map(e=>e.data.developmentNext.status)),
       observedReasons:counts(construction.map(e=>String(e.data.developmentNext.reason??'unknown'))),
       withoutStatus:checks.length-construction.length,readyButUnstartedMs:null},
@@ -94,6 +107,7 @@ export function auditRuntime(log,version){
       meaning:'Completed/failed/timed-out jobs only; includes queue/browser delay, excludes cancelled jobs, and is not CPU time.'},
     unknown:{eligibleExplorationIdleMs:null,constructionAvoidableWaitMs:null,lostProduction:null},
     limitations:['Only complete, matching version/page check fragments are used. Missing records are not filled.',
+      'Returning waits are per recovered trip and may overlap. They measure retry cooldowns, not the time a reward was available.',
       'Checks describe observations, not continuous intervals; settings, defence and manual activity may justify waits.',
       'Confirmed assignment target IDs do not establish persistent account identity across pages; returns are page-local.',
       'Retained A-B-A observations may omit intervening actions; they are review candidates, not proven unnecessary moves.',
@@ -108,7 +122,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   report.input={path:input,sha256:createHash('sha256').update(raw).digest('hex')};
   writeFileSync(output,JSON.stringify(report,null,2)+'\n',{flag:'wx'});
   console.log(JSON.stringify({version,events:report.coverage.events,checks:report.coverage.checks,
-    checkStates:report.coverage.checkStates,visits:report.visits,constructionStates:report.construction.states,
+    checkStates:report.coverage.checkStates,visits:report.visits,waiting:report.waiting,constructionStates:report.construction.states,
     assignments:report.assignments.confirmed,returnPatterns:report.assignments.withinPageReturnsIn10m.length,
     planning:report.planning,unknown:report.unknown},null,2));
 }

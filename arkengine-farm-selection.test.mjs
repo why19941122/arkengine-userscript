@@ -19,8 +19,32 @@ function setup(plantingSource='safe',count=3,plots=1) {
   const dialog={querySelectorAll:selector=>selector==='label'?labels:buttons};
   const context={farmMarket:{data},farmCrop:'auto',usable:()=>true,textOf:element=>element?.textContent||''};
   const choose=vm.runInNewContext(selectSeed+'\nbestFarmSeed',context);
-  return {data,context,buttons,choose:()=>choose(dialog,{entries:[],empty:Array.from({length:plots},()=>({})),total:plots})};
+  return {data,context,buttons,choose:(supply=false)=>choose(dialog,{entries:[],empty:Array.from({length:plots},()=>({})),total:plots},supply)};
 }
+
+test('补给选种：体力富余选快熟小麦，体力紧张比品质产量，不覆盖原指定作物',()=>{
+  const {data,choose,context}=setup('safe',3,10);
+  data.seeds.forEach((seed,index)=>Object.assign(seed,{name:['小麦','玉米','葡萄'][index],
+    growSeconds:[720,3600,25920][index],yieldQuantity:[6,9,10][index]}));
+  data.prices[2].priceMilli=1000000;
+  context.farmCrop='葡萄';
+  assert.equal(choose(true).name,'小麦');
+  data.stamina.current=10;
+  assert.equal(choose(true).name,'玉米');
+  data.seeds[0].qualityChances={fine:.34,rare:.1};
+  assert.equal(choose(true).name,'小麦');
+  assert.equal(choose().name,'葡萄');
+});
+
+test('补给选种：不足整轮不买种、不扣高品质，免费种袋仍可用',()=>{
+  const {data,choose,context}=setup('safe',1,10);
+  context.farmCrop='作物0';data.seeds[0].buyPriceTokens=1;
+  data.inventory[0].quality='rare';
+  assert.equal(choose(true).retry,true);
+  data.seedPouch['crop-0']=10;
+  assert.equal(choose(true).seedCost,0);
+  for(const source of ['rare','fine','shop'])assert.equal(setup(source).choose(true).retry,true);
+});
 
 test('大世界农场：逐地块额外产量上取整且封顶，使用作物加速、活动价和供给系数',()=>{
   const {data,choose}=setup('safe',1,3);

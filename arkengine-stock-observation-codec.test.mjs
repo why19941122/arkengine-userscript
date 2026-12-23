@@ -13,6 +13,24 @@ const common={settings:{observeOnly:true},parts:[{userId:7,enabled:true,rules:{b
   accountSnapshot:{userId:7,balanceTokens:10000,positions:[],pendingKnown:true,pending:null}}]};
 const reading=(at,id)=>({at,observationId:id,visibility:'hidden',reading:{generation:1,phase:'scan',marketAt:at-1000,balanceAt:at,freshnessAt:at-1000}});
 const normalized=x=>JSON.parse(JSON.stringify(x));
+test('大日志压缩：仅压缩诊断，逐条无损还原并拒绝串行和损坏的内容',async()=>{
+  const c=make();
+  for(const type of ['shelter-check','stock-decision-detail']){
+    const event={at:1000,type,group:'expedition',data:{rows:Array.from({length:100},(_,id)=>({id,note:'测试压缩与完整性'}))}};
+    const row=await c.packDiagnostic(event);
+    assert.equal(row.packedDiagnostic.encoding,'gzip-base64');
+    assert.ok(JSON.stringify(row).length<JSON.stringify(event).length);
+    assert.deepEqual(normalized(await c.unpackDiagnostic(row)),event);
+    await assert.rejects(c.unpackDiagnostic({...row,at:2000}),/mismatch/);
+    await assert.rejects(c.unpackDiagnostic({...row,packedDiagnostic:{...row.packedDiagnostic,sha256:'0'.repeat(64)}}),/integrity/);
+    assert.equal(await make({DecompressionStream:undefined}).packDiagnostic(event),event);
+    assert.equal(await make({CompressionStream:undefined}).packDiagnostic(event),event);
+    for(const skip of [{...event,receiptId:'receipt'},{...event,type:'shelter-submitted'},{...event,data:{}},event.data]){
+      assert.equal(await c.packDiagnostic(skip),skip);
+      assert.equal(await c.unpackDiagnostic(skip),skip);
+    }
+  }
+});
 test('observation compression: lossless Unicode round trip and independent content integrity',async()=>{
   const c=make(),p=await c.encode(common);assert.equal(p.encoding,'gzip-base64');assert.ok(p.payload.length<p.rawBytes/5);
   assert.deepEqual(normalized(await c.decode(p)),common);

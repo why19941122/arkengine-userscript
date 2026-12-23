@@ -22,6 +22,26 @@ export async function stockRetentionTests({t,setupStock,reloadStock,evaluate,unt
             hash:e.data.content.sha256,readings:e.data.readings.length})),bytes:rows.reduce((n,e)=>n+e.bytes,0),rows:rows.length});};
         tx.oncomplete=()=>db.close();};});`;
   const setup=async()=>{await setupStock(quiet);await evaluate(helpers);};
+  await t.test('大日志压缩：刷新后读取与导出逐项还原，保留回执与原有字段',async()=>{
+    await setup();
+    const rows=Array.from({length:130},(_,id)=>({id,note:'测试逐项还原和优先级'}));
+    const data={rows,diagnosticId:'local-round',part:0,totalParts:1};
+    const input=JSON.stringify(data);
+    await evaluate(`(async()=>{
+      for(const type of ['shelter-check','stock-decision-detail','shelter-confirmed'])
+        await __arkTestLogs.append({at:clock++,group:'expedition',type,pageId:'round-trip',
+          ...(type==='shelter-confirmed'?{receiptId:'keep-me'}:{}),data:${input}},null,false);
+    })()`);
+    const physical=await evaluate('retentionPhysical()');
+    assert.ok(physical.bytes<2*Buffer.byteLength(input));
+    await reloadStock();
+    for(const expression of ["(await __arkTestLogs.read('expedition',undefined,Infinity)).events","(await __arkTestLogs.export()).days.flatMap(d=>d.events)"]){
+      const restored=await evaluate(`(async()=>${expression}.filter(e=>e.pageId==='round-trip'))()`);
+      assert.deepEqual(restored.map(e=>e.type),['shelter-check','stock-decision-detail','shelter-confirmed']);
+      assert.equal(restored[2].receiptId,'keep-me');
+      for(const row of restored){assert.deepEqual(row.data,data);assert.equal('packedDiagnostic' in row,false);}
+    }
+  });
   await t.test('日志127留存：旧版高优先级页面噪声重新分类，规划计时与股市现场刷新后完整保留',async()=>{
     await setup();await evaluate(`(async()=>{
       for(let i=0;i<9;i++)await __arkTestLogs.append({at:clock++,group:'expedition',type:'page-lifecycle',
@@ -254,8 +274,10 @@ export async function stockRetentionTests({t,setupStock,reloadStock,evaluate,unt
       window.retentionBusy=true;window.retentionRunError=null;window.retentionProgress=0;
       window.retentionRun=(async()=>{for(let i=0;i<=2016;i++){
         clock=retentionOrigin+i*300000;await retentionPut(clock,'seven-day-'+i,{price:1200+i%37,rolling:true});
-        await window.__arkTestLogs.append({at:clock,group:'expedition',type:'stock-decision-detail',detail:'synthetic repeated detail',
-          data:{diagnosticId:'synthetic-'+i,payload:'详情'.repeat(3500)}},null,false);retentionProgress=i;
+        // 维持每条 21,000 字节的压力，避免重复字符串压缩后失去容量淘汰覆盖。
+        const payload=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(15750))));
+        await window.__arkTestLogs.append({at:clock,group:'expedition',type:'stock-decision-detail',detail:'synthetic high entropy detail',
+          data:{diagnosticId:'synthetic-'+i,payload}},null,false);retentionProgress=i;
       }})().catch(e=>{retentionRunError=e.message;}).finally(()=>{retentionBusy=false;});void 0;`);
     await until(()=>evaluate('!retentionBusy'),'168-hour retention workload',300000);
     assert.equal(await evaluate('retentionRunError'),null);

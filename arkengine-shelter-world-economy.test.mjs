@@ -12,7 +12,7 @@ const api=vm.compileFunction(`'use strict';\n${tables.join('\n')}\n${functions}\
   policy:shelterConstructionPolicy,allow:shelterConstructionAllowance,develop:shelterWorldDevelopment,
   report:shelterWorldReport,available:shelterConstructionAvailable,trade:shelterSodaTrade,advice:shelterCaravanAdvice,
   recipe:shelterRecipe,forecast:shelterIndustryForecast,text:shelterWorldGrowthText,outlook:shelterLifeOutlook,
-  demand:shelterIndustryDemand,research:shelterResearchReport,alert:shelterDisasterPlan,alertText:shelterDisasterText,
+  demand:shelterIndustryDemand,steelPlan:worldSteelPlan,research:shelterResearchReport,alert:shelterDisasterPlan,alertText:shelterDisasterText,
   duties:shelterLifeDuties,confirmed:shelterLifeConfirmed,valid:validShelterDuties,scrapBlock:shelterScrapBlock,
   life:shelterLifePlan,works:shelterWorldWorks,moves:shelterLifeMoves,swapOptions:shelterWorldSwapOptions,
   swapConfirmed:shelterWorldSwapConfirmed,swapMatches:shelterWorldSwapMatches,swapProof:shelterWorldSwapProof,
@@ -83,6 +83,32 @@ function industryCase(changes={},prepare=()=>{}){
   };
   return {model,settings,world,calculate};
 }
+test('每日炼钢：无研发缺口和高库存不限制生产，扣除今日用量、三星和手动留底',()=>{
+  const {model,world,settings,calculate}=industryCase({worldPriority:'',steelTarget:10,budgetMode:'stock',partsReserve:5});
+  const product=world.craft.specialties[0];
+  world.tech.balances.alloySteel=product.owned=100;product.craftedToday=7;
+  model.sodaOrder=order;model.state.resources.parts=91;
+  calculate();assert.equal(model.industryPlan.batch.steel,0);
+  const next=()=>api.steelPlan(model,settings,{},world,model.now);
+  assert.equal(next().until,10);assert.equal(next().partsFloor,55);
+  model.state.resources.parts--;assert.equal(next().until,9);
+  model.state.resources.parts=66;assert.equal(next(),null);
+  model.sodaOrder=null;assert.equal(next(),null);
+});
+test('每日炼钢：自定义日额只用净余额，不重复锁定本批钢，停炉、过期和配方变化均拒绝',()=>{
+  const {model,world,settings,calculate}=industryCase({worldPriority:'',steelTarget:10,partsLimit:35,scrapLimit:3000});
+  model.sodaOrder={delivered:true};model.state.resources.parts=120;
+  const record={constructionLedger:[{at:model.now,id:'prev',scrap:320,parts:12}]};
+  calculate();const next=()=>api.steelPlan(model,settings,record,world,model.now);
+  assert.equal(next().until,1);
+  settings.partsLimit=36;assert.equal(next().until,2);
+  settings.scrapLimit=639;assert.equal(next(),null);settings.scrapLimit=640;assert.equal(next().until,1);
+  world.forge.craftEnabled=false;assert.equal(next(),null);world.forge.craftEnabled=true;
+  const furnace=model.state.rooms.find(room=>room.type==='smelter');
+  furnace.sleeping=true;assert.equal(next(),null);furnace.sleeping=false;
+  world.serverTime-=61000;assert.equal(next(),null);world.serverTime+=61000;
+  world.craft.specialties[0].shelterRecipe.soda=1;assert.equal(next(),null);
+});
 test('按需备料：觉醒舱两条路线去重，扣除已研发、背包和今日配额，备齐后释放',()=>{
   const {model,world,calculate}=industryCase({worldPriority:'awakening_pod',steelTarget:5});
   const steel=world.craft.specialties[0],{tech}=world;

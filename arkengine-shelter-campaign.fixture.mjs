@@ -98,6 +98,14 @@ export function researchView(view){
   tech.balances.alloySteel=world.craft.specialties[0].owned=3;
   return world;
 }
+export function worldLevelStorageView(){
+  const view=worldGrowthView(),{state}=view;
+  const store=state.rooms.find(room=>room.id===2004);
+  store.level=3;
+  state.rooms.push({...store,id:4000,type:'freight_hub',floor:27,col:2},{...store,id:4001,floor:27,col:3});
+  state.digging={floor:28,doneAt:view.serverTime+43200000};
+  return syncWorldLevel(view);
+}
 export function worldLifeView(training=false){
   const view=worldGrowthView(),{state}=view;
   Object.assign(state.resources,{power:1500,water:1500,food:1500});
@@ -106,6 +114,23 @@ export function worldLifeView(training=false){
   for(const person of state.residents.slice(-2))Object.assign(person,{roomId:null,xp:0,hp:100,training:0,
     stats:{str:10,end:training?9:10,per:10,int:10,cha:10,agi:10,lck:10}});
   if(training)state.rooms.push({...state.rooms[0],id:5001,type:'training',level:3,width:1,col:2,floor:27,trainStat:'end'});
+  return syncWorldLevel(view);
+}
+export function worldExpansionView(type='fusion_reactor'){
+  const view=worldLifeView(),{state}=view,power=type==='fusion_reactor';
+  const base=power?'power':'diner',supply=state.rooms.filter(room=>room.type===base);
+  const crew=state.residents.filter(person=>supply.some(room=>room.id===person.roomId));
+  for(const room of supply.slice(1))room.type='quarters';
+  for(const [index,person] of crew.entries()){
+    person.roomId=index<6?supply[0].id:index<8?6001:power&&index===8?6002:null;
+    person.locked=person.roomId===null;
+    Object.assign(person.stats,{str:8,int:10,agi:10,per:10});
+    if(!power&&index<3)Object.assign(person,{xp:768,hp:196});
+  }
+  view.env.unlockedTechs=['tech_fusion_core'];
+  const unit={...supply[0],id:6001,type,width:1,floor:27,col:2};
+  state.rooms.push(unit);
+  if(power)state.rooms.push({...unit,id:6002,type:'cooling_tower',level:1,col:3});
   return syncWorldLevel(view);
 }
 export function worldAcademyView(){

@@ -56,6 +56,8 @@ const source = rawSource.replace('const logStore = createLogStore();', 'const lo
   .replace('function stockHint() {','$& if(window.panelProbe)panelProbe.ticks++;')
   .replace('function farmHint() {','$& if(window.sm?.confirmPanelCostMs&&document.querySelector("[role=alertdialog]")){clock+=sm.confirmPanelCostMs;sm.confirmPanelCalls=(sm.confirmPanelCalls||0)+1;}')
   .replace('function step() {','$& if(window.schedulerProbe)schedulerProbe.checks++;')
+  .replace('shelterRead = { model, at:Date.now(), startedAt };','$& if(window.sm?.worldRenders&&sm.calls.length===1&&shelterPending)window.__arkSettlement??=new WeakSet([model]);')
+  .replace('function renderShelterWorld(model,readAt=shelterRead?.at) {','$& if(window.__arkSettlement?.has(model))sm.worldRenders.push({pending:shelterPending?.kind??null,caravan:!!shelterCaravanRead});')
   .replace('function checkPage() {','$& if(window.cultivateProbe)cultivateProbe.checks++;')
   .replace('function syncDialogAnimations(allowed=true) {','$& if(window.cultivateProbe)cultivateProbe.animations++;')
   .replace('function updateDungeonHint() {','$& if(window.cultivateProbe)cultivateProbe.hints++;')
@@ -1098,6 +1100,23 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       await drive(`${confirmed}.length===2 && model.runs.length===6`,'patrol continues while crops grow');
       assert.equal(await evaluate(`${farmCalls('navigate')}.length`),travel);
     });
+    await t.test('农场恢复：旧版停用一键恢复，立即收获并连续两轮补种免费小麦',async()=>{
+      const panel=`document.getElementById('ark-auto-expedition').shadowRoot`;
+      await setupFarm(`addRuns(6);localStorage.setItem('arkengine:auto-farm:enabled:v1','false');
+        const originalFarm=farmData;window.farmData=()=>{const data=originalFarm();data.inventory.forEach(item=>item.quality='normal');return data;};
+        localStorage.setItem('arkengine:auto-farm:schedule:v1',JSON.stringify({supply:true,nextAt:clock+86400000,note:'作物生长中'}));
+        fm.crops=Array.from({length:12},(_,index)=>({plot:index+1,key:'crop-0',name:'小麦',at:clock-1}));`);
+      await pulse();assert.deepEqual(await evaluate(farmCalls('harvest')),[]);
+      assert.equal(await evaluate(`${panel}.getElementById('farm-resume')?.hidden`),false);
+      await evaluate(`${panel}.getElementById('farm-resume').click()`);
+      for(const round of [1,2]){
+        await drive(`${farmCalls('plant')}.length===${round} && location.pathname==='/activities/expedition'`,'wheat cycle '+round);
+        assert.equal(await evaluate(`${farmCalls('harvest')}.length`),round);
+        assert.equal(await evaluate(`${panel}.getElementById('farm-resume').hidden`),true);
+        if(round===1)await evaluate(`clock=${farmState}.nextAt;fm.stamina=100;renderExp();`);
+      }
+      assert.deepEqual(await evaluate(`${farmCalls('plant')}.map(call=>[call.name,call.count])`),[['小麦',12],['小麦',12]]);
+    });
     await t.test('农场：下一轮最新行情改变最优作物，不固定蓝莓且不使用旧售价', async () => {
       await setupFarm('addRuns(6);');
       await drive(`fm.crops.length===12 && location.pathname==='/activities/expedition'`,'blueberry planted');
@@ -1133,6 +1152,15 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       ]);
       fc.forEach(c=>{fm.inventory[c.key]=100;fm.prices[c.id]=c.price;});`;
     const farmCropSelect = `document.getElementById('ark-auto-expedition').shadowRoot.getElementById('farm-crop')`;
+    await t.test('补给选种：开启后从指定葡萄切到免费小麦，保留指定设置',async()=>{
+      await setupFarm(`addRuns(6);fm.buySeeds=true;localStorage.setItem('arkengine:auto-farm:crop:v1','葡萄');
+        const originalFarm=farmData;window.farmData=()=>{const data=originalFarm();data.inventory.forEach(item=>item.quality='normal');return data;};`);
+      await evaluate(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('farm-supply').click()`);
+      await drive(`fm.crops.length===12&&location.pathname==='/activities/expedition'`,'supply seeds');
+      assert.deepEqual(await evaluate(`${farmCalls('plant')}.map(row=>[row.name,row.count])`),[['小麦',12]]);
+      assert.equal(await evaluate(`${farmCropSelect}.value`),'葡萄');
+      assert.match(await evaluate(`${farmState}.selection`),/补给选种：小麦/);
+    });
     await t.test('农场新增作物：动态目录进入下拉框并参与每轮最新收益比较', async () => {
       await setupFarm(`addRuns(6);${additionalFarmCrops}`);
       await drive(`fm.crops.length===12&&location.pathname==='/activities/expedition'`,'new crops ranked with existing crops');
@@ -1311,6 +1339,16 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         assert.notEqual(await evaluate(`localStorage.getItem('arkengine:auto-farm:enabled:v1')`),'false');
       }
     });
+    await t.test('体力恢复核对：刷新后田地未就绪，预约复查并离开旧页面', async()=>{
+      await setupFarm(`addRuns(6);sessionStorage.setItem('arkengine:auto-farm:stamina-sync:v1',JSON.stringify({at:clock-5000,reloadFrom:'previous-page'}));
+        const renderCurrent=renderFarm;window.renderFarm=()=>{renderCurrent();document.querySelector('details')?.remove();};`,'/farm');
+      await until(async()=>(await expStatus())?.includes('等待田地'),'farm loading');
+      await pulse(16000);
+      await drive(`location.pathname==='/activities/expedition'&&${farmState}.nextAt>clock`,'farm deferred');
+      assert.equal(await evaluate("sessionStorage.getItem('arkengine:auto-farm:stamina-sync:v1')"),null);
+      assert.equal(await evaluate(farmCalls('plant')+'.length'),0);
+      assert.equal(await evaluate(farmCalls('harvest')+'.length'),0);
+    });
     await t.test('体力恢复核对：顶部足够但接口仍不足，按最新值预约且不反复请求', async () => {
       await setupFarm(`addRuns(6);fm.stamina=10;fm.headerStamina=46;fm.nextRegen=30;${staleFarmStamina}${oldStaminaWait}`);
       await drive(`${farmCalls('navigate')}.length===2&&location.pathname==='/activities/expedition'`,'fresh stamina schedule');
@@ -1333,6 +1371,21 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       assert.equal(await evaluate(farmCalls('plant')+'.length'),0);
       await evaluate(`clock=${farmState}.nextAt;fm.stamina=12;fm.apiStamina=12;renderExp();`);
       await drive('fm.crops.length===12','stamina recovers without manual enable');
+      assert.equal(await evaluate(farmCalls('plant')+'.length'),1);
+    });
+    await t.test('体力恢复核对：已知来源的刷新仍是旧值时逐次延长复查，恢复后只种一次',async()=>{
+      await setupFarm(`addRuns(6);fm.stamina=46;window.restoreFarm=renderFarm;${staleFarmStamina}
+        sessionStorage.setItem('arkengine:auto-farm:stamina-sync:v1',JSON.stringify({at:clock-1000,reloadFrom:'previous-page'}));`, '/farm');
+      for(const [index,minutes] of [1,2].entries()){
+        await drive(`location.pathname==='/activities/expedition'&&${farmState}.reopenCount===${index+1}`,'stale stamina yields');
+        const wait=await evaluate(`${farmState}.nextAt-clock`);
+        assert.ok(wait<=minutes*60000&&wait>=minutes*60000-10000);
+        assert.equal(await evaluate(farmCalls('plant')+'.length'),0);
+        assert.equal(await evaluate("sessionStorage.getItem('arkengine:auto-farm:stamina-sync:v1')"),null);
+        assert.notEqual(await evaluate("localStorage.getItem('arkengine:auto-farm:enabled:v1')"),'false');
+        await evaluate(`clock=${farmState}.nextAt;${index?'window.renderFarm=restoreFarm;':''}renderExp();`);
+      }
+      await drive('fm.crops.length===12','fresh stamina permits planting');
       assert.equal(await evaluate(farmCalls('plant')+'.length'),1);
     });
     await t.test('体力恢复核对：刷新后仍是旧体力只等待或提示核对，不再次刷新或种植', async () => {

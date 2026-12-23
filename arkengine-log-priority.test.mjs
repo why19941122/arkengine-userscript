@@ -21,6 +21,8 @@ test('诊断优先级修复：真实故障、长等待、页面丢弃与所有�
     {type:'page-lifecycle',receiptId:'actual-receipt'}, {type:'stock-confirmed'}, {type:'shelter-rescue-rejected'},
     {type:'shelter-recall-opened'}, {type:'shelter-recall-control-wait'}, {type:'encounter-quota'},
     {type:'shelter-confirmation-trace'}, {type:'shelter-work-control-wait'}, {type:'shelter-read-retry'},
+    {type:'shelter-visit-late'},{type:'shelter-read-backoff'},{type:'shelter-caravan-deferred'},{type:'farm-paused'},{type:'world-production-manual'},
+    {type:'farm-check-deferred'},{type:'world-production-end'},{type:'world-production-confirmed'},{type:'shelter-construction-cancelled'},
     {type:'soda-auction-priority'}, {type:'soda-auction-release'}, {type:'soda-auction-rejected'}, {type:'soda-auction-unconfirmed'},
     {type:'soda-auction-reviewed'}, {type:'shelter-window-recovery'}, {type:'dungeon-window-recovery'},
     {type:'shelter-execution-deferred'}, {type:'shelter-explore-deferred'}, {type:'shelter-rescue-deferred'},

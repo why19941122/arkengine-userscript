@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import {setupPowerInvestment} from './arkengine-shelter-power-investment.fixture.mjs';
 import {readyCampaignConstructionScene,growthInvestmentScene} from './arkengine-shelter-growth-investment.fixture.mjs';
+import {worldLifeView,syncWorldLevel} from './arkengine-shelter-campaign.fixture.mjs';
 
 const source=readFileSync(process.env.ARKENGINE_TEST_SOURCE||new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
 function setup(fixture=readyCampaignConstructionScene()){
@@ -36,6 +37,136 @@ function completedReturn(){
     at:x.f.view.serverTime-3600000,until:x.f.view.serverTime+603000,windowEnd:x.f.view.serverTime+86400000,destination:4}];
   return {...x,returnChoice:{kind:'assign',id:5,room:4,from:90,role:'training-release'}};
 }
+
+function trainingWindow(mode='entry',prepare=()=>{}){
+  const x=setup({...readyCampaignConstructionScene(),view:worldLifeView(true)}),view=x.f.view,s=view.state,person=s.residents.at(-2);
+  for(const p of s.residents.slice(0,-2))p.locked=true;
+  Object.assign(x.c,{shelterState:{campaign:{roles:[]}},shelterCampaign:{training:true},worldDecisionCache:null,shelterLevelTarget:'auto',
+    shelterConstruction:{worldGrowth:true,worldStaff:true,worldLife:true,budgetMode:'stock',scrapReserve:100,partsReserve:0}});
+  if(mode!=='entry'){person.roomId=5001;person.stats.end=10;}
+  if(mode==='transfer'){person.stats.int=9;s.rooms.push({...s.rooms.at(-1),id:5002,col:3,trainStat:'int'});syncWorldLevel(view);}
+  if(mode==='standby')for(const r of s.rooms.filter(r=>r.type==='scrap'))r.damaged=true;
+  s.lastSettledAt=view.serverTime-590000;s.ticks=123;s.stats.wins=12;s.stats.incidents=2;s.daily.counters={incident:1};
+  view.drops={globalDaily:200,globalDroppedToday:9};s.explorers=[{id:700,residentId:80,losses:1}];
+  s.materialHistory={parts:[],scrap:Array.from({length:100},(_,i)=>({at:s.lastSettledAt-(99-i)*600000,
+    delta:-4,balance:s.resources.scrap+(99-i)*4,reason:'冶炼零件'}))};
+  prepare(x,s);const model=x.model(),choice=x.c.shelterWorldDecision(model).choice;
+  assert.deepEqual([choice?.kind,choice?.id,choice?.room],['assign',199,mode==='entry'?5001:mode==='transfer'?5002:mode==='standby'?null:s.rooms.find(r=>r.id===choice?.room&&r.type==='scrap')?.id],mode);
+  const work=x.capture(choice),ev=[];x.c.log={add:(key,_,data)=>{if(key==='shelter-execution-evidence')ev.push(data);}};
+  const check=(order=null)=>{
+    const m=x.model();
+    if(order){m.sodaOrder=order;x.c.shelterSodaOrderCurrent=()=>order;x.c.shelterRewardPeriodCurrent=()=>true;}
+    return x.api.current(m,work)===work.execution;
+  };
+  const tick=(history='roll')=>{
+    x.advance(14000);s.lastSettledAt+=600000;s.ticks++;
+    for(const key of ['power','food','water'])s.resources[key]-=model.demand[key]/6;
+    let cost=0;
+    for(const row of model.rooms.filter(r=>r.resource==='parts')){
+      const room=s.rooms.find(r=>r.id===row.id),rate=history==='mid-boost'?row.rate/1.5:row.rate;
+      const made=Math.min(rate/6,16*row.batch-room.stored);
+      cost+=made*row.unitCost;room.stored+=made;
+    }
+    s.resources.scrap-=cost;
+    if(!cost||!s.materialHistory)return;
+    const records=s.materialHistory.scrap,record={at:s.lastSettledAt,delta:-cost,balance:s.resources.scrap,reason:'冶炼零件'};
+    if(history==='workshop')record.reason='生产零件';
+    if(history==='merge'){record.delta+=records.at(-1).delta;records.pop();}
+    if(records.length===100)records.shift();records.push(record);
+  };
+  return {x,view,s,person,work,check,tick,ev};
+}
+for(const mode of ['entry','transfer','return','standby'])test('大世界训练调岗：'+mode+' 按相同计划接续其他探险进度和统计增长',()=>{
+  const {s,view,x,check}=trainingWindow(mode);x.advance(3000);
+  s.stats.wins++;s.stats.incidents++;s.daily.counters.incident++;s.explorers[0].losses++;view.drops.globalDroppedToday++;
+  assert.equal(check(),true);assert.equal(check(),true);
+});
+for(const mode of ['entry','return'])for(const flow of ['roll','merge','append','food-only','capacity','workshop'])
+  test('大世界训练调岗：'+mode+' 单次结算 '+flow+' 与实际入库、房内零件和预留相符',()=>{
+    const {tick,check,s}=trainingWindow(mode,(_,s)=>{
+      if(flow==='append')s.materialHistory.scrap.splice(0,90);
+      const room=s.rooms.find(r=>r.id===2001);
+      if(flow==='food-only')room.stored=128;
+      if(flow==='capacity')room.stored=127.8;
+      if(flow==='workshop'){
+        const other=s.rooms.find(r=>r.id===2004);Object.assign(other,{type:'workshop'});s.residents[2].roomId=other.id;
+      }
+    });
+    tick(flow);s.stats.wins++;const saved=JSON.stringify(s);
+    assert.equal(check(),true);assert.equal(check(),true);assert.equal(JSON.stringify(s),saved);
+  });
+test('大世界训练调岗：生产加成在结算周期中途生效，按周期起点核对投料',()=>{
+  const {tick,check}=trainingWindow('entry',(fixture,vault)=>{
+    fixture.f.view.env.events.push({kind:'production',percent:150,startsAt:vault.lastSettledAt+300000,endsAt:vault.lastSettledAt+3600000});
+  });
+  tick('mid-boost');assert.equal(check(),true);
+});
+for(const issue of ['缺失流水','其他用途','连续非生产支出'])test('大世界训练调岗：废料数额恰好匹配但'+issue+'仍撤单',()=>{
+  const {tick,check,s}=trainingWindow('entry',(_,vault)=>{
+    if(issue==='缺失流水')delete vault.materialHistory;
+    if(issue==='连续非生产支出')vault.materialHistory.scrap.at(-1).reason='建造房间';
+  });
+  tick(issue==='连续非生产支出'?'merge':'roll');
+  if(s.materialHistory)s.materialHistory.scrap.at(-1).reason='建造房间';
+  assert.equal(check(),false);
+});
+test('大世界训练调岗：统计回退、非法计数、跨日、本人探险、隐蔽未知字段仍撤单',()=>{
+  for(const issue of ['losses','wins','incident','drops','invalid','missing','overflow','day','midnight','own','unknown','injury','identity','occupancy','manual','pending','pause']){
+    const {x,s,view,person,check}=trainingWindow('entry',(x,s)=>{
+      if(issue==='unknown')for(let i=0;i<10;i++)s.explorers.push({id:800+i,residentId:100+i,losses:1});
+      if(issue==='midnight'){x.f.view.serverTime=7*86400000-8*3600000-1000;s.lastSettledAt=x.f.view.serverTime-20000;}
+    });
+    x.advance(3000);s.stats.wins++;s.explorers[0].losses++;view.drops.globalDroppedToday++;
+    if(issue==='losses')s.explorers[0].losses=0;
+    if(issue==='wins')s.stats.wins=1;
+    if(issue==='incident')s.daily.counters.incident=0;
+    if(issue==='drops')view.drops.globalDroppedToday=8;
+    if(issue==='invalid')s.stats.wins=12.5;
+    if(issue==='missing')delete s.stats.incidents;
+    if(issue==='overflow')view.drops.globalDroppedToday=201;
+    if(issue==='day')s.daily.day='next';
+    if(issue==='own')s.explorers[0].residentId=199;
+    if(issue==='unknown'){for(const trip of s.explorers)trip.losses++;s.unexpected=true;}
+    if(issue==='injury')person.hp--;
+    if(issue==='identity')person.stats.agi--;
+    if(issue==='occupancy')s.residents[2].roomId=5001;
+    if(issue==='manual')x.c.shelterExploreManualUntil=view.serverTime+10000;
+    if(issue==='pending')x.c.shelterPending={kind:'assign'};
+    if(issue==='pause')x.c.shelterStaffHold=true;
+    assert.equal(check(),false,issue);
+  }
+});
+test('大世界训练调岗：无结算证明、耗料超额、流水异常、预留和两小时供给不足均撤单',()=>{
+  for(const issue of ['no-tick','extra-tick','clock','ticks','short','scrap','food','missing-output','balance','delta','old-row','new-key','unrelated','other','reserve','soda','low','injury','mixed']){
+    const {x,s,tick,person,check}=trainingWindow('return',(x,s)=>{
+      if(issue==='reserve')x.c.shelterConstruction.scrapReserve=Math.floor(s.resources.scrap)-1;
+      if(issue==='low')s.resources.food=410;
+    });
+    tick();const rows=s.materialHistory.scrap,last=rows.at(-1);
+    if(issue==='no-tick')s.lastSettledAt-=600000;
+    if(issue==='extra-tick'){s.lastSettledAt+=600000;x.advance(600000);}
+    if(issue==='clock')last.at+=600000;
+    if(issue==='ticks')s.ticks++;
+    if(issue==='short'){s.resources.scrap+=.5;last.delta+=.5;last.balance+=.5;}
+    if(issue==='scrap'){s.resources.scrap-=50;last.delta-=50;last.balance-=50;}
+    if(issue==='food')s.resources.food-=10;
+    if(issue==='missing-output')s.rooms.find(r=>r.id===2001).stored=0;
+    if(issue==='balance')last.balance++;
+    if(issue==='delta')last.delta++;
+    if(issue==='old-row')rows[7].reason='changed';
+    if(issue==='new-key')last.unknown=true;
+    if(issue==='unrelated')s.materialHistory.parts.push({delta:1});
+    if(issue==='other')s.resources.parts--;
+    if(issue==='injury')person.hp--;
+    if(issue==='mixed'){s.resources.scrap+=68;last.delta+=68;last.balance+=68;}
+    assert.equal(check(issue==='soda'?{scrap:37806,parts:0}:null),false,issue);
+  }
+});
+test('大世界训练调岗：真实改选时只记录新目标编号并撤回原人选',()=>{
+  const {person,check,work,ev}=trainingWindow();person.locked=true;
+  assert.equal(check(),false);assert.equal(work.executionFailure.reason,'world-changed');
+  assert.deepEqual(structuredClone(ev[0].replacement),{kind:'assign',id:200,from:null,room:5001});
+});
 
 test('v170快照：普通调岗允许结算和其他探险进展，资源下降与未知字段仍撤销',()=>{
   for(const change of ['passive','resource','unknown','injury','regressed']){

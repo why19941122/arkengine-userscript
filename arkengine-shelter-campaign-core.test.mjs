@@ -18,6 +18,16 @@ const api=vm.runInNewContext(`${declarations}\n${code}\n${actions}\n({model:shel
   income:shelterIncomeReward,manualIncome:shelterManualIncomePending,sodaProof:shelterSodaProof,sodaReceipt:shelterSodaReceipt,sodaQuota:shelterSodaQuota,sodaLedger:shelterSodaLedger,sodaValid:validShelterSodaReceipts})`,{
   objectState:x=>x!==null&&typeof x==='object'&&!Array.isArray(x),shelterResources:{power:'电力',food:'食物',water:'净水',scrap:'废料',parts:'零件',stimpak:'治疗针'}});
 const now=2_000_000_000;
+test('实收回执按动作取入库数字，忽略任务要求、房间数和失败提示',()=>{
+  const parse=vm.runInNewContext(code+'\nshelterDepositAmounts');
+  assert.deepEqual({...parse('explore','居民 回家了，实际入库：375 废料、7 零件、1 件装备，回到了餐厅')},
+    {避难所废料:375,避难所零件:7,避难所装备:1});
+  assert.deepEqual({...parse('daily','完成"收集 3900 废料"：1120 废料、9 零件')},{避难所废料:1120,避难所零件:9});
+  assert.deepEqual({...parse('quest-claim','图书馆 完成：750 废料、10 零件、电击棍')},{避难所废料:750,避难所零件:10});
+  for(const [kind,message] of [['collect','收取了 4 个房间'],['quest-claim','图书馆 失败了，小队带伤回家'],
+    ['daily','完成"收集 300 废料"：预计 20 废料、1 零件'],['explore','图书馆 完成：750 废料、10 零件'],
+    ['daily','完成"收集 300 废料"：1,20 废料、1 零件']])assert.equal(parse(kind,message),null);
+});
 
 const cfg=extra=>({...api.defaults,...extra});
 test('事件后普通探险补派：受灾时不出发；平息后重算空位，针量不足仍不派',()=>{

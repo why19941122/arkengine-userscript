@@ -78,7 +78,7 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
     for(const key of ['explore','quests','training','medical','combatGear','defense'])assert.equal(c[key],true,key);
     assert.equal(c.radio,false);assert.equal(c.caravanDaily,false);
     assert.equal(c.sodaEfficiency,true);
-    assert.deepEqual(await evaluate(construction),{build:true,upgrade:true,dig:true,worldGrowth:true,worldClaims:true,worldStaff:true,worldLife:true,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0});
+    assert.deepEqual(await evaluate(construction),{build:true,upgrade:true,dig:true,worldGrowth:true,worldClaims:true,worldStaff:true,worldLife:true,worldProduction:true,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0});
     assert.deepEqual(await evaluate('sm.calls'),[]);
     await reloadShelter();assert.equal(await evaluate(`${construction}.scrapLimit`),10000);
     assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
@@ -92,7 +92,7 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
       localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'fixture',constructionLedger:${JSON.stringify(entries)}}));`);
     await click('shelter-preset');await click('shelter-preset');
     assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population:v1')`),'200');
-    assert.deepEqual(await evaluate(construction),{...budgets,budgetMode:'daily',build:true,upgrade:true,dig:true,worldGrowth:true,worldClaims:true,worldStaff:true,worldLife:true});
+    assert.deepEqual(await evaluate(construction),{...budgets,budgetMode:'daily',build:true,upgrade:true,dig:true,worldGrowth:true,worldClaims:true,worldStaff:true,worldLife:true,worldProduction:true});
     assert.deepEqual(await evaluate(`${state}.constructionLedger`),entries);
     const c=await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-shelter:campaign:v1'))`);
     for(const key of ['tier','hours','stimpaks','reserve','chance','attempts','trainTarget'])assert.equal(c[key],campaign[key]);
@@ -285,6 +285,25 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
       assert.ok(await evaluate(`${panel}.getElementById('stock-preset').getBoundingClientRect().height>=44`));
       await reloadStock();assert.equal(await evaluate(`${panel}.getElementById('stock-trade-limit').checkVisibility()`),true);
     } finally {await viewport({width:1280,height:900,deviceScaleFactor:1,mobile:false});}
+  });
+  await t.test('精简首页：单行状态可展开，默认授权与报告收起，表单编号唯一',async()=>{
+    await setupShelter(paused+`localStorage.setItem('arkengine:auto-farm:enabled:v1','true');`);
+    const visible=id=>evaluate(`${panel}.getElementById('${id}').checkVisibility()`);
+    assert.equal(await visible('status'),false);assert.equal(await visible('status-short'),true);
+    assert.equal(await evaluate(`${panel}.getElementById('status-short').textContent.length<=21`),true);
+    assert.ok(await evaluate(`${panel}.querySelector('.box').getBoundingClientRect().height<=160`));
+    await click('status-short');assert.equal(await visible('status'),true);
+    await click('panel-settings');
+    await evaluate(`for(const name of ['shelter','shelter-advanced','shelter-development','shelter-campaign'])${panel}.querySelector('[data-panel-section="'+name+'"]').open=true;`);
+    for(const id of ['shelter-world-growth','shelter-world-life','shelter-campaign-training','shelter-status'])assert.equal(await visible(id),false);
+    for(const id of ['shelter-world-production','shelter-campaign-medical','shelter-campaign-combatGear'])assert.equal(await visible(id),true);
+    for(const id of ['shelter-campaign-guardResidents','shelter-campaign-dailyGoals','shelter-campaign-stimpaks']){
+      assert.equal(await visible(id),false);
+      await evaluate(`${panel}.getElementById('${id}').closest('details').querySelector('summary').click()`);
+      assert.equal(await visible(id),true);
+    }
+    assert.equal(await evaluate(`new Set([...${panel}.querySelectorAll('[id]')].map(node=>node.id)).size===${panel}.querySelectorAll('[id]').length`),true);
+    assert.deepEqual(await evaluate('sm.calls'),[]);
   });
   await t.test('精简首页：切换视图不丢输入，窄屏无溢出，补齐后隐藏提示，折叠仍可导出',async()=>{
     await setupShelter(paused+`localStorage.setItem('arkengine:auto-shelter:staff:v1','off');

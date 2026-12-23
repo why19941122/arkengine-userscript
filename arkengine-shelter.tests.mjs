@@ -495,7 +495,10 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     }
   });
   await t.test('避难所页签等待：持续缺失只等十五秒，记录未检查产出并返回远征，不连续请求',async()=>{
-    await setupShelter(`${quiet}localStorage.setItem('arkengine:auto-shelter:diagnostics:v1','true');sm.view.state.rooms[0].stored=30;${lateTab('避难所')}`);
+    await setupShelter(`${quiet}${diagnostics}sm.view.state.rooms[0].stored=30;${lateTab('避难所')}
+      sm.patrolReads=0;const read=window.fetch;window.fetch=(url,options)=>{
+        if(url==='/api/shelter'&&location.pathname==='/activities/expedition')sm.patrolReads++;
+        return read(url,options);};`);
     await until(async()=>/等待避难所.*页签/.test(await expStatus()),'initial missing tab');
     await pulse(16000);await drive(done,'bounded tab wait');
     assert.equal(await evaluate(enabled),'true');assert.deepEqual(await evaluate('sm.calls'),[]);
@@ -503,7 +506,9 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     assert.equal(await evaluate(`${lastCollection}.rooms[0].reason`),'not-checked');
     assert.equal(await evaluate(`${lastCollection}.rooms[0].stored`),30);
     const reads=await evaluate('sm.reads');assert.ok(reads<=3);
-    await pulse(60000);assert.equal(await evaluate('sm.reads'),reads);
+    await pulse(60000);
+    assert.deepEqual(await evaluate('[sm.reads,sm.patrolReads]'),[reads+1,1]);
+    assert.equal(await evaluate('location.pathname'),'/activities/expedition');assert.deepEqual(await evaluate('sm.calls'),[]);
   });
   await t.test('避难所页签等待：等待期间独立暂停或总暂停，页面恢复也不能继续领取',async()=>{
     for(const control of ['shelter-toggle','toggle']) {
@@ -815,11 +820,13 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     await reloadShelter();await drive(waiting,'incomplete old season still unresolved');
     assert.deepEqual(await evaluate(pending),original);assert.deepEqual(await evaluate('sm.calls.map(c=>c.tier)'),[1,2]);
   });
-  const lateCollection=`${quiet}sm.view.state.rooms[0].stored=30;sm.oldCollectionRead=true;
+  const lateCollection=`${quiet}sm.view.state.rooms[0].stored=30;sm.oldCollectionRead=true;sm.patrolReads=0;
     const drawShelter=renderShelter;window.renderShelter=()=>location.pathname==='/shelter'?drawShelter():renderExp();
     const beforeCollection=structuredClone(sm.view.state),nativeCollectionFetch=window.fetch;
     window.fetch=(u,o)=>{
-      if(u==='/api/shelter'&&sm.oldCollectionRead){sm.reads++;return Promise.resolve(new Response(JSON.stringify({...shelterData(),state:beforeCollection})));}
+      if(u==='/api/shelter'&&sm.oldCollectionRead){
+        if(location.pathname==='/activities/expedition')sm.patrolReads++;
+        sm.reads++;return Promise.resolve(new Response(JSON.stringify({...shelterData(),state:beforeCollection})));}
       const result=nativeCollectionFetch(u,o);
       return u==='/api/shelter/action'&&o?.method==='POST'?result.then(response=>new Promise(resolve=>{sm.releaseCollectionReceipt=()=>resolve(response);})):result;
     };`;
@@ -830,10 +837,12 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     assert.equal(await evaluate(enabled),'true','uncertain result must not permanently turn off the feature');
     assert.equal(await evaluate(`${state}.pendingReadOnly`),original);
     assert.ok(await evaluate(`${state}.nextAt-clock>240000&&${state}.nextAt-clock<=300000`));
-    const reads=await evaluate('sm.reads');await pulse(60000);
-    assert.equal(await evaluate('sm.reads'),reads);assert.equal(await evaluate('sm.calls.length'),1);
+    const counts=await evaluate('[sm.reads,sm.patrolReads]');await pulse(60000);
+    // 默认防守仍要巡检。只允许来自远征页的一次巡检，不允许额外进页或提交。
+    assert.deepEqual(await evaluate('[sm.reads,sm.patrolReads]'),counts.map(n=>n+1));
+    assert.equal(await evaluate('location.pathname'),'/activities/expedition');assert.equal(await evaluate('sm.calls.length'),1);
     await evaluate('sm.oldCollectionRead=false;sm.releaseCollectionReceipt();');
-    await until(()=>evaluate(`Boolean(${pending}?.result?.proof)`),'late original receipt persisted');
+    await until(()=>evaluate(`Boolean(${pending}?.result?.proof)&&${state}.nextAt-clock<=1500`),'late original receipt advances appointment');
     await pulse(await evaluate(`${state}.nextAt-clock+1000`));await drive(`${pending}===null&&${done}`,'resume after original result confirmed');
     assert.equal(await evaluate('sm.calls.length'),1);assert.equal(await evaluate(enabled),'true');
     await evaluate(`sm.view.state.rooms[0].stored=30;${panel}.getElementById('shelter-check').click();`);
@@ -1631,10 +1640,10 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     await setupShelter(`${quiet}sm.view.state.rooms[0].stored=30;sm.malformedRead=true;`);
     await drive(`location.pathname==='/activities/expedition'`,'leave after malformed read');
     assert.equal(await evaluate(enabled),'true');assert.deepEqual(await evaluate('sm.calls'),[]);
-    assert.ok(await evaluate(`${state}.nextAt>clock&&${state}.nextAt<=clock+15*60000`));
+    assert.ok(await evaluate(`${state}.nextAt>clock&&${state}.nextAt<=clock+60000`));
     assert.match(await evaluate(`${state}.note`),/响应.*解析失败/);
-    const reads=await evaluate('sm.reads');
-    await pulse(60000);assert.equal(await evaluate('sm.reads'),reads);
+    assert.equal(await evaluate('sm.reads'),3);
+    await pulse(await evaluate(`${state}.nextAt-clock-1`));assert.equal(await evaluate('sm.reads'),3);
     await evaluate(`sm.malformedRead=false;clock=${state}.nextAt;window.dispatchEvent(new Event('focus'));`);
     await drive(`sm.calls.length===1&&${done}`,'recover collection at appointment');
     assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['collect_all']);

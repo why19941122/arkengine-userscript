@@ -66,3 +66,24 @@ test('隔离防守范围：赛季未发完不能让位，普通任务和无来�
   m.state.rooms[0].incident=null;
   assert.equal(api.allows(pending(),{kind:'stimpak',role:'medical',id:2},m,cfg,3000),false);
 });
+test('大世界隔离救援：只放行已绑定且返回后的异房升级或异层工程',()=>{
+  const m=model(),fire={kind:'rescue',room:4},cfg={defense:true};
+  m.worldPreview=true;m.state.rooms[1].incident={kind:'fire'};
+  const order=(kind,fields)=>pending({kind,constructionKey:'test-order',
+    lifecycle:{phase:'request-bound',requestKey:'test-order',boundAt:1100},
+    before:{serverTime:1000,construction:{project:{kind,worldGrowth:true,...fields}}}});
+  const allows=(p,at=2200)=>api.allows(p,fire,m,cfg,at);
+  const p=order('upgrade',{id:5});
+  assert.ok(allows(p));assert.equal(allows(order('upgrade',{id:4})),false);
+  for(const kind of ['build','dig']){
+    assert.ok(allows(order(kind,{floor:2})));
+    assert.equal(allows(order(kind,{floor:1})),false);
+  }
+  for(const patch of [{constructionKey:'wrong-order'},{lifecycle:undefined},{vaultNo:78},{kind:'assign'},
+    {result:{...p.result,outcome:'network-error'}},{lifecycle:{...p.lifecycle,boundAt:2500}}])
+    assert.equal(allows({...p,...patch}),false);
+  assert.equal(allows(p,1999),false);
+  assert.equal(api.allows(p,fire,m,{defense:false},2200),false);
+  m.worldPreview=false;assert.equal(allows(p),false);
+  m.worldPreview=true;m.state.rooms[1].incident=null;assert.equal(allows(p),false);
+});

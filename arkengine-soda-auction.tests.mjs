@@ -6,6 +6,25 @@ export async function sodaAuctionTests({t,setupAuction,reloadAuction,evaluate,pu
   const status=()=>evaluate("document.getElementById('ark-auto-expedition').shadowRoot.getElementById('status').textContent");
   const ready=()=>until(()=>evaluate('am.posts.length===1'),'auction first order');
   const fresh=async(code='')=>{await evaluate(`${code};refreshAuction()`);await pulse(0);};
+  await t.test('每日拍卖：卡片标题、全角金额与分隔空格，仍只在拍卖内买一瓶',async()=>{
+    await setupAuction(`const show=renderAuction;window.renderAuction=()=>{
+      show();const panel=document.querySelector('#auction-panel');
+      const card=document.createElement('article');card.id=panel.id;
+      card.setAttribute('data-slot','card');card.append(...panel.childNodes);panel.replaceWith(card);
+      const price=[...card.querySelectorAll('p')].find(el=>el.textContent.startsWith('当前 '));
+      if(price)price.textContent='当前价格：３９９，９９９ 代币 ／ 瓶';
+      if(card.querySelector('#auction-buy'))card.querySelector('#auction-buy').textContent='买 入';
+    };`);
+    await ready();
+    assert.deepEqual(await evaluate('[am.posts.length,am.posts[0].body.quantity,am.posts[0].body.maxUnitPrice,am.market]'),[1,1,399999,0]);
+  });
+  await t.test('每日拍卖：多个当前价同时显示时不选择其中一个付款',async()=>{
+    await setupAuction(`const show=renderAuction;window.renderAuction=()=>{
+      show();document.querySelector('#auction-panel').append('当前价：399,998 代币/瓶');};`);
+    await until(()=>evaluate("!!document.querySelector('#auction-buy')"),'auction fixture loaded');
+    await pulse(2000);
+    assert.deepEqual(await evaluate('[am.clicks.length,am.posts.length,am.market]'),[0,0,0]);
+  });
   await t.test('v170拍卖：账号与余额十三秒才返回，保留读取并在当前批次买一次',async()=>{
     await setupAuction(`const read=window.fetch;window.fetch=(path,options)=>{
       if(!['/api/shelter','/api/me/balance'].includes(path))return read(path,options);

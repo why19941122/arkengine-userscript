@@ -20,6 +20,37 @@ test('普通倒计时不唤醒；到零、控件、领奖和结构变化仍唤�
   assert.equal(cadence(),60000);ctx.auctionExclusive=true;assert.equal(cadence(),30000);
   ctx.auctionExclusive=false;ctx.shelterDefenseEnabled=()=>true;assert.equal(cadence(),30000);
 });
+test('慢读让路定时：无页面变化时也在农场到期或远征交接前唤醒，不抢原单',()=>{
+  const context={shelterController:{startedAt:1000,signal:{aborted:false}},shelterPending:null,shelterVisitPeriod:null,
+    farmEnabled:true,farmState:{nextAt:3000,expeditionAt:25000}};
+  const wake=vm.runInNewContext(functionSource('shelterReadYieldAt')+'\nshelterReadYieldAt',context);
+  assert.equal(wake(),7000);
+  context.farmState.nextAt=9000;assert.equal(wake(),9000);
+  context.farmEnabled=false;assert.equal(wake(),10000);
+  context.shelterPending={id:'pending'};assert.equal(wake(),Infinity);
+  context.shelterPending=null;context.shelterVisitPeriod={};assert.equal(wake(),Infinity);
+  context.shelterVisitPeriod=null;context.shelterController.dialogOnly=true;assert.equal(wake(),Infinity);
+  context.shelterController=null;assert.equal(wake(),Infinity);
+});
+test('阻塞接续定时：页面静止时按最早检查点唤醒，过期项不空转，暂停时撤销定时',()=>{
+  const start=1000000,context={now:start,enabled:true,pageFrozen:false,onPage:()=>true,schedule(){},
+    setTimeout:(_callback,delay)=>delay,clearTimeout(){},armWakeup:at=>context.wakeAt=at,idleWakeCadence:()=>60000,
+    auctionToggle:{checked:false},queued:null,nextStepAt:0,cultivation:{nextWakeAt:()=>null},shelterReadAt:0,
+    shelterReadYieldAt:()=>Infinity,shelterWatchAt:0,farmState:{expeditionAt:start+36000},shelterState:{},stockLedger:{},
+    inWorkshop:()=>false,inShelter:()=>true,stockController:null,stockRead:null,stockReadFailures:0,idleWait:null,
+    farmReadNextAt:0,farmEnabled:false,claimWait:null,readSessions:[],shelterUiWait:null,shelterExploreManualUntil:start+28000,
+    shelterVisitPeriod:{cardWaitAt:start},shelterExploreLookup:new Map([['returning',start]]),shelterWork:null,
+    shelterWorkConfirm:{waitControl:'confirm',visibleWaitAt:start,controlWaitAt:start},shelterBuildWork:null,
+    shelterRecallWork:null,shelterSocialWork:null,shelterRescueWork:null};
+  context.Date=class extends Date{static now(){return context.now;}};
+  const arm=vm.runInNewContext(functionSource('scheduleNextEvent')+'\nscheduleNextEvent',context);
+  for(const elapsed of [5000,7000,15000,21000,28000,36000,60000]){
+    arm();assert.equal(context.wakeAt,start+elapsed);assert.equal(context.schedule.nextTimer,context.wakeAt-context.now);
+    context.now=context.wakeAt;
+  }
+  arm();assert.equal(context.wakeAt,context.now+60000);
+  context.enabled=false;arm();assert.equal(context.wakeAt,null);assert.equal(context.schedule.nextTimer,null);
+});
 test('升级迁移仅回收旧比较窗口和未启动计划；有原请求、已移动或待产时保留原安排',()=>{
   const ledger=[{id:'settled',at:42,scrap:270,parts:0}];
   const valid=vm.runInNewContext(part('  const validShelterState =','  let shelterState =')+'\nvalidShelterState',{objectState:value=>value!==null&&typeof value==='object'});
@@ -80,13 +111,19 @@ test('批准运行策略：人工、歧义、已发送、未知、旧页及账�
 });
 test('批准运行策略：非必需页签超时只跳过该页，下次访问可重新检查',()=>{
   const c={clock:0,shelterUiSkipped:new Set(),shelterUiWait:null,shelterTab:()=>null,usable:x=>Boolean(x),visible:()=>false,
+    shelterPending:null,shelterRecallWork:null,shelterWorkConfirm:null,
     cancelQueued(){},log:{add(){}},say(){},finishShelter:()=>c.finished=true};
   c.Date=class extends Date{static now(){return c.clock;}};
   const ready=vm.runInNewContext(functionSource('shelterReadyTab')+'\nshelterReadyTab',c);
-  for(const label of ['目标','图鉴','排行','商队']){
+  for(const label of ['目标','图鉴','排行','商队','废土']){
     ready({},label);c.clock+=15000;ready({},label);assert.equal(c.shelterUiSkipped.has(label),true);
   }
   assert.equal(c.finished,undefined);
+  for(const key of ['shelterPending','shelterRecallWork','shelterWorkConfirm']){
+    c[key]={};c.finished=false;c.shelterUiSkipped.delete('废土');c.shelterUiWait=null;
+    ready({},'废土');c.clock+=15000;ready({},'废土');
+    assert.equal(c.shelterUiSkipped.has('废土'),false);assert.equal(c.finished,true);c[key]=null;
+  }
   c.shelterTab=()=>({});assert.ok(ready({},'居民'));assert.equal(ready({},'目标'),null);
   c.shelterUiSkipped.clear();assert.ok(ready({},'目标'));
 });

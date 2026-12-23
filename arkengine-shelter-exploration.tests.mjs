@@ -21,8 +21,10 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
     s.rooms[0].stored=0;s.residents[0].away={kind:'explore'};
     s.explorers=[{id:11,residentId:1,startedAt:clock-3600000,recalledAt:clock-1200000,returnAt:clock-1,
       tier:0,abyss:false,stimpaks:2,loot:{scrap:50,parts:1,stimpak:1,items:[]}}];`;
+  const staffOff=`localStorage.setItem('arkengine:auto-shelter:staff:v1','off');`;
+  const claimOnly=scene+flag+staffOff;
   await t.test('避难所页签等待：废土页签晚到后同轮领取归来探险并释放居民',async()=>{
-    await setupShelter(`${scene}${flag}sm.delayedExplore=true;const originalRender=renderShelter;window.renderShelter=()=>{originalRender();
+    await setupShelter(`${claimOnly}sm.delayedExplore=true;const originalRender=renderShelter;window.renderShelter=()=>{originalRender();
       if(sm.delayedExplore)[...game.querySelectorAll('[role="tablist"] button')].find(b=>b.textContent==='废土')?.remove();};`);
     await until(async()=>/等待避难所.*废土.*页签/.test(await expStatus()),'exploration tab pending');
     await pulse(5000);assert.deepEqual(await evaluate('sm.calls'),[]);
@@ -30,8 +32,19 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
     assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['explore_claim']);
     assert.equal(await evaluate('sm.view.state.residents[0].away'),null);
   });
+  await t.test('阻塞接续：返程徽标未同步时安排五秒唤醒，不依赖下一次页面变化',async()=>{
+    await setupShelter(`${scene}${flag}const render=renderShelter;window.renderShelter=()=>{render();
+      if(sm.tab==='废土')for(const badge of game.querySelectorAll('li p'))if(badge.textContent==='到家了')badge.textContent='返程中';};
+      sm.deadlines=[];const originalTimer=window.setTimeout;window.setTimeout=(callback,ms,...args)=>{
+        if(document.getElementById('ark-auto-expedition')?.shadowRoot.getElementById('status').textContent.includes('归家标记'))sm.deadlines.push(ms);
+        return originalTimer(callback,ms,...args);};`);
+    await drive(`/等待.*归家标记/.test(${panel}.getElementById('status').textContent)`,'wait for badge');
+    await pulse(1000);
+    assert.ok(await evaluate('sm.deadlines.some(ms=>ms===5000||ms===4000)'),JSON.stringify(await evaluate('sm.deadlines')));
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+  });
   await t.test('探险迟到快照：已收到成功回执但页面仍显示原探险时保留原记录，不再次领取',async()=>{
-    await setupShelter(`${scene}${flag}${holdClaimReads}sm.beforeClaimView=structuredClone(sm.view);`);
+    await setupShelter(`${claimOnly}${holdClaimReads}sm.beforeClaimView=structuredClone(sm.view);`);
     await drive('sm.calls.length===1','explorer claim executed');
     await until(()=>evaluate(`Boolean(${pending}?.result?.proof)`),'explorer success proof saved');
     const original=await evaluate(pending);
@@ -44,7 +57,8 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
     await assertWait('explorer-still-listed',/已收到原领取成功凭据.*列表仍含原探险/,true);
     await evaluate(`sm.view=sm.afterClaimView;sm.mode='success';`);
     await pulse(await evaluate(`${state}.nextAt-clock+1000`));await drive(`${pending}===null&&${done}`,'fresh explorer state reconciles once');
-    assert.equal(await evaluate('sm.calls.length'),1);assert.equal(await evaluate(`${state}.pendingReadOnly`),undefined);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.explorerId])'),[['explore_claim',11]]);
+    assert.equal(await evaluate(`${state}.pendingReadOnly`),undefined);
   });
   await t.test('探险迟到快照刷新：旧探险等待跨刷新保留，实际列表更新且居民重新出发后核对旧领取',async()=>{
     await setupShelter(`${scene}${flag}${holdClaimReads}sm.beforeClaimView=structuredClone(sm.view);`);
@@ -116,16 +130,66 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
     assert.equal(await evaluate(pending),null);
   });
   await t.test('探险归来：默认关闭，开启后只领取已归来的探险并释放居民',async()=>{
-    await setupShelter(scene);await drive(done,'default off');assert.deepEqual(await evaluate('sm.calls'),[]);
+    await setupShelter(scene+staffOff);await drive(done,'default off');assert.deepEqual(await evaluate('sm.calls'),[]);
     assert.equal(await evaluate(`sm.tabs.includes('废土')`),false);
-    await setupShelter(`${scene}${flag}`);await drive(done,'claim returned explorer');
+    await setupShelter(claimOnly);await drive(done,'claim returned explorer');
     assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.explorerId])'),[['explore_claim',11]]);
     assert.equal(await evaluate('sm.view.state.residents[0].away'),null);assert.equal(await evaluate('sm.view.state.resources.scrap'),319);
     assert.equal(await evaluate('sm.view.state.resources.stimpak'),3);assert.equal(await evaluate(pending),null);
   });
-  const modern=`${scene}${flag}sm.ui20261109=true;sm.modernExploreReturn=true;
+  const modernTrips=`${scene}${flag}sm.ui20261109=true;sm.modernExploreReturn=true;
     Object.assign(s.residents[0],{id:116,name:'钱拾光'});Object.assign(s.explorers[0],{residentId:116,tier:4});
     s.residents.push({...s.residents[0],id:36,name:'孙安然'});s.explorers.push({...s.explorers[0],id:12,residentId:36});`;
+  await t.test('阻塞恢复：两队原生返程中按行程预约，到家后各领一次，重叠等待不累加',async()=>{
+    const events=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`;
+    await setupShelter(`${modernTrips}sm.returning=true;const render=renderShelter;window.renderShelter=()=>{render();
+      if(sm.returning&&sm.tab==='废土')for(const badge of game.querySelectorAll('li span'))if(badge.textContent.includes('到家了'))badge.textContent='返程中';};`);
+    await drive(done,'returning wait');assert.deepEqual(await evaluate('sm.calls'),[]);
+    const waits=await evaluate(`${events}.filter(event=>event.type==='shelter-explore-deferred').map(event=>event.data.blocking)`);
+    assert.equal(waits.length,2);assert.ok(waits.every(wait=>wait?.kind==='returning'&&wait.retryAt-wait.at===60000));
+    assert.equal(waits[1].at,waits[0].at);
+    assert.equal(await evaluate(`${state}.nextAt`),waits[0].retryAt);
+    await evaluate(`clock=${state}.nextAt+1;sm.returning=false;sm.view.state.lastSettledAt=clock;`);await pulse();
+    await drive(`${done}&&sm.view.state.explorers.length===0`,'settle trips after native arrival');
+    assert.deepEqual(await evaluate('sm.calls.map(action=>action.type)'),['explore_claim','explore_claim','assign','assign']);
+    assert.deepEqual(await evaluate('sm.calls.slice(0,2).map(action=>action.explorerId)'),[11,12]);
+    assert.deepEqual(await evaluate('sm.calls.slice(2).map(action=>action.residentId).sort((left,right)=>left-right)'),[36,116]);
+    assert.equal(await evaluate(pending),null);
+    const recovered=await evaluate(`${events}.filter(event=>event.type==='shelter-block-recovered'&&event.data.kind==='returning').map(event=>event.data)`);
+    assert.equal(recovered.length,2);assert.ok(recovered.every(entry=>entry.reason==='native-arrived'));
+    assert.ok(recovered[1].totalBlockedMs>=60000&&recovered[1].totalBlockedMs<90000);
+  });
+  await t.test('阻塞恢复：同一返程跨刷新不反复查徽标，真实归家时间更新后改约',async()=>{
+    const events=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`;
+    await setupShelter(`${scene}${flag}sm.fixtureSearch=location.search;const render=renderShelter;window.renderShelter=()=>{render();
+      if(sm.tab==='废土')for(const badge of game.querySelectorAll('li p'))if(badge.textContent==='到家了')badge.textContent='返程中';};`);
+    await drive(done,'initial returning hold');
+    const first=await evaluate(`${state}.nextAt`);
+    assert.equal(await evaluate(`${events}.filter(event=>event.type==='shelter-explore-deferred').length`),1);
+    await evaluate(`history.replaceState({},'','/shelter'+sm.fixtureSearch);sm.tab='避难所';sm.tabs=[];
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({...${state},nextAt:0}));`);
+    await reloadShelter(-110000);await drive(done,'skip early badge lookup');
+    assert.deepEqual(await evaluate('sm.calls'),[]);assert.equal(await evaluate(`sm.tabs.includes('废土')`),false);
+    assert.equal(await evaluate(`${state}.nextAt`),first);
+    await evaluate(`clock=${state}.nextAt+1;sm.view.state.lastSettledAt=clock;sm.view.state.explorers[0].returnAt=clock+180000;`);await pulse();
+    await drive(`${done}&&${state}.nextAt>clock+120000`,'schedule updated server arrival');
+    assert.ok(await evaluate(`Math.abs(${state}.nextAt-sm.view.state.explorers[0].returnAt)<20000`));
+    assert.ok(await evaluate(`${events}.some(event=>event.type==='shelter-block-recovered'&&event.data.reason==='schedule-changed')`));
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+  });
+  const modern=modernTrips+staffOff;
+  await t.test('阻塞接续：领取另一队时已看到原队归家，不再空等返程预约',async()=>{
+    await setupShelter(`${modern}const render=renderShelter;window.renderShelter=()=>{render();
+      if(sm.tab==='废土'&&!sm.calls.length)for(const badge of game.querySelectorAll('li span'))
+        if(badge.closest('li').querySelector('p')?.textContent.includes('#116 ')&&badge.textContent.includes('到家了'))badge.textContent='返程中';};`);
+    await drive(done,'recover home badge while already on wasteland');
+    const events=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`;
+    const wait=await evaluate(`${events}.find(event=>event.type==='shelter-explore-deferred')?.data.blocking`);
+    assert.equal(wait.target,11);assert.ok(await evaluate('clock')<wait.retryAt);
+    assert.deepEqual(await evaluate('sm.calls.map(action=>[action.type,action.explorerId])'),[['explore_claim',12],['explore_claim',11]]);
+    assert.equal(await evaluate(`${events}.filter(event=>event.type==='shelter-block-recovered'&&event.data.reason==='native-arrived').length`),1);
+    assert.equal(await evaluate(pending),null);
+  });
   await t.test('新版废土领取：两名静默高架归来者按原行程各领取一次并释放',async()=>{
     await setupShelter(modern);await drive(done,'two returned badges');
     assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.explorerId])'),[['explore_claim',11],['explore_claim',12]]);
@@ -161,13 +225,16 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
         s.explorers.push({...s.explorers[0],id:10+i,residentId:i,returnAt:i===3?clock+600000:clock-1,stimpaks:0});}
       s.quests=[{id:99,returnAt:clock-1}];`);
     await drive(done,'claim only safe arrived explorers');
-    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.explorerId])'),[['explore_claim',11],['explore_claim',12]]);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.explorerId??c.residentId,c.roomId??null])'),
+      [['explore_claim',11,null],['explore_claim',12,null],['assign',1,1]]);
     assert.deepEqual(await evaluate('sm.view.state.explorers.map(e=>e.id)'),[13,14]);
   });
   await t.test('探险留仓：归来者恰好能入库时，不能先收整批废料挤掉探险',async()=>{
     await setupShelter(`${scene}${flag}s.resources.scrap=2050;s.rooms[0].stored=30;`);
     await drive(done,'protect last fifty scrap slots');
-    assert.deepEqual(await evaluate('sm.calls.map(action=>[action.type,action.explorerId])'),[['explore_claim',11]]);
+    // 默认人员管理会在归队确认后补岗，仍不能先收掉留给探险的仓容。
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.explorerId??a.residentId,a.roomId??null])'),
+      [['explore_claim',11,null],['assign',1,1]]);
     assert.deepEqual(await evaluate('[sm.view.state.resources.scrap,sm.view.state.rooms[0].stored,sm.view.state.explorers.length]'),[2100,30,0]);
     assert.equal(await evaluate(pending),null);
   });
@@ -183,9 +250,9 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
     await evaluate(`clock=Math.max(${state}.nextAt,sm.view.state.explorers[0].returnAt);sm.view.state.lastSettledAt=clock;
       history.replaceState({},'','/shelter'+sm.fixtureSearch);renderShelter();`);
     await reloadShelter();await drive(done,'claim protected trips');
-    assert.deepEqual(await evaluate('sm.calls.map(action=>[action.type,action.explorerId??action.roomId])'),
-      [['collect',2],['explore_claim',11],['explore_claim',12]]);
-    assert.deepEqual(await evaluate('[sm.view.state.resources.scrap,sm.view.state.explorers.length]'),[2100,0]);
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.explorerId??a.residentId??null,a.roomId??null])'),
+      [['collect',null,2],['explore_claim',11,null],['explore_claim',12,null],['assign',1,2],['assign',2,1]]);
+    assert.deepEqual(await evaluate('[sm.view.state.resources.scrap,sm.view.state.explorers.length,sm.view.state.rooms[0].stored]'),[2100,0,30]);
     assert.equal(await evaluate(pending),null);
   });
   await t.test('探险留仓：免费档不抢返程装备的最后一格，关闭自动领取后不再预留',async()=>{
@@ -221,14 +288,14 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
     assert.notEqual(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
   });
   await t.test('探险归来：用户正在废土页操作时撤销排队领取，等待一分钟后再检查',async()=>{
-    await setupShelter(`${scene}${flag}`);
+    await setupShelter(claimOnly);
     await drive(`/随机等待.*归来的探险奖励/.test(${panel}.getElementById('status').textContent)`,'queued before manual interaction');
     await evaluate(`game.tabIndex=-1;game.focus();`);
     assert.equal(await evaluate('document.activeElement===game'),true,'keyboard takeover starts in the game, outside the script panel');
     await trustedStaffKey();await pulse(10000);assert.deepEqual(await evaluate('sm.calls'),[]);assert.match(await expStatus(),/等待一分钟/);
     await pulse(49000);assert.deepEqual(await evaluate('sm.calls'),[],'the full manual minute is protected');
     await pulse(2000);await drive(done,'automatic work resumes after the manual minute');
-    assert.equal(await evaluate('sm.calls.length'),1);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.explorerId])'),[['explore_claim',11]]);
   });
   await t.test('探险归来：本次返回状态证明跨刷新保留，不因居民随后再次出发重复领取旧探险',async()=>{
     await setupShelter(`${scene}${flag}${holdClaimReads}`);await drive('sm.calls.length===1','explorer claim sent');
@@ -251,7 +318,7 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
     }
   });
   await t.test('探险归来：新版编号区分同名居民，只领取原探险且刷新不重发',async()=>{
-    await setupShelter(`${scene}${flag}sm.ui20261109=true;sm.fixtureSearch=location.search;s.rooms[0].stored=30;
+    await setupShelter(`${claimOnly}sm.ui20261109=true;sm.fixtureSearch=location.search;s.rooms[0].stored=30;
       s.residents.push({...s.residents[0],id:2,away:null});`);
     await drive(done,'native numbered identity disambiguates equal names');
     assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['collect_all','explore_claim']);
@@ -262,7 +329,7 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
   });
   await t.test('探险归来：隐藏副本不误点，可见重名卡片不猜测也不来回切页',async()=>{
     for(const hidden of [true,false]){
-      await setupShelter(`${scene}${flag}const render=renderShelter;window.renderShelter=()=>{render();if(sm.tab==='废土'){
+      await setupShelter(`${claimOnly}const render=renderShelter;window.renderShelter=()=>{render();if(sm.tab==='废土'){
         const root=game.querySelector('section'),copy=root.cloneNode(true);copy.hidden=${hidden};
         copy.querySelectorAll('button').forEach(b=>b.onclick=()=>sm.calls.push({type:'wrong-copy'}));root.after(copy);}};`);
       await drive(done,'unique explorer card');
