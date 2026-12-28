@@ -763,6 +763,44 @@ test('取消让路：只延后已撤销且未发送的同一动作，其他动�
   w.submitted=false;x.c.shelterPending={id:'unknown'};x.api.defer(w);assert.equal(x.api.deferred(choice),false);
 });
 
+test('大世界医疗和装备：已撤销动作只允许在新快照重选一次，未知原单、人工操作和其他变更不自动重试',()=>{
+  for(const [kind,field] of [['equip','0.state.materialHistory.scrap.0.delta'],['stimpak','0.drops.globalDroppedToday']]){
+    for(const mode of ['ready','manual','pending','submitted','different']){
+      const x=setup(),choice=kind==='equip'?{kind,id:5,item:900,targets:[5,900]}:{kind,id:5,targets:[5]};
+      const w=x.capture(choice);w.execution.worldActivity=true;
+      w.executionFailure={reason:'facts',fields:[mode==='different'?'0.state.residents.0.hp':field]};
+      if(mode==='manual')w.manual=true;
+      if(mode==='pending')x.c.shelterPending={id:'hold'};
+      if(mode==='submitted')w.submitted=true;
+      assert.equal(Boolean(x.api.defer(w)),mode==='ready');
+      if(mode!=='ready')continue;
+      assert.ok(x.api.deferred(choice));const fresh=x.model();x.c.shelterRead.startedAt=fresh.now;
+      x.api.recheck(fresh);assert.equal(x.api.deferred(choice),false);
+      assert.equal(x.api.defer(w),false);assert.equal(x.api.deferred(choice),true);
+    }
+  }
+});
+test('大世界出发与换装：读档变化须先作废原动作，完整重选一次，保留未决和手动保护',()=>{
+  for(const [kind,fields] of [
+    ['explore-start',['0.state.explorers.0.losses','0.state.daily.counters.train']],
+    ['quest-start',['0.state.residents.22.stats.per']],
+    ['equip',['0.state.rooms.151.width','0.state.rooms.151.invested.scrap','0.state.rooms.152','0.state.rooms.153','0.progress.score','0.progress.units']]
+  ])for(const mode of ['ready','manual','pending','submitted','unknown']){
+    const x=setup(),choice=kind==='quest-start'?{kind,targets:['w1',4,5,6]}:
+      kind==='explore-start'?{kind,id:5,targets:[5,0,2]}:{kind,id:5,item:900,targets:[5,900]};
+    const w=x.capture(choice);w.execution[kind==='explore-start'?'worldExplore':'worldActivity']=true;
+    w.executionFailure={reason:'facts',fields:mode==='unknown'?[...fields,'0.state.resources.parts']:fields};
+    if(mode==='manual')w.manual=true;
+    if(mode==='pending')x.c.shelterPending={id:'hold'};
+    if(mode==='submitted')w.submitted=true;
+    assert.equal(Boolean(x.api.defer(w)),mode==='ready');
+    if(mode!=='ready')continue;
+    assert.equal(x.api.deferred(choice),true);
+    const fresh=x.model();x.c.shelterRead.startedAt=fresh.now;x.api.recheck(fresh);
+    assert.equal(x.api.deferred(choice),false);assert.equal(x.api.defer(w),false);
+    assert.equal(x.api.deferred(choice),true);
+  }
+});
 test('闲置调岗：废料变化撤销旧单，仅允许新快照重新选人一次，不沿用旧决定',()=>{
   const sample=setup(),choice={kind:'assign',id:5,from:90,room:4,idleEmployment:true};
   const work=sample.capture(choice);sample.f.view.state.resources.scrap+=100;

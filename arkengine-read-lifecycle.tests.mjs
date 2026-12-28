@@ -142,6 +142,55 @@ export async function readLifecycleTests({t,setupShelter,setupFarm,setupFeatures
     await evaluate('sm.releaseClaim()');await drive(`${original}===null`,'claim reconciled after slow read');
     assert.deepEqual(await evaluate('sm.calls.map(action=>action.type)'),['collect_all']);
   });
+  await t.test('避难所慢读：响应头耗时十秒，正文再等三秒仍由同一读取完成',async()=>{
+    await setupShelter(quiet+holdBody('/api/shelter')+`
+      const send=window.fetch;window.fetch=(url,options)=>{
+        const response=send(url,options);
+        if(url==='/api/shelter'&&!window.releaseHeaders)return new Promise(resolve=>{window.releaseHeaders=()=>resolve(response);});
+        return response;};`);
+    await until(()=>evaluate('typeof releaseHeaders==="function"'),'waiting for delayed headers');
+    await pulse(10000);await evaluate('releaseHeaders()');await held();await pulse(3000);
+    assert.equal(await evaluate('heldReads[0].signal.aborted'),false);
+    await evaluate('heldReads[0].release()');await drive(returned,'single read with late body');
+    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['collect_all']);
+    assert.equal(await evaluate(`${events}.filter(event=>event.type==='shelter-read-retry').length`),0);
+  });
+  await t.test('长间隔恢复：同一文档挂起超过半小时，旧收取倒计时作废，重查后仅收一次',async()=>{
+    await setupShelter(quiet);
+    await drive(`${panel}.getElementById('status').textContent.includes('秒后收取避难所')`,'collection queued before long gap');
+    const before=await evaluate('sm.reads');
+    await pulse(37*60000);
+    assert.equal(await evaluate('sm.calls.length'),0);
+    await drive(`${events}.some(e=>e.type==='scheduler-resumed'&&e.data.hadQueue&&e.data.gapMs>=37*60000)`,'long gap invalidated queue');
+    await drive('sm.reads>'+before,'fresh read after long gap',110);
+    await drive("sm.calls.some(c=>c.type==='collect_all')",'resume after fresh visit',110);
+    assert.equal(await evaluate("sm.calls.filter(c=>c.type==='collect_all').length"),1);
+  });
+  await t.test('防守巡检：慢读记录跨刷新时八秒内的进场主读接手',async()=>{
+    await setupFeatures(scene({defense:true},`
+      const vault=sm.view.vaultNo;
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({vaultNo:vault,nextAt:clock+7500,note:'慢读后复查'}));
+      sessionStorage.setItem('arkengine:auto-shelter:blocks:v1',JSON.stringify({vault,at:clock,total:0,rows:[],
+        speed:{windowMs:18000,until:clock+300000,fast:0}}));
+      localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({trade:false,predict:false}));
+      sm.readPaths=[];const send=window.fetch;window.fetch=(url,options)=>{
+        if(url==='/api/shelter'&&options?.method!=='POST')sm.readPaths.push(location.pathname);
+        return send(url,options);};`));
+    await pulse(1500);assert.deepEqual(await evaluate('sm.readPaths'),[]);
+    await pulse(6000);await drive('sm.readPaths.length>0','slow shelter main read');
+    assert.equal(await evaluate('sm.readPaths[0]'),'/shelter');
+  });
+  await t.test('防守巡检：五秒内有主复查时先等进场，主读接手不重复巡检',async()=>{
+    await setupFeatures(scene({defense:true},`
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:clock+4000,note:'即将复查'}));
+      localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({trade:false,predict:false}));
+      sm.readPaths=[];const send=window.fetch;window.fetch=(url,options)=>{
+        if(url==='/api/shelter'&&options?.method!=='POST')sm.readPaths.push(location.pathname);
+        return send(url,options);};`));
+    await pulse(1000);assert.deepEqual(await evaluate('sm.readPaths'),[]);
+    await pulse(3000);await drive('sm.readPaths.length>0','shelter main read');
+    assert.equal(await evaluate('sm.readPaths[0]'),'/shelter');
+  });
   await t.test('避难所慢读：刚核对过无事件的快照，返回远征不立即重复巡检',async()=>{
     await setupShelter(scene({defense:true},`for(const room of s.rooms)room.stored=0;sm.patrol=0;
       const send=window.fetch;window.fetch=(url,options)=>{if(url==='/api/shelter'&&${state}?.nextAt>clock)sm.patrol++;return send(url,options);};`));

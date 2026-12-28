@@ -355,6 +355,22 @@ function upgradingTrainingScene(stat='end'){
   return {...context,destination};
 }
 
+test('生产训练返岗：仅明确返岗时留一席，本人仍可回原岗，旧目的地不占座',()=>{
+  const context=upgradingTrainingScene(),{v,p,record,destination}=context;
+  assert.equal(context.run().trainingDestinations.length,0);
+  record.roles[0].returning=true;
+  const scheduled=context.run();
+  assert.deepEqual(Array.from(scheduled.trainingDestinations,d=>[d.id,d.room]),[[p.id,destination.id]]);
+  const model={...api.model(v),trainingDestinations:[...scheduled.trainingDestinations,...scheduled.trainingDestinations]};
+  assert.equal(api.capacity(model,destination),destination.width*2-1);
+  assert.equal(api.capacity(model,destination,p.id),destination.width*2);
+  destination.upgradeAt=null;destination.level=3;p.stats.end++;p.training=0;
+  const action=context.run().actions.find(a=>a.id===p.id&&a.role==='training-release');
+  assert.equal(action?.room,destination.id);
+  p.roomId=destination.id;
+  assert.equal(context.run().trainingDestinations.length,0);
+});
+
 test('生产训练返岗房升级：保留当前格和固定期限，不把施工房计为在产',()=>{
   for(const stat of ['str','per','end','agi','int']){
     const context=upgradingTrainingScene(stat),{v,s,p,record,destination}=context;

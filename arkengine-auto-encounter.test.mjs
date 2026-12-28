@@ -624,7 +624,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       await until(()=>evaluate(`typeof am==='object'&&!document.getElementById('ark-auto-expedition')`),'auction fixture');
       await resetLogs();
       await evaluate(`localStorage.clear();sessionStorage.clear();${configuredDefaults}
-        localStorage.removeItem('arkengine:auto-soda-auction:enabled:v1');
+        localStorage.setItem('arkengine:auto-soda-auction:enabled:v2','true');
         localStorage.setItem('arkengine:auto-farm:enabled:v1','false');localStorage.setItem('arkengine:auto-shelter:enabled:v1','false');
         clock=Date.parse('2026-11-20T20:00:00+08:00');Math.random=()=>0.99999;model.burst=0;model.runs=[];addRuns(6);${code};renderFeature();`);
       await evaluate(source);
@@ -1277,6 +1277,29 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         assert.equal(events.filter(event=>['farm-paused','farm-harvest-confirmed'].includes(event.type)).length,0);
       }finally{delayFarmReload=false;if(farmReloadResponse){farmReloadResponse.end(farmMarkup);farmReloadResponse=null;}}
     });
+    await t.test('体力同步：田地旧值而资源栏和接口充足，重开田地后只收获一次',async()=>{
+      await setupFarm(`addRuns(6);fm.headerStamina=14;fm.stamina=24;fm.switches=[];
+        fm.crops=Array.from({length:12},(_,i)=>({plot:i+1,key:'crop-0',name:'小麦',at:clock-1}));
+        const show=renderFarm;window.renderFarm=()=>{show();
+          if(!fm.switches.length)game.querySelector('[title^="每 "]').textContent='体力 1/100（4:00 恢复 1 点）';
+          for(const tab of game.querySelectorAll('[role="tab"]'))tab.addEventListener('click',()=>fm.switches.push(tab.textContent),true);
+        };`, '/farm');
+      await drive(`${farmCalls('harvest')}.length===1`,'reopen plots with real stamina',35);
+      assert.deepEqual(await evaluate('fm.switches.slice(0,2)'),['交易所','田地']);
+      assert.equal(await evaluate("sessionStorage.getItem('arkengine:auto-farm:stamina-sync:v1')"),null);
+      assert.equal(await evaluate(farmCalls('harvest')+'.length'),1);
+    });
+    await t.test('体力同步：种植前田地旧值先重开页签，体力一致才种一次',async()=>{
+      await setupFarm(`addRuns(6);fm.headerStamina=46;fm.stamina=46;fm.switches=[];
+        const show=renderFarm;window.renderFarm=()=>{show();
+          if(!fm.switches.length)game.querySelector('[title^="每 "]').textContent='体力 1/100（4:00 恢复 1 点）';
+          for(const tab of game.querySelectorAll('[role="tab"]'))tab.addEventListener('click',()=>fm.switches.push(tab.textContent),true);
+        };`, '/farm');
+      await drive(`${farmCalls('plant')}.length===1`,'plant after reopening plots',55);
+      assert.deepEqual(await evaluate('fm.switches.slice(0,2)'),['交易所','田地']);
+      assert.equal(await evaluate("sessionStorage.getItem('arkengine:auto-farm:stamina-sync:v1')"),null);
+      assert.equal(await evaluate(farmCalls('plant')+'.length'),1);
+    });
     await t.test('体力刷新竞态：新文档迟到时旧页不得关闭农场、重复读取或继续操作', async () => {
       await setupFarm(`addRuns(6);fm.stamina=46;${staleFarmStamina}
         const readFresh=window.fetch;window.releaseRead=null;window.fetch=(...args)=>new Promise(resolve=>{
@@ -1427,6 +1450,8 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
     });
     await t.test('体力恢复核对：准备同步旧体力时出现手动弹窗会撤销刷新', async () => {
       await setupFarm(`addRuns(6);fm.stamina=46;${staleFarmStamina}`, '/farm');
+      await until(async()=>(await expStatus())?.includes('等待田地显示同步'),'stamina grace before reload');
+      await pulse(3100);
       await until(async()=>(await expStatus())?.includes('秒后刷新农场'),'stamina reload queued');
       await evaluate(`openSeeds();window.manualDialog=document.querySelector('[role="dialog"]');`);
       await pulse(30000);
@@ -1985,6 +2010,42 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
         assert.equal(value.days.find(d=>d.day==='2026-10-09').totals['代币'],7);
       }
       assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-log:v1:cultivate:2026-10-09')`),null);
+    });
+    await t.test('阻塞日志：检查与主记录各自淘汰，采样和跨版本原因保留到导出',async()=>{
+      await setup(diagnosticSetup);
+      const result=await evaluate(`(async()=>{
+        const log=window.__arkTestLogs,base={group:'cultivate',at:clock,type:'page-blocked',page:'/farm',version:'1.20.18'};
+        for(const [i,v] of ['1.20.18','1.20.18','1.20.17'].entries())
+          await log.append({...base,version:v,at:clock+i,data:{reason:'田地迟到',blockedMs:15+i,nextAt:clock+60000}},null,i===1);
+        const payload='x'.repeat(1900000);
+        await log.append({...base,type:'shelter-ui-reload',page:'/shelter',data:{cause:'缺少页签',waitedMs:15000,blocking:{retryAt:clock+120000}}},null,false);
+        await log.append({...base,type:'heartbeat-gap',data:{gapMs:125000,sameDocument:false,discarded:true,visibility:'hidden',online:true}},null,false);
+        for(let i=0;i<12;i++)await log.append({...base,type:'shelter-check',at:clock+10+i,detail:'页签等候',data:{payload}},null,false);
+        const first=await log.export();
+        const before=first.days.find(d=>d.group==='cultivate').events.filter(e=>e.type==='shelter-check').length;
+        const ordinary=first.days.find(d=>d.group==='cultivate').events.some(e=>e.type==='page-blocked'&&e.version==='1.20.18');
+        for(let i=0;i<12;i++)await log.append({...base,type:'state',at:clock+50+i,data:{payload}},null,false);
+        const data=await log.export(),day=data.days.find(d=>d.group==='cultivate');
+        return {before,ordinary,after:day.events.filter(e=>e.type==='shelter-check').length,missing:day.missingByType,
+          rows:day.blockReasons.filter(r=>r.reason==='田地迟到'||r.reason==='页签等候'),
+          reload:day.blockReasons.find(r=>r.type==='shelter-ui-reload'),heartbeat:day.blockReasons.find(r=>r.type==='heartbeat-gap'),
+          warned:data.warnings.some(w=>w.includes('page-blocked')),
+          used:data.totalEstimatedBytes,budget:data.totalBudgetBytes,clock,checks:data.estimatedShelterCheckBytes,main:data.estimatedEventBytes};
+      })()`);
+      assert.ok(result.ordinary);assert.ok(result.before>0&&result.before<12);assert.equal(result.after,result.before);
+      assert.equal(result.budget,40*1024*1024);assert.equal(result.used,result.checks+result.main);
+      assert.ok(result.checks<=20*1024*1024&&result.main<=20*1024*1024);
+      assert.equal(result.missing['shelter-check'],12-result.after);assert.ok(result.missing.state>0);
+      assert.equal(result.rows.length,3);
+      assert.equal(result.warned,true);
+      assert.deepEqual([result.reload.count,result.reload.reason,result.reload.longestMs,result.reload.lastNextAt],
+        [1,'缺少页签',15000,result.clock+120000]);
+      assert.equal(result.heartbeat.longestMs,125000);
+      assert.deepEqual(result.heartbeat.context,{sameDocument:false,discarded:true,visibility:'hidden',online:true});
+      const [current,old,checks]=result.rows;
+      assert.deepEqual([current.count,current.sampled,current.firstAt,current.lastAt,current.longestMs,current.lastNextAt],
+        [2,1,result.clock,result.clock+1,16,result.clock+60000]);
+      assert.equal(old.version,'1.20.17');assert.equal(old.count,1);assert.equal(checks.count,12);
     });
     await t.test('七天日志：20MiB预算优先保留故障，截断不改变收益汇总', async () => {
       await setup(diagnosticSetup);

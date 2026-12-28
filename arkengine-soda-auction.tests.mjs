@@ -6,6 +6,24 @@ export async function sodaAuctionTests({t,setupAuction,reloadAuction,evaluate,pu
   const status=()=>evaluate("document.getElementById('ark-auto-expedition').shadowRoot.getElementById('status').textContent");
   const ready=()=>until(()=>evaluate('am.posts.length===1'),'auction first order');
   const fresh=async(code='')=>{await evaluate(`${code};refreshAuction()`);await pulse(0);};
+  for(const legacy of [null,'true','false'])await t.test('汽水拍卖：升级默认关闭，不抢占和购买，旧设置 '+legacy,async()=>{
+    await setupAuction(`localStorage.removeItem('arkengine:auto-soda-auction:enabled:v2');
+      ${legacy===null?"localStorage.removeItem('arkengine:auto-soda-auction:enabled:v1');":`localStorage.setItem('arkengine:auto-soda-auction:enabled:v1','${legacy}');`}`);
+    const toggle="document.getElementById('ark-auto-expedition').shadowRoot.getElementById('auction-enabled')";
+    await pulse(0);await pulse(3000);await pulse(600000);
+    assert.deepEqual(await evaluate(`[${toggle}.checked,sm.tab==='汽水交易',am.posts.length,localStorage.getItem('arkengine:auto-soda-auction:enabled:v1')]`),[false,false,0,'false']);
+    await evaluate(toggle+'.click()');await ready();
+    assert.equal(await evaluate('am.posts.length'),1);
+  });
+  await t.test('汽水拍卖：升级后未知原单保留且刷新不重试',async()=>{
+    await setupAuction("am.mode='retry';");await ready();
+    await until(()=>evaluate(`${state}.pending?.unknown===true`),'unknown order');
+    await evaluate("localStorage.removeItem('arkengine:auto-soda-auction:enabled:v2');localStorage.setItem('arkengine:auto-soda-auction:enabled:v1','true')");
+    const before=await evaluate(`JSON.stringify(${state}.pending)`);
+    await reloadAuction();await pulse(6000);await pulse(60000);await pulse(600000);
+    assert.equal(await evaluate('am.posts.length'),1);
+    assert.ok(before===await evaluate(`JSON.stringify(${state}.pending)`));
+  });
   await t.test('每日拍卖：卡片标题、全角金额与分隔空格，仍只在拍卖内买一瓶',async()=>{
     await setupAuction(`const show=renderAuction;window.renderAuction=()=>{
       show();const panel=document.querySelector('#auction-panel');
@@ -17,6 +35,42 @@ export async function sodaAuctionTests({t,setupAuction,reloadAuction,evaluate,pu
     };`);
     await ready();
     assert.deepEqual(await evaluate('[am.posts.length,am.posts[0].body.quantity,am.posts[0].body.maxUnitPrice,am.market]'),[1,1,399999,0]);
+  });
+  await t.test('每日拍卖：页面先降价，仅补读行情，价格一致后才下单',async()=>{
+    await setupAuction(`const show=renderAuction;window.renderAuction=()=>{
+      if(am.visible?.auction)am.visible.auction.price=390000;
+      show();};`);
+    await until(()=>evaluate("!!document.querySelector('#auction-buy')"),'updated auction panel');
+    await pulse(500);
+    const reads=await evaluate('am.reads.length');
+    assert.deepEqual(await evaluate('[am.posts.length,am.clicks.length]'),[0,0]);
+    await evaluate('am.view.auction.price=390000');await pulse(3000);
+    await ready();
+    assert.equal(await evaluate('am.reads.length'),reads+2);
+    assert.deepEqual(await evaluate('[am.posts.length,am.posts[0].body.maxUnitPrice,am.market]'),[1,390000,0]);
+  });
+  await t.test('每日拍卖：闭拍时结束守候，主动取消身份读取不报超时',async()=>{
+    await setupAuction(`clock=Date.parse('2026-11-20T21:30:00+08:00');const read=window.fetch;
+      window.fetch=(path,options)=>path==='/api/shelter'?new Promise((resolve,reject)=>{
+        options.signal.addEventListener('abort',()=>reject(new DOMException('cancelled','AbortError')),{once:true});
+      }):read(path,options);`);
+    const events="(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events";
+    await until(()=>evaluate(`${events}.some(e=>e.type==='soda-auction-release')`),'auction closed');
+    await pulse(1000);
+    assert.equal(await evaluate(`${events}.find(e=>e.type==='soda-auction-release').data.reason`),'今日拍卖已结束');
+    assert.equal(await evaluate(`${events}.filter(e=>e.type==='soda-auction-read-wait').length`),0);
+    assert.deepEqual(await evaluate('am.posts'),[]);
+  });
+  await t.test('每日拍卖：持续价差只做有限补读，始终不点击买入',async()=>{
+    await setupAuction(`const show=renderAuction;window.renderAuction=()=>{
+      if(am.visible?.auction)am.visible.auction.price=390000;
+      show();};`);
+    await until(()=>evaluate("!!document.querySelector('#auction-buy')"),'fixed stale price');
+    const initial=await evaluate('am.reads.length');
+    for(let i=0;i<12;i++)await pulse(3000);
+    const count=await evaluate('am.reads.length')-initial;
+    assert.ok(count>2&&count<=8,'two scheduled reads and at most six extra checks');
+    assert.deepEqual(await evaluate('[am.posts.length,am.clicks.length,am.market]'),[0,0,0]);
   });
   await t.test('每日拍卖：多个当前价同时显示时不选择其中一个付款',async()=>{
     await setupAuction(`const show=renderAuction;window.renderAuction=()=>{
@@ -158,11 +212,11 @@ export async function sodaAuctionTests({t,setupAuction,reloadAuction,evaluate,pu
     assert.equal(await evaluate(`${state}.doneDay`),'2026-11-20');
   });
   await t.test('农场阻塞修复：双关闭选种窗口及时给汽水拍卖让路',async()=>{
-    await setupAuction(`localStorage.setItem('arkengine:auto-soda-auction:enabled:v1','false');
+    await setupAuction(`localStorage.setItem('arkengine:auto-soda-auction:enabled:v2','false');
       localStorage.setItem('arkengine:auto-farm:enabled:v1','true');history.replaceState({},'','/farm');
       const open=openSeeds;window.openSeeds=()=>{open();const dialog=document.querySelector('[role=dialog]');
         const close=document.createElement('button');close.setAttribute('aria-label','关闭');close.onclick=closeSeeds;dialog.prepend(close);
-        localStorage.setItem('arkengine:auto-soda-auction:enabled:v1','true');};`);
+        localStorage.setItem('arkengine:auto-soda-auction:enabled:v2','true');};`);
     await drive('am.posts.length===1','auction clears farm sheet and buys');
     assert.equal(await evaluate("fm.calls.filter(call=>call.type==='plant').length"),0);
     assert.equal(await evaluate('am.posts[0].body.quantity'),1);
@@ -212,12 +266,12 @@ export async function sodaAuctionTests({t,setupAuction,reloadAuction,evaluate,pu
     const config=page==='远征'?`model.runs=[];`:
       page==='农场'?`localStorage.setItem('arkengine:auto-farm:enabled:v1','true');history.replaceState({},'','/farm');`:
       `localStorage.setItem('arkengine:auto-encounter:enabled:v1','true');history.replaceState({},'','/cultivate/dungeon');dm.sweep=false;`;
-    await setupAuction(`localStorage.setItem('arkengine:auto-soda-auction:enabled:v1','false');${config}
+    await setupAuction(`localStorage.setItem('arkengine:auto-soda-auction:enabled:v2','false');${config}
       const append=document.body.append.bind(document.body);
       document.body.append=(...nodes)=>{
         if(!window.finishLateDialog&&nodes.some(node=>node.matches?.('[role=dialog],[role=alertdialog]'))){
           window.finishLateDialog=()=>append(...nodes);am.deferredPath=location.pathname;
-          localStorage.setItem('arkengine:auto-soda-auction:enabled:v1','true');
+          localStorage.setItem('arkengine:auto-soda-auction:enabled:v2','true');
           queueMicrotask(()=>{game.removeAttribute('inert');game.removeAttribute('aria-hidden');});
           document.body.setAttribute('data-auction-preempt','true');return;
         }
@@ -323,7 +377,7 @@ export async function sodaAuctionTests({t,setupAuction,reloadAuction,evaluate,pu
     assert.equal(await evaluate('am.view.auction.boughtToday'),0);
     assert.equal(await evaluate(`${state}.pending.id`),original);
   });
-  await t.test('汽水拍卖：默认开启，提前两分钟驻留，其他玩法和到期远征均让路',async()=>{
+  await t.test('汽水拍卖：手动开启，提前两分钟驻留，其他玩法和到期远征均让路',async()=>{
     await setupAuction(`clock=Date.parse('2026-11-20T19:57:59+08:00');am.view.auction.live=false;
       localStorage.setItem('arkengine:auto-farm:enabled:v1','true');localStorage.setItem('arkengine:auto-encounter:enabled:v1','true');
       localStorage.setItem('arkengine:auto-shelter:enabled:v1','true');
@@ -492,7 +546,7 @@ export async function sodaAuctionTests({t,setupAuction,reloadAuction,evaluate,pu
     await evaluate("document.getElementById('ark-auto-expedition').shadowRoot.getElementById('auction-enabled').click()");
     await until(()=>evaluate('!document.getElementById("auction-confirm")'),'native auction cancel');await pulse(0);
     assert.equal(await evaluate('am.posts.length'),0);assert.equal(await evaluate(`${state}.pending`),null);
-    assert.equal(await evaluate("localStorage.getItem('arkengine:auto-soda-auction:enabled:v1')"),'false');
+    assert.equal(await evaluate("localStorage.getItem('arkengine:auto-soda-auction:enabled:v2')"),'false');
   });
   await t.test('汽水拍卖：确认期间切换账号不提交，原单保留身份',async()=>{
     await setupAuction('am.confirmDisabled=true;');

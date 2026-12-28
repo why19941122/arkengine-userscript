@@ -140,6 +140,12 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
   const modernTrips=`${scene}${flag}sm.ui20261109=true;sm.modernExploreReturn=true;
     Object.assign(s.residents[0],{id:116,name:'钱拾光'});Object.assign(s.explorers[0],{residentId:116,tier:4});
     s.residents.push({...s.residents[0],id:36,name:'孙安然'});s.explorers.push({...s.explorers[0],id:12,residentId:36});`;
+  await t.test('夜间阻塞修复：单人探险归家标记允许同义字样，仍逐行核对居民后领取',async()=>{
+    await setupShelter(`${modernTrips}const render=renderShelter;window.renderShelter=()=>{render();
+      if(sm.tab==='废土')for(const badge of game.querySelectorAll('li span'))if(badge.textContent.includes('到家了'))badge.textContent='已到家 · 可领取';};`);
+    await drive(done,'claim after alternate arrival labels');
+    assert.deepEqual(await evaluate("sm.calls.filter(a=>a.type==='explore_claim').map(a=>a.explorerId)"),[11,12]);
+  });
   await t.test('阻塞恢复：两队原生返程中按行程预约，到家后各领一次，重叠等待不累加',async()=>{
     const events=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`;
     await setupShelter(`${modernTrips}sm.returning=true;const render=renderShelter;window.renderShelter=()=>{render();
@@ -158,6 +164,16 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
     const recovered=await evaluate(`${events}.filter(event=>event.type==='shelter-block-recovered'&&event.data.kind==='returning').map(event=>event.data)`);
     assert.equal(recovered.length,2);assert.ok(recovered.every(entry=>entry.reason==='native-arrived'));
     assert.ok(recovered[1].totalBlockedMs>=60000&&recovered[1].totalBlockedMs<90000);
+  });
+  await t.test('返程同步：到期复查仍显示返程中，重开废土后才允许领取',async()=>{
+    await setupShelter(`${scene}${flag}const show=renderShelter;window.renderShelter=()=>{show();
+      if(sm.tab==='废土'&&sm.tabs.filter(tab=>tab==='废土').length<3)
+        for(const node of game.querySelectorAll('li p'))if(node.textContent==='到家了')node.textContent='返程中';};`);
+    await drive(done,'first stale badge');
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+    await evaluate(`clock=${state}.nextAt+1;sm.view.state.lastSettledAt=clock;`);await pulse();
+    await drive('sm.calls.some(c=>c.type==="explore_claim")','recheck after fresh wasteland tab');
+    assert.equal(await evaluate('sm.calls.filter(c=>c.type==="explore_claim").length'),1);
   });
   await t.test('阻塞恢复：同一返程跨刷新不反复查徽标，真实归家时间更新后改约',async()=>{
     const events=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`;

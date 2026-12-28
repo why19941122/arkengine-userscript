@@ -20,7 +20,7 @@ export function powerInvestmentScene(){
 export function setupPowerInvestment(source,seed=powerInvestmentScene(),mode='production'){
   const f=structuredClone(seed),part=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b));
   const context={structuredClone,objectState:x=>x!==null&&typeof x==='object'&&!Array.isArray(x),
-    shelterStaffMode:mode,shelterStaffHold:false,shelterOptimize:false,shelterGear:false,
+    shelterStaffMode:mode,shelterStaffHold:false,shelterOptimize:false,shelterGear:false,shelterExploreClaim:false,
     shelterPopulationTarget:50,shelterLevelTarget:10,shelterCampaign:f.campaign,
     shelterState:f.state,shelterConstruction:f.construction,shelterPending:null,shelterRead:null,
     shelterConstructionDone:false,shelterConstructionHeld:false,shelterCampaignHeld:'',shelterCampaignNote:'',
@@ -30,7 +30,10 @@ export function setupPowerInvestment(source,seed=powerInvestmentScene(),mode='pr
   context.saveShelter=x=>context.shelterState=x;
   const api=vm.runInNewContext(['shelterRooms','shelterBuildRules','campaignDefaults','shelterResources'].map(n=>
     source.match(new RegExp(`const ${n}\\s*=[^;]*;`))[0]).join('\n')+
+    part('  const shelterBlockKey=', '  function shelterRescueIdentity(')+
+    part('  function shelterGearIdentity(', '  function shelterUpgradeIdentity(')+
     part('  function shelterWorkerRate(','  function readShelter(')+
+    part('  function shelterAuxReserve(','  function shelterFits(')+
     part('  const staffRoomTypes =','  function shelterExploreStep(')+
     part('  function shelterCampaignSchedule(','  function shelterDailyClaimStep(')+
     part('  function shelterCampaignChoice(','  let shelterTripLookup=')+

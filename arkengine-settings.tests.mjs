@@ -286,6 +286,38 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
       await reloadStock();assert.equal(await evaluate(`${panel}.getElementById('stock-trade-limit').checkVisibility()`),true);
     } finally {await viewport({width:1280,height:900,deviceScaleFactor:1,mobile:false});}
   });
+  await t.test('一键托管：避难所首层无参数，窄屏并排启停，托管保留总暂停、预算和保护层',async()=>{
+    const old={build:false,upgrade:false,dig:false,budgetMode:'daily',scrapLimit:0,partsLimit:0,scrapReserve:240,partsReserve:5,
+      worldClaims:false,worldGrowth:true,worldStaff:true,worldLife:true,worldProduction:false,protectedFloors:[12,14,15],levelAll:false,sleep:false};
+    await setupShelter(paused+`localStorage.setItem('${shelterKey}',JSON.stringify(${JSON.stringify(old)}));
+      localStorage.setItem('arkengine:auto-shelter:enabled:v1','false');`);
+    const section=`${panel}.querySelector('[data-panel-section="shelter"]')`;
+    try{
+      await click('panel-settings');
+      await evaluate(`${section}.querySelector('summary').click();`);
+      for(const width of [320,375,1280]){
+        await viewport({width,height:667,deviceScaleFactor:1,mobile:false});
+        const result=await evaluate(`(()=>{
+          const s=${section},box=${panel}.querySelector('.box'),visible=e=>e.checkVisibility();
+          const buttons=[...s.querySelectorAll('button')].filter(visible);
+          const [a,b]=buttons.map(e=>e.getBoundingClientRect());
+          return [buttons.map(e=>e.textContent),[...s.querySelectorAll('input,select')].filter(visible).length,
+            a.top===b.top&&a.right<=b.left&&a.height>=44&&b.height>=44,box.scrollWidth<=box.clientWidth];
+        })()`);
+        assert.deepEqual(result,[['一键托管','开启避难所'],0,true,true],String(width));
+      }
+      assert.match(await evaluate(`${panel}.getElementById('shelter-preset-hint').textContent`),/零建设额度.*总开关仍暂停.*保留已关闭/);
+      assert.deepEqual(await evaluate(construction),old);
+      await evaluate(`${panel}.getElementById('shelter-preset').focus();`);
+      await pressEnter();
+      await until(()=>evaluate(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')==='true'`),'preset enabled shelter');
+      await reloadShelter();
+      assert.deepEqual(await evaluate(construction),old);
+      assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:optimize:v1')`),'true');
+      assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
+      assert.deepEqual(await evaluate('sm.calls'),[]);
+    }finally{await viewport({width:1280,height:900,deviceScaleFactor:1,mobile:false});}
+  });
   await t.test('精简首页：单行状态可展开，默认授权与报告收起，表单编号唯一',async()=>{
     await setupShelter(paused+`localStorage.setItem('arkengine:auto-farm:enabled:v1','true');`);
     const visible=id=>evaluate(`${panel}.getElementById('${id}').checkVisibility()`);

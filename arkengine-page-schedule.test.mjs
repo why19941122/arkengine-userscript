@@ -8,7 +8,7 @@ const part=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end));
 function setup(path='/farm'){
   const at=Date.parse('2026-11-19T12:00:00+08:00'),offers=[],navigations=[],storage=new Map();
   const context={clock:at,location:{pathname:path},farmState:{nextAt:at+360000,expeditionAt:at+2400000,expeditionReviewAt:at+3600000},
-    farmEnabled:true,shelterEnabled:true,shelterState:{nextAt:at+900000},stockLedger:{nextAt:at+300000},stockFault:false,
+    farmEnabled:true,farmWritesInFlight:0,shelterEnabled:true,shelterState:{nextAt:at+900000},stockLedger:{nextAt:at+300000},stockFault:false,
     stockEnabled:()=>true,stockCapacityWait:()=>false,stockCanConfirmHere:()=>false,stateFault:()=>false,
     stockHoldReason:()=>context.stockLedger.holdReason||context.stockLedger.note,
     cultivation:{dueAt:()=>at+360000},shelterPending:null,farmPlan:null,plan:null,claimWait:null,
@@ -25,6 +25,7 @@ function setup(path='/farm'){
   context.saveFarmState=state=>context.farmState=state;
   const api=vm.runInNewContext(part('  function rememberExpeditionTime(','  function overduePatrol(')+
     part('  function stockRejectedHoldDue(','  function stockRecoverRejectedHold(')+
+    part('  function farmReviewOnly(','  function deferFarmReview(')+
     part('  function scheduledVisits(','  function farmSnapshot(')+
     part('  function stockBack(','  function stockBackgroundCheck(')+part('  function maybeVisitStock(','  function readStock(')+
     part('  function maybeVisitShelter(','  function shelterFits(')+

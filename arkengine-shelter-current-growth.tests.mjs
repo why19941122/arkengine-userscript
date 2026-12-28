@@ -14,6 +14,9 @@ export async function currentGrowthTests({t,setupShelter,reloadShelter,evaluate,
   };
   await t.test('当前装备与每日浏览器：38人现场利用165号服装工坊制作并穿上闲置装备',async()=>{
     await setupShelter(scene({dailyGoals:true,craftDaily:true,combatGear:true},`
+      // 隔离每日制作，避免优先下挖或新工程用掉本次建设机会。
+      const construction=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));
+      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({...construction,build:false,upgrade:false,dig:false}));
       sm.dailyGoalRows=true;const s=sm.view.state;
       s.daily.picks=[{key:'win',target:7,reward:{scrap:440,parts:3,points:30}},
         {key:'baby',target:1,reward:{scrap:440,parts:3,points:30}},{key:'craft',target:1,reward:{scrap:440,parts:3,points:30}}];
@@ -26,6 +29,7 @@ export async function currentGrowthTests({t,setupShelter,reloadShelter,evaluate,
       'current workshop and rifle',160);
     const calls=await evaluate('sm.calls');assert.equal(calls.filter(a=>a.type==='craft').length,1);
     assert.ok(!calls.some(a=>a.type==='assign'&&[45,115,177].includes(a.residentId)),JSON.stringify(calls));
+    await drive('sm.view.state.residents.some(p=>p.outfitId===71&&p.roomId===165)','dress the active maker',45);
     assert.ok(await evaluate('sm.view.state.residents.some(p=>p.outfitId===71&&p.roomId===165)'));
   });
   await t.test('当前发展浏览器：38人现场先补水再让11和93回原宿舍，训练不被打断',async()=>{

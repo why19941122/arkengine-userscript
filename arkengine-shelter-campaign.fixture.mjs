@@ -98,6 +98,15 @@ export function researchView(view){
   tech.balances.alloySteel=world.craft.specialties[0].owned=3;
   return world;
 }
+export function worldRushView(){
+  const view=worldGrowthView(),s=view.state;
+  for(let floor=28;floor<=36;floor++)s.rooms.push({...s.rooms.find(r=>r.type==='elevator'),id:3000+floor,floor});
+  s.depth=36;
+  for(let i=0;i<3;i++)s.rooms.push({...s.rooms.find(r=>r.id===2004),floor:27+i,id:5100+i,col:2,width:6,level:3});
+  s.rooms.push({...s.rooms.find(r=>r.id===2004),floor:25,id:5200,col:6,type:'freight_hub',level:3});
+  return syncWorldLevel(view);
+}
+
 export function worldLevelStorageView(){
   const view=worldGrowthView(),{state}=view;
   const store=state.rooms.find(room=>room.id===2004);

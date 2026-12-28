@@ -549,8 +549,10 @@ export async function crossFeatureTests({t,setupFeatures,reloadFeatures,evaluate
     await drive(`location.pathname==='/farm'`,'yield to active farm reconciliation');
     assert.equal(await evaluate(shelfEnabled),'true');assert.equal(await evaluate('sm.calls.length'),0);assert.equal(await evaluate('km.calls.length'),0);
     assert.ok(await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-shelter:schedule:v1')).nextAt<=clock+60000`));
-    await drive(`localStorage.getItem('arkengine:auto-farm:enabled:v1')==='false'`,'farm original remains unknown');
-    assert.equal(await evaluate(farmPending),original);
+    await drive(`JSON.parse(${farmPending})?.reviewAt>clock`,'farm original reserved for read-only review');
+    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-farm:enabled:v1')`),'true');
+    const {reviewAt,reviewCount,...reserved}=JSON.parse(await evaluate(farmPending));
+    assert.deepEqual(reserved,JSON.parse(original));assert.equal(reviewCount,1);assert.ok(reviewAt>await evaluate('clock'));
     assert.equal(await evaluate(`fm.calls.filter(c=>['plant','harvest'].includes(c.type)).length`),0);
     await pulse(61000);await drive(`sm.calls.length===1&&${done}`,'remaining features resume without manual restart');
     assert.equal(await evaluate(shelfEnabled),'true');assert.equal(await evaluate('sm.calls.length'),1);assert.equal(await evaluate('km.calls.length'),1);

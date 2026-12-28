@@ -8,7 +8,7 @@ const coreSource=source.match(/^  function createSodaAuctionCore\(\) \{[^]*?^  }
 const runtime=source.slice(source.indexOf("  const AUCTION_PREF="),source.indexOf('  function auctionPanel()'));
 const now=Date.parse('2026-11-20T20:00:00+08:00');
 function setup(){
-  const storage=new Map(),reads=[],events=[];
+  const storage=new Map([['arkengine:auto-soda-auction:enabled:v2','true']]),reads=[],events=[];
   const context={clock:now,URL,AbortSignal,location:{origin:'https://fixture.invalid',pathname:'/shelter'},
     document:{baseURI:'https://fixture.invalid/'},objectState:value=>value!==null&&typeof value==='object'&&!Array.isArray(value),
     localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)},

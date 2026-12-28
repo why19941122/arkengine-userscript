@@ -79,6 +79,26 @@ export async function shelterConstructionTests({t,setupShelter,reloadShelter,eva
     if(bound){await pulse(6000);await pulse(15000);assert.equal(await evaluate(`${pending}?.id`),old.id);assert.deepEqual(await evaluate(calls),[]);}
     else {await drive(`${calls}.length===1&&!${pending}`,'fresh upgrade after unsent preparation',75);assert.equal(await evaluate(`${state}.constructionLedger.length`),1);}
   });
+  for(const variant of ['同房间','错楼层','错房号','重复标题','错宽度','错等级'])await t.test('升级标题同步：'+variant,async()=>{
+    await setupShelter(currentUpgrade+`sm.opened=0;
+      const open=openConstruction;window.openConstruction=(kind,target)=>{
+        open(kind,target);if(kind!=='upgrade')return;
+        sm.opened++;
+        const room=sm.view.state.rooms.find(r=>r.id===target),d=document.querySelector('[data-construction-dialog]'),h=d.querySelector('h2');
+        d.dataset.roomId=String(room.id+Number('${variant}'==='错房号'));
+        const floor=room.floor+Number('${variant}'==='错楼层');
+        h.textContent='第 '+floor+' 层 • #'+room.id+' • '+h.textContent.replace('·','∙').replace('×','x');
+        if('${variant}'==='重复标题')h.after(h.cloneNode(true));
+        if('${variant}'==='错宽度')h.textContent=h.textContent.replace('∙','x9 ∙');
+        if('${variant}'==='错等级')h.textContent=h.textContent.replace(/\\d+ 级$/,'9 级');
+      };`);
+    const ok=variant==='同房间';
+    await drive(ok?`${calls}.length===1&&!${pending}`:done,'upgrade title gate',80);
+    assert.equal(await evaluate('sm.opened'),1);
+    assert.equal(await evaluate(calls+'.length'),Number(ok));
+    assert.equal(await evaluate('sm.view.state.resources.scrap'),ok?100:300);
+    assert.equal(await evaluate(pending),null);
+  });
   await t.test('v136升级：原生二次确认只提交一次并核对扣款',async()=>{
     await setupShelter(currentUpgrade);
     await drive(`!!document.querySelector('[role="alertdialog"]')`,'current upgrade confirmation');

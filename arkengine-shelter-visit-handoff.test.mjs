@@ -10,7 +10,7 @@ function setup(){
   const c={shelterEntryAt:start,clock:start,shelterState:{vaultNo:77,nextAt:0},farmState:{expeditionAt:start+120000},
     shelterWork:null,shelterWorkConfirm:null,shelterPending:null,shelterBuildWork:null,shelterRecallWork:null,
     shelterStaffHold:false,shelterCampaignHeld:'',shelterExploreManualUntil:0,shelterConstructionDone:false,
-    shelterEnabled:true,enabled:true,farmEnabled:false,farmPlan:null,shelterRead:{model:{view:{vaultNo:77},state:{rooms:[],residents:[]}}},
+    shelterEnabled:true,enabled:true,farmEnabled:false,farmPlan:null,farmWritesInFlight:0,shelterRead:{model:{view:{vaultNo:77},state:{rooms:[],residents:[]}}},
     sessionStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},
     localStorage:{getItem:()=>null},log:{add(){}},shelterReload:()=>false,stateFault:()=>false,
     cancelShelterRead(){},cancelQueued(){},rememberExpeditionTime(){},travelLink:()=>({}),startNavigation(){},
@@ -18,7 +18,7 @@ function setup(){
     offer:(key,label,fn)=>offers.push({key,label,fn}),objectState:x=>x!==null&&typeof x==='object'&&!Array.isArray(x)};
   c.Date=class extends Date{static now(){return c.clock;}};
   const first=source.includes('  function shelterHandoffIdentity(')?'  function shelterHandoffIdentity(':'  function shelterVisitBudget(';
-  const api=vm.runInNewContext(part(first,'  function finishShelter(')+part('  function maybeVisitShelter(','  function shelterFits(')+
+  const api=vm.runInNewContext(part('  function farmReviewOnly(','  function deferFarmReview(')+part(first,'  function finishShelter(')+part('  function maybeVisitShelter(','  function shelterFits(')+
     '\n({budget:shelterVisitBudget,visit:maybeVisitShelter})',c);
   return {c,api,offers,storage,start};
 }

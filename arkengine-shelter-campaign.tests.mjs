@@ -81,6 +81,8 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     const starts=`sm.calls.filter(call=>call.type==='explore_start').map(call=>call.residentId)`;
     await drive(`${starts}.length===1&&${pending}===null`,'first finishing trip');
     assert.deepEqual(await evaluate(starts),[5]);
+    // 先等这一轮确实离开避难所，避免它在推进三小时和刷新之间切走模拟页面。
+    await drive(done,'finish the first shelter visit before moving to the return time');
     assert.equal(await evaluate(`${state}.campaign.trips[0].hours`),2);
     await evaluate(`const entry=sm.view.state.explorers[0];entry.recalledAt=entry.startedAt+7200000;
       entry.returnAt=entry.recalledAt+3600000;clock=entry.returnAt;sm.view.state.lastSettledAt=clock;
@@ -90,6 +92,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await drive(`${starts}.length===2&&${pending}===null`,'next trainee');
     assert.deepEqual(await evaluate(starts),[5,6]);
     assert.equal(await evaluate(`sm.calls.filter(call=>call.type==='explore_claim').length`),1);
+    await drive(done,'finish the return visit before reloading');
     await evaluate(`history.replaceState({},'','/shelter'+sm.fixtureSearch);renderShelter();`);
     await reloadShelter();await drive(done,'level rotation reload');
     assert.deepEqual(await evaluate(starts),[5,6]);
@@ -757,9 +760,10 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       s.residents.push({...structuredClone(s.residents[5]),id:7,name:'闲置居民7'});
       for(const person of s.residents.slice(5)){person.roomId=null;person.stats.int=7;}
       s.resources.parts=9;
+      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:false,upgrade:false,dig:false,scrapLimit:0,partsLimit:0,scrapReserve:0,partsReserve:100}));
       localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
       localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'保留返岗位',campaign:{
-        roles:[{id:5,room:91,role:'training',at:clock-600000,stat:'end',base:5,purpose:'production',until:clock+3600000,windowEnd:clock+168*3600000,destination:4}],
+        roles:[{id:5,room:91,role:'training',at:clock-600000,stat:'end',base:5,purpose:'production',until:clock+3600000,windowEnd:clock+168*3600000,destination:4,returning:true}],
         trips:[],attempts:[],heals:[],trainingRest:[]}}));`));
     await drive(`sm.view.state.residents.filter(person=>[6,7].includes(person.id)).every(person=>[4,90].includes(person.roomId))&&
       sm.view.state.residents.some(person=>person.roomId===90)&&!${pending}`,
@@ -2481,7 +2485,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     }
   });
   const workshopUpgradeScene=(view=workshopUpgradeView(),allowBuild=false)=>scene({},`sm.view=${JSON.stringify(view)};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
-    ${construction}localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
+    ${constructionSettings(false)}localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
     localStorage.setItem('arkengine:auto-shelter:population:v1','30');localStorage.setItem('arkengine:auto-shelter:level-target:v1','10');
     const wc=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));wc.build=${allowBuild};
     localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(wc));
@@ -2573,7 +2577,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     s.residents.push(trainee);
     s.rooms.push({...s.rooms[0],id:9000,type:'training',width:1,level:1,floor:6,col:2,trainStat:'end',stored:0});
     const schedule=${state};schedule.campaign.roles.push({id:999,room:9000,role:'training',at:clock,stat:'end',base:5,
-      purpose:'production',until:clock+3600000,windowEnd:clock+168*3600000,destination:1010});
+      purpose:'production',until:clock+3600000,windowEnd:clock+168*3600000,destination:1010,returning:true});
     localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify(schedule));
     const cfg=JSON.parse(localStorage.getItem('${key}'));cfg.training=true;cfg.trainTarget=10;
     localStorage.setItem('${key}',JSON.stringify(cfg));}`;
@@ -2660,8 +2664,11 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
       localStorage.setItem('arkengine:auto-shelter:population:v1','30');localStorage.setItem('arkengine:auto-shelter:level-target:v1','10');`);
   };
+  // 生产模式验证已选工程的扩产。人口模式在未完成就业和养育时继续保留预算。
+  const productionWorkshopScene=()=>workshopPowerChainScene(undefined,false)+
+    "localStorage.setItem('arkengine:auto-shelter:staff:v1','production');";
   await t.test('工坊扩建供电接续浏览器：保留原工程生产者与联合供电，实际开工且刷新不重复',async()=>{
-    await setupShelter(workshopPowerChainScene());
+    await setupShelter(productionWorkshopScene());
     const before=await evaluate(`${state}.constructionLedger.map(r=>r.id)`);
     await settle('build workshop without displacing original production');
     const calls=await evaluate('sm.calls'),index=calls.findIndex(c=>c.type==='build'&&c.room==='workshop');
@@ -2678,7 +2685,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
 
   await t.test('供水施工备料稳定浏览器：停产期间保留原生产者与工坊，完工后继续实际建设',async()=>{
-    await setupShelter(workshopPowerChainScene()+`Object.assign(sm.view.state.rooms.find(r=>r.id===3),{level:2,upgradeAt:clock+3600000});sm.view.progress.score-=3;`);
+    await setupShelter(productionWorkshopScene()+`Object.assign(sm.view.state.rooms.find(r=>r.id===3),{level:2,upgradeAt:clock+3600000});sm.view.progress.score-=3;`);
     await settle('water construction retains original material shift');
     assert.equal(await evaluate('sm.calls.filter(c=>["assign","build","upgrade","dig"].includes(c.type)).length'),0,JSON.stringify(await diagnose()));
     assert.equal(await evaluate('sm.view.state.residents.find(p=>p.id===5).roomId'),4);
@@ -2779,7 +2786,9 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
 
   await t.test('换位备料接续浏览器：先完成已有换位，六人工坊不撤补，刷新后材料齐备才升级',async()=>{
-    await setupShelter(workshopPowerChainScene('arkengine-shelter-swap-material.fixture.json'));
+    await setupShelter(workshopPowerChainScene('arkengine-shelter-swap-material.fixture.json',false)+`
+      const budget=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));budget.budgetMode='daily';
+      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(budget));`);
     const workers=await evaluate('sm.view.state.residents.filter(p=>[50,1010,1012].includes(p.roomId)).map(p=>({id:p.id,room:p.roomId}))');
     // 满员优化可能需要多轮；等已确认的换位全部完成，不把单轮动作上限视为收敛。
     for(let round=0;round<4;round++){
@@ -2983,8 +2992,16 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate(`${state}.campaign.roles.filter(r=>r.role==='workshop').length`),10);
   });
 
+  // 保证回收站已经升满、供电可同时负担工坊和餐厅，隔离原工程绑定检查。
+  const expansionScene=()=>workshopPowerChainScene('arkengine-shelter-expansion-binding.fixture.json',false)+`{
+    const vault=sm.view.state,recycler=vault.rooms.find(r=>r.id===4);
+    recycler.level=3;sm.view.progress.score+=recycler.width;
+    for(const p of vault.residents.filter(p=>p.roomId===1))p.stats.str+=1;
+    localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
+    localStorage.setItem('arkengine:auto-shelter:optimize:v1','false');
+  }`;
   await t.test('工坊扩产原工程绑定浏览器：六人已在岗时建房确认记录餐厅目标，刷新后继续原升级',async()=>{
-    await setupShelter(workshopPowerChainScene('arkengine-shelter-expansion-binding.fixture.json'));
+    await setupShelter(expansionScene());
     assert.equal(await evaluate(`${state}.campaign.materials`),undefined);
     const before=await evaluate(`${state}.constructionLedger.map(r=>r.id)`);
     await settle('confirmed expansion binds its original diner project');
@@ -3011,7 +3028,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
 
   await t.test('工坊扩产原工程绑定浏览器：开窗后最终等级改变，即使工坊造价相同也撤销旧目标',async()=>{
-    await setupShelter(workshopPowerChainScene('arkengine-shelter-expansion-binding.fixture.json'));
+    await setupShelter(expansionScene());
     await drive('!!document.querySelector("[data-construction-dialog]")','expansion binding before level change');
     const before=await evaluate(`${state}.constructionLedger.map(r=>r.id)`);
     await evaluate(`const input=${panel}.getElementById('shelter-level-target');input.value='13';input.dispatchEvent(new Event('change',{bubbles:true}));`);
@@ -3023,7 +3040,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
 
   await t.test('工坊扩产原工程绑定浏览器：开工结果未知只保存原请求目标，不提前绑定或改投宿舍',async()=>{
-    await setupShelter(workshopPowerChainScene('arkengine-shelter-expansion-binding.fixture.json'));
+    await setupShelter(expansionScene());
     await drive('!!document.querySelector("[data-construction-dialog]")','expansion binding build window');
     await evaluate("sm.mode='unknown';");await drive('sm.calls.some(c=>c.type==="build")','original workshop expansion submitted');
     const saved=await evaluate(pending),count=await evaluate('sm.calls.length');
@@ -3096,7 +3113,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     const employmentBudget=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));
     employmentBudget.scrapReserve=100;localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(employmentBudget));`;
   await t.test('高等级供电备料浏览器：持续模式释放工坊后实际补建发电，不反复召回杨初一',async()=>{
-    await setupShelter(workshopPowerChainScene('arkengine-shelter-late-power-material.fixture.json')+`
+    await setupShelter(workshopPowerChainScene('arkengine-shelter-late-power-material.fixture.json',false)+`
       const budget=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));budget.scrapReserve=100;
       localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(budget));
       localStorage.setItem('arkengine:auto-shelter:level-target:v1','auto');
@@ -3729,8 +3746,9 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
   await t.test('高等级备料浏览器：普通就业完成但无可执行工程时不为备选升级建工坊，刷新保持生产',async()=>{
     await setupShelter(scene({},`sm.view=${JSON.stringify(upperStageView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
-      sm.view.state.resources.scrap=2000;${construction}
-      localStorage.setItem('arkengine:auto-shelter:staff:v1','production');`));
+      sm.view.state.resources.scrap=2000;${constructionSettings(false)}
+      localStorage.setItem('arkengine:auto-shelter:level-target:v1','7');
+      localStorage.setItem('arkengine:auto-shelter:staff:v1','population');`));
     await settle('level-seven materials scheduled');
     const calls=await evaluate('sm.calls');
     assert.ok(calls.length>0&&calls.every(c=>c.type==='assign'),JSON.stringify(await diagnose()));
@@ -3746,7 +3764,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await setupShelter(scene({},`sm.view=${JSON.stringify(upperStageView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
       // Derive a real productive upgrade, independent of incomplete point-only routes.
       sm.view.state.rooms.find(r=>r.id===4).level=2;sm.view.progress.score-=3;
-      sm.view.state.resources.scrap=2500;${construction}
+      sm.view.state.resources.scrap=2500;${constructionSettings(false)}
       localStorage.setItem('arkengine:auto-shelter:staff:v1','production');`));
     await settle('productive upgrade builds missing workshop');
     const build=await evaluate(`sm.calls.find(c=>c.type==='build'&&c.room==='workshop')`);
@@ -4245,7 +4263,9 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
   await t.test('每日制作浏览器：已有工坊和值班者时只做一次0档，共用额度且未知结果不重放',async()=>{
     for(const mode of ['success','unknown']){
-      await setupShelter(scene({dailyGoals:true,craftDaily:true},`${construction}
+      await setupShelter(scene({dailyGoals:true,craftDaily:true},`${constructionSettings(false)}
+        // 先落实回收空岗，未知回执只注入目标制作请求。
+        s.residents[5].roomId=4;
         sm.mode='${mode}';s.daily.day=new Date(clock+8*3600000).toISOString().slice(0,10);
         s.daily.picks=[{key:'craft',target:1,reward:{scrap:400,parts:3,points:30}},
           {key:'win',target:4,reward:{scrap:400,parts:3,points:30}},{key:'baby',target:1,reward:{scrap:400,parts:3,points:30}}];
@@ -5217,10 +5237,11 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.deepEqual(await evaluate(`sm.calls.map(call=>[call.type,call.roomId])`),[['rescue_incident',90],['rescue_incident',90],['assign',5]]);
     assert.equal(await evaluate('sm.view.state.residents[1].roomId'),5);assert.equal(await evaluate(pending),null);
   });
-  const workshopScene=scene({},`${construction}localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
+  const workshopScene=scene({},`${constructionSettings(false)}localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
     s.rooms.find(r=>r.id===4).level=2;s.residents[4].roomId=4;s.residents[5].roomId=5;s.resources.parts=0;`);
   await t.test('工坊健康浏览器：成长后血量比例低于90%仍按普通调岗补员，刷新不重复',async()=>{
-    await setupShelter(workshopScene+`for(const p of s.residents){p.xp=300;p.stats.end=6;p.hp=100;}
+    await setupShelter(workshopScene+`localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:false,upgrade:false,dig:false,scrapLimit:0,partsLimit:0,scrapReserve:0,partsReserve:100}));
+      for(const p of s.residents){p.xp=300;p.stats.end=6;p.hp=100;}
       s.rooms.push({...s.rooms[0],id:90,type:'workshop',floor:2,col:4,level:1});`);
     await settle('grown residents staff workshop without invented healing');
     const workers=await evaluate(`${state}.campaign.roles.filter(r=>r.role==='workshop')`);
@@ -5333,7 +5354,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   });
   await t.test('工坊库存浏览器：建设关闭仍补100，刷新不重复，达标返岗并在消耗后补充',async()=>{
     await setupShelter(workshopScene+`s.resources.parts=44;s.rooms.push({...s.rooms[0],id:90,type:'workshop',floor:2,col:4,level:1});
-      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:false,upgrade:false,dig:false,budgetMode:'daily',scrapLimit:0,partsLimit:0,scrapReserve:100,partsReserve:0}));`);
+      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:false,upgrade:false,dig:false,budgetMode:'daily',scrapLimit:0,partsLimit:0,scrapReserve:100,partsReserve:100}));`);
     await settle('workshop staffed');const workers=await evaluate(`${state}.campaign.roles.filter(r=>r.role==='workshop')`);
     assert.equal(workers.length,2,JSON.stringify(await diagnose()));assert.ok(workers.every(r=>r.room===90));
     await reloadCampaign();await settle('workshop role survives reload');
@@ -5352,7 +5373,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   await t.test('工坊库存浏览器：缺件时保护90%训练，供料低于保留量不调人',async()=>{
     for(const reason of ['training','scrap']){
       await setupShelter(workshopScene+`s.resources.parts=44;s.rooms.push({...s.rooms[0],id:90,type:'workshop',floor:2,col:4,level:1});
-        localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:false,upgrade:false,dig:false,budgetMode:'daily',scrapLimit:0,partsLimit:0,scrapReserve:100,partsReserve:0}));
+        localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:false,upgrade:false,dig:false,budgetMode:'daily',scrapLimit:0,partsLimit:0,scrapReserve:100,partsReserve:100}));
         ${reason==='scrap'?'s.resources.scrap=100;':`const config=JSON.parse(localStorage.getItem('${key}'));config.training=true;localStorage.setItem('${key}',JSON.stringify(config));
           s.rooms.push({...s.rooms[0],id:91,type:'training',trainStat:'end',floor:3,col:2,level:1});
           s.rooms.find(room=>room.id===4).width=2;
@@ -5371,7 +5392,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     // 当前阶段先给闲置成人建回收岗位；一次访问只开工一项，下一次再接续工坊。
     if(!await evaluate(`sm.calls.some(a=>a.type==='build'&&a.room==='workshop')`)){
       assert.equal(await evaluate(`sm.calls.filter(a=>a.type==='build'&&a.room==='scrap').length`),1);
-      await reloadCampaign();await settle('workshop follows the backed employment project');
+      await reloadCampaign();await evaluate(`${panel}.getElementById('shelter-check').click();`);await settle('workshop follows the backed employment project');
     }
     assert.ok(await evaluate(`sm.calls.some(a=>a.type==='build'&&a.room==='workshop')`),JSON.stringify(await diagnose()));
     assert.equal(await evaluate(`sm.calls.filter(a=>a.type==='build'&&a.room==='workshop').length`),1);
@@ -5381,7 +5402,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.ok(worker,JSON.stringify(await diagnose()));
     await evaluate(`sm.view.state.resources.scrap=0;${panel}.getElementById('shelter-check').click();`);await settle('insufficient feed releases workshop');
     assert.equal(await evaluate(`${state}.campaign.roles.filter(r=>r.role==='workshop').length`),0);
-    await reloadCampaign();await evaluate(`document.activeElement?.blur();`);
+    await reloadCampaign();await evaluate(`document.querySelector('button:not(:disabled)').focus();`);
     await trustedStaffKey();
     await evaluate(`(async()=>{await shelterAct({type:'assign',residentId:${worker.id},roomId:${room}});})()`);
     const count=await evaluate('sm.calls.length');await pulse(30000);
@@ -5393,7 +5414,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     for(const limit of [0,100]){
       await setupShelter(workshopScene+`s.resources.parts=15;
         s.rooms.push({...s.rooms[0],id:90,type:'workshop',floor:2,col:4,level:1});
-        const cfg=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));cfg.partsReserve=10;cfg.partsLimit=${limit};
+        const cfg=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));cfg.budgetMode='daily';cfg.partsReserve=100;cfg.partsLimit=${limit};
         localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(cfg));`);
       await settle('parts reserve with budget '+limit);
       const calls=await evaluate(`sm.calls.filter(a=>a.type==='assign'&&a.roomId===90)`);
@@ -5407,7 +5428,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       await setupShelter(`sm.view=${JSON.stringify(levelGateView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
         sm.view.state.residents[14].roomId=4;sm.tutorial=false;sm.dailyIncomplete=true;sm.achievementIncomplete=true;
         localStorage.setItem('${key}',JSON.stringify(${JSON.stringify(defaults)}));
-        ${construction}const cfg=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));cfg.scrapLimit=${limit};localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(cfg));`);
+        ${constructionSettings(false)}const cfg=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));cfg.scrapLimit=${limit};localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(cfg));`);
       await settle('level gate construction budget '+limit);
       const calls=await evaluate(`sm.calls.filter(a=>a.type==='upgrade'||a.type==='build'||a.type==='dig')`);
       if(limit===100)assert.equal(calls.length,0);else {assert.equal(calls.length,1);assert.equal(calls[0].type,'upgrade');}
@@ -5575,6 +5596,27 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   const reserveScene=`Object.assign(s,${JSON.stringify(reserveView.state)});s.lastSettledAt=clock;sm.ui20261121=true;
     sm.view.drops=${JSON.stringify(reserveView.drops)};sm.view.env.unlockedTechs=['tech_drone_network'];
     sm.view.progress=${JSON.stringify(reserveView.progress)};`;
+  await t.test('大世界优化：六次真实出发回执记录两席冲刺四席追赶，避开保护层，刷新保留',async()=>{
+    await setupShelter(scene(scoutFlags,reserveScene+`
+      localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
+      localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
+      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:false,upgrade:false,dig:false,
+        worldLife:true,worldGrowth:true,worldStaff:true,worldProduction:false,worldClaims:true,levelAll:true,
+        protectedFloors:[1,2],scrapLimit:0,partsLimit:0,scrapReserve:100,partsReserve:0}));`));
+    await drive(`${state}?.campaign?.trips?.length===6&&${pending}===null`,'six confirmed rotations',260);
+    const trips=await evaluate(`${state}.campaign.trips`),visits=await evaluate(`${state}.campaign.levelingVisits`);
+    assert.equal(trips.filter(t=>t.lane==='sprint').length,2);
+    assert.equal(trips.filter(t=>t.lane==='catchup').length,4);
+    assert.equal(new Set(visits.map(r=>r.id)).size,6);
+    for(const trip of trips){
+      const p=reserveView.state.residents.find(p=>p.id===trip.resident);
+      assert.ok(p.xp<7203&&visits.some(row=>row.id===p.id&&row.count===1));
+      assert.ok(!reserveView.state.rooms.some(r=>r.id===p.roomId&&r.floor<=2));
+    }
+    await reloadCampaign();
+    assert.deepEqual(await evaluate(`${state}.campaign.trips`),trips);
+    assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='explore_start').length`),6);
+  });
   await t.test('大世界汽水：200人小幅盈余时依次派满六人，保留基础生产和最后一名回收工',async()=>{
     await setupShelter(scene(scoutFlags,reserveScene));
     await drive(`sm.calls.length>=6&&${pending}===null`,'world modest surplus departure',240);

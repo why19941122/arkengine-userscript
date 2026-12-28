@@ -87,11 +87,15 @@ export async function stockRetentionTests({t,setupStock,reloadStock,evaluate,unt
     const first=await evaluate('window.__arkTestLogs.export()');
     assert.equal(first.shelterDiagnosticCoverage.completeRounds,2);
     assert.equal(first.shelterDiagnosticCoverage.summaries.missing,0);
-    assert.ok(first.stockObservationCoverage.droppedReadings>0,'容量不足时先淘汰更早的同级行情');
+    assert.equal(first.stockObservationCoverage.droppedReadings,0,'快照使用独立额度，原行情应全部保留');
     assert.ok(first.estimatedEventBytes<=first.budgetBytes);
     await evaluate(`(async()=>{for(let i=0;i<12;i++)await retentionPut(clock++,'new-'+i,{price:1300+i,padding:'x'.repeat(1900000)});})()`);
+    const pressure=await evaluate(`(async()=>{const log=await window.__arkTestLogs.export();
+      return [log.stockObservationCoverage.droppedReadings,log.shelterDiagnosticCoverage.completeRounds];})()`);
+    assert.ok(pressure[0]>0,'行情超限应报告损失');assert.equal(pressure[1],2,'行情淘汰不影响避难所现场');
+    await evaluate(`(async()=>{for(let i=0;i<12;i++)await putShelter('overflow-'+i,'x'.repeat(1900000));})()`);
     const last=await evaluate('window.__arkTestLogs.export()');
-    assert.equal(last.shelterDiagnosticCoverage.summaries.missing,2,'整条摘要消失也必须可见');
+    assert.ok(last.shelterDiagnosticCoverage.summaries.missing>=2,'整条摘要消失也必须可见');
     assert.ok(last.warnings.some(w=>/摘要.*未保留/.test(w)));
     assert.equal(last.criticalEventCoverage.droppedEvents,0);
     assert.equal(last.days.flatMap(d=>d.events).filter(e=>e.receiptId==='preserved-receipt').length,1);

@@ -15,6 +15,20 @@ export async function farmRecoveryTests({t,setupFarm,evaluate,drive,pulse}) {
     assert.equal(events.filter(event=>event.type==='farm-harvest-confirmed').length,0);
   });
   const state="JSON.parse(localStorage.getItem('arkengine:auto-farm:schedule:v1'))";
+  await t.test('夜间阻塞修复：刷新后田地迟到，原收获预约只读复核，不关农场、不重复提交',async()=>{
+    const pending="JSON.parse(sessionStorage.getItem('arkengine:auto-farm:pending:v1'))";
+    await setupFarm(`addRuns(6);fm.crops=[{plot:1,key:'crop-0',name:'小麦',at:clock-60000}];
+      sessionStorage.setItem('arkengine:auto-farm:pending:v1',JSON.stringify({action:'harvest',plots:[1],at:clock-50000,reloaded:true}));
+      const drawFarm=window.renderFarm;window.noFields=true;
+      window.renderFarm=()=>{drawFarm();if(noFields)document.querySelector('details')?.remove();};`,'/farm');
+    await pulse(17000);
+    await drive(`location.pathname==='/activities/expedition'&&${pending}?.reviewAt>clock`,'farm yields to other activities');
+    assert.notEqual(await evaluate("localStorage.getItem('arkengine:auto-farm:enabled:v1')"),'false');
+    await evaluate(`noFields=false;clock=${pending}.reviewAt+1;fm.crops[0].at=clock+600000;renderExp()`);
+    await pulse();
+    await drive(`!${pending}`,'new crop independently confirms old harvest');
+    assert.equal(await evaluate("fm.calls.filter(x=>x.type==='plant'||x.type==='harvest').length"),0);
+  });
   const noDialog="!document.querySelector('[role=dialog],[role=alertdialog]')";
   const twoClosers=`const open=openSeeds;window.openSeeds=()=>{open();const dialog=document.querySelector('[role=dialog]');
     const header=document.createElement('header');const close=document.createElement('button');

@@ -32,19 +32,55 @@ test('慢读让路定时：无页面变化时也在农场到期或远征交接�
   context.shelterVisitPeriod=null;context.shelterController.dialogOnly=true;assert.equal(wake(),Infinity);
   context.shelterController=null;assert.equal(wake(),Infinity);
 });
+test('避难所慢响应头：只为正文保留一次有限余量，过期、取消和换页后不续期',()=>{
+  const ctx={clock:1000000,readSessions:new Set(),AbortController,DOMException,clearTimeout(){},setTimeout:()=>1};
+  ctx.Date=class extends Date{static now(){return ctx.clock;}};
+  const start=vm.runInNewContext(functionSource('createReadSession')+'\ncreateReadSession',ctx);
+  for(const [duration,headers,expected] of [[12000,50,12000],[12000,7500,17500],[12000,11829,18000],
+      [18000,17000,24000],[24000,21000,24000],[12000,12000,12000]]){
+    const request=start(duration);ctx.clock+=headers;request.reserveBodyTime();
+    assert.equal(request.deadline-request.startedAt,expected);
+    ctx.clock+=500;request.reserveBodyTime();assert.equal(request.deadline-request.startedAt,expected);
+    ctx.clock=request.deadline;assert.equal(request.poll(),false);assert.equal(request.cancelReason,'deadline');
+    request.close();
+  }
+  for(const mode of ['abort','page']){
+    let active=true;const request=start(12000,()=>active);
+    ctx.clock+=11000;if(mode==='abort')request.abort();else active=false;
+    request.reserveBodyTime();assert.equal(request.deadline-request.startedAt,12000);assert.equal(request.poll(),false);
+    request.close();
+  }
+  assert.equal(ctx.readSessions.size,0);
+});
+test('夜间慢读：跨刷新只继承本避难所五分钟内的超时窗口，三次快速读取后回落',()=>{
+  const storage=new Map(),ctx={clock:1000000,shelterState:{vaultNo:9},shelterPending:null,
+    sessionStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)}};
+  ctx.Date=class extends Date{static now(){return ctx.clock;}};
+  const load=()=>vm.runInNewContext("const shelterBlockKey='blocks',shelterSpeed={windowMs:12000,until:0,fast:0};let shelterBlocks;"+
+    ['shelterBlockLedger','shelterBlockSave','shelterReadWindow','shelterReadTiming','observeShelterSpeed'].map(functionSource).join('\n')+
+    '\n({read:shelterReadWindow,observe:observeShelterSpeed})',{...ctx});
+  const timeout={startedAt:ctx.clock-12000,deadline:ctx.clock,cancelReason:'deadline'};
+  let api=load();assert.equal(api.read(),12000);api.observe(timeout);
+  ctx.clock+=1000;assert.equal(load().read(),18000);
+  ctx.shelterState.vaultNo=10;assert.equal(load().read(),12000);
+  ctx.shelterState.vaultNo=9;api=load();
+  for(let i=0;i<3;i++)api.observe({startedAt:ctx.clock-500,deadline:ctx.clock+17000});
+  assert.equal(load().read(),12000);api.observe(timeout);assert.equal(load().read(),18000);
+  ctx.clock+=300001;assert.equal(load().read(),12000);
+});
 test('阻塞接续定时：页面静止时按最早检查点唤醒，过期项不空转，暂停时撤销定时',()=>{
   const start=1000000,context={now:start,enabled:true,pageFrozen:false,onPage:()=>true,schedule(){},
     setTimeout:(_callback,delay)=>delay,clearTimeout(){},armWakeup:at=>context.wakeAt=at,idleWakeCadence:()=>60000,
-    auctionToggle:{checked:false},queued:null,nextStepAt:0,cultivation:{nextWakeAt:()=>null},shelterReadAt:0,
+    auctionToggle:{checked:false},queued:null,navigation:null,nextStepAt:0,cultivation:{nextWakeAt:()=>null},shelterReadAt:0,
     shelterReadYieldAt:()=>Infinity,shelterWatchAt:0,farmState:{expeditionAt:start+36000},shelterState:{},stockLedger:{},
     inWorkshop:()=>false,inShelter:()=>true,stockController:null,stockRead:null,stockReadFailures:0,idleWait:null,
     farmReadNextAt:0,farmEnabled:false,claimWait:null,readSessions:[],shelterUiWait:null,shelterExploreManualUntil:start+28000,
-    shelterVisitPeriod:{cardWaitAt:start},shelterExploreLookup:new Map([['returning',start]]),shelterWork:null,
+    shelterVisitPeriod:{cardWaitAt:start,limitAt:start+32001,finishAt:start+62001},shelterExploreLookup:new Map([['returning',start]]),shelterWork:null,
     shelterWorkConfirm:{waitControl:'confirm',visibleWaitAt:start,controlWaitAt:start},shelterBuildWork:null,
     shelterRecallWork:null,shelterSocialWork:null,shelterRescueWork:null};
   context.Date=class extends Date{static now(){return context.now;}};
   const arm=vm.runInNewContext(functionSource('scheduleNextEvent')+'\nscheduleNextEvent',context);
-  for(const elapsed of [5000,7000,15000,21000,28000,36000,60000]){
+  for(const elapsed of [5000,7000,15000,21000,28000,32001,36000,60000,62001]){
     arm();assert.equal(context.wakeAt,start+elapsed);assert.equal(context.schedule.nextTimer,context.wakeAt-context.now);
     context.now=context.wakeAt;
   }

@@ -474,7 +474,7 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     await pulse(1000);await evaluate(`document.querySelector('a[href="/shelter"]').click();history.replaceState({},'','/shelter'+${JSON.stringify(fixtureSearch)});`);
     await reloadShelter();await drive(done,'preferred build survives reload');
     assert.match(await evaluate(`${state}.development`),/下一步：.*新建一格废料回收站/);
-    await evaluate(`sm.view.state.residents.find(p=>p.id===9).roomId=5;${panel}.getElementById('shelter-check').click();`);
+    await evaluate(`sm.view.state.residents.find(p=>p.id===9).locked=true;${panel}.getElementById('shelter-check').click();`);
     await drive(`location.pathname==='/shelter'`,'review unavailable idle worker');await drive(done,'upgrade materials become relevant');
     advice=await evaluate(`${state}.development`);assert.match(advice,/备选升级至少还缺 15 零件/);assert.match(advice,/新建一格工坊/);
     const next=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>e.type==='shelter-check').at(-1).data.developmentNext`);
@@ -493,6 +493,27 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
       assert.ok(await evaluate(`sm.calls.some(c=>c.type==='${action}')`));
       assert.equal(await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>e.type==='shelter-ui-ready').length`),1);
     }
+  });
+  await t.test('避难所页签等待：同一避难所连续缺主入口会刷新，冷却中让路，恢复后只收一次',async()=>{
+    const prior=`const key='arkengine:auto-shelter:blocks:v1';
+      sessionStorage.setItem(key,JSON.stringify({vault:sm.view.vaultNo,at:clock,total:0,
+        rows:[{kind:'tabs',target:0,identity:'main',failures:1,blockedMs:0,retryAt:clock}]}));`;
+    await setupShelter(`${quiet}sm.view.state.rooms[0].stored=30;${lateTab('避难所')}${prior}
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:clock,note:'上轮主入口缺失',vaultNo:sm.view.vaultNo}));`);
+    await until(async()=>/等待避难所.*页签/.test(await expStatus()),'missing main tab again');
+    await pulse(16000).catch(()=>{});
+    await until(()=>evaluate(`JSON.parse(sessionStorage.getItem('arkengine:auto-shelter:blocks:v1'))?.uiReloadAt>0`).catch(()=>false),'reload marker persisted');
+    const marker=await evaluate(`JSON.parse(sessionStorage.getItem('arkengine:auto-shelter:blocks:v1')).uiReloadAt`);
+    await setupShelter(`${quiet}sm.view.state.rooms[0].stored=30;${lateTab('避难所')}${prior}
+      sessionStorage.setItem(key,JSON.stringify({...JSON.parse(sessionStorage.getItem(key)),uiReloadAt:clock-30000}));
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:clock,note:'上轮主入口缺失',vaultNo:sm.view.vaultNo}));`);
+    await until(async()=>/等待避难所.*页签/.test(await expStatus()),'missing within cooldown');
+    await pulse(16000);await drive(done,'yield while reload is cooling down');
+    assert.ok(marker>0);assert.deepEqual(await evaluate('sm.calls'),[]);
+    assert.ok(await evaluate(`${state}.nextAt-clock>90000`));
+    await evaluate('sm.delayedTab=false;');await pulse(125000);await drive("sm.calls.length===1&&"+done,'recover previous blocked visit');
+    assert.deepEqual(await evaluate('sm.calls.map(a=>a.type)'),['collect_all']);
+    assert.equal(await evaluate(`JSON.parse(sessionStorage.getItem('arkengine:auto-shelter:blocks:v1')).rows.some(r=>r.kind==='tabs')`),false);
   });
   await t.test('避难所页签等待：持续缺失只等十五秒，记录未检查产出并返回远征，不连续请求',async()=>{
     await setupShelter(`${quiet}${diagnostics}sm.view.state.rooms[0].stored=30;${lateTab('避难所')}

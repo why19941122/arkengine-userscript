@@ -162,6 +162,10 @@ window.fetch=async (url,options)=>{
      const merge=sm.mergeStorage&&a.room==='storage'&&s.rooms.find(room=>room.type==='storage'&&room.floor===a.floor&&room.col+room.width===a.col&&room.level===1&&!room.separate);
      if(merge)merge.width++;
      else s.rooms.push({id:Math.max(...s.rooms.map(r=>r.id))+1,type:a.room,trainStat:a.trainStat,floor:a.floor,col:a.col,width:1,level:1,stored:0,builtAt:clock+(s.builderHired?480000:600000),upgradeAt:null,incident:null,unpowered:false});
+   } else if(sm.simulateSleep&&a.type==='set_room_sleeping'){
+     const room=s.rooms.find(r=>r.id===a.roomId);
+     if(!room||room.sleeping!==false||a.sleeping!==true||s.residents.some(p=>p.roomId===room.id))throw Error('错误休眠');
+     room.sleeping=true;
    } else if(a.type==='repair_room'){
      const r=s.rooms.find(room=>room.id===a.roomId),units=r.width*r.level*(sm.repairFactor??1);
      const scrap=Math.max(30,Math.round(120*units)),parts=Math.max(1,Math.round(3*units));
@@ -306,6 +310,7 @@ window.openConstruction=(kind,target)=>{
    const base=fixtureRoomPrices[r.type],parts=r.level===1?0:15*r.width;
    const management=sm.collapsedManagement?document.createElement('details'):d;
    if(management!==d){management.innerHTML='<summary>管理</summary>';d.append(management);}
+   if(sm.simulateSleep&&r.sleeping===false)actionButton(management,'休眠房间',{type:'set_room_sleeping',roomId:r.id,sleeping:true});
    if(r.damaged){
      const units=r.width*r.level*(sm.repairFactor??1),scrap=Math.max(30,Math.round(120*units))+(sm.wrongRepairPrice||0),parts=Math.max(1,Math.round(3*units));
      actionButton(management,'立即维修（'+scrap.toLocaleString('en-US')+' 废料 · '+parts+' 零件）',{type:'repair_room',roomId:r.id});

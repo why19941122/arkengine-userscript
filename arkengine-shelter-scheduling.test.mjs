@@ -362,11 +362,34 @@ test('换位备料接续：已有空宿舍升级在两人换位期间保留备�
   assert.ok(!after.p.next.project.blocks.some(reason=>reason.includes('换位')));
 });
 
+test('增长期备料：提高人口目标后接续同一空房，换位期间材料齐备也不开工',()=>{
+  const snapshot=JSON.parse(readFileSync(new URL('./arkengine-shelter-swap-material.fixture.json',import.meta.url),'utf8'));
+  const {v,context,api,plan}=setup(snapshot.view,false);
+  context.shelterState=snapshot.state;context.shelterPopulationTarget=200;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
+  const first=plan();
+  assert.equal(first.p.retainedProject?.id,1006);
+  assert.ok(!first.c.actions.some(a=>a.role==='workshop-release'));
+  v.state.resources.parts=first.p.retainedProject.cost.parts;
+  context.shelterState.constructionLedger=[];
+  const ready=plan();
+  assert.match(ready.p.retainedProject.blocks.join('；'),/换位/);
+  assert.equal(api.allowance(ready.p.retainedProject,ready.m,context.shelterConstruction,context.shelterState,null,v.serverTime),'当前项目尚未满足开工条件');
+  context.shelterState.swap=null;
+  const after=plan();
+  assert.equal(after.p.retainedProject?.id,1006);
+  assert.equal(api.allowance(after.p.retainedProject,after.m,context.shelterConstruction,context.shelterState,null,v.serverTime),'');
+});
+
 test('换位备料边界：目标取消、关闭人员、房间入住或出现待产时不保留空房投资，供给不足仍释放工坊',()=>{
-  for(const kind of ['target','off','occupied','birth','pending','hold','family','stale-material','other-vault','supply']){
+  for(const target of [30,200])for(const kind of ['target','off','occupied','birth','pending','hold','family','stale-material','other-vault','supply',
+      ...(target===200?['no-upgrade','no-record','food','child']:[])]){
     const snapshot=JSON.parse(readFileSync(new URL('./arkengine-shelter-swap-material.fixture.json',import.meta.url),'utf8'));
     const {v,context,plan}=setup(snapshot.view,false),s=v.state;
-    context.shelterState=snapshot.state;context.shelterPopulationTarget=30;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
+    context.shelterState=snapshot.state;context.shelterPopulationTarget=target;context.shelterOptimize=true;context.shelterConstruction.scrapReserve=0;
+    if(kind==='no-upgrade')context.shelterConstruction.upgrade=false;
+    if(kind==='no-record')delete context.shelterState.campaign.materials;
+    if(kind==='food')s.resources.food=5;
+    if(kind==='child')s.residents.at(-1).adultAt=v.serverTime+3600000;
     if(kind==='target')context.shelterLevelTarget=7;
     if(kind==='off')context.shelterStaffMode='off';
     if(kind==='occupied')s.residents.find(p=>p.id===49).roomId=1006;
@@ -378,6 +401,7 @@ test('换位备料边界：目标取消、关闭人员、房间入住或出现�
     if(kind==='other-vault')context.shelterState.campaign.materials.vaultNo=78;
     if(kind==='supply')s.rooms.find(r=>r.type==='water').unpowered=true;
     const {c,p}=plan();
+    if(target===200)assert.notEqual(p.retainedProject?.id,1006,kind);
     if(kind==='supply')assert.ok(c.actions.some(a=>a.role==='workshop-release'),'真实供给不足仍允许回岗补供应');
     else assert.notEqual(p.next.project?.id,1006,kind);
   }

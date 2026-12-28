@@ -143,6 +143,22 @@ test('制作轮换：已穿戴装备与在制订单均计入供给，数量相�
   assert.equal(prepare().id,501,'在制服装计入后数量相同，不为平衡而空转调岗');
 });
 
+test('制作轮换：本轮已开工或暂停时不再招临时工，保留原订单和可接单岗位',()=>{
+  for(const flag of ['shelterConstructionDone','shelterConstructionHeld']){
+    const {setup,state,model,staff}=fixture();
+    state.items=[{id:900,slot:'weapon',tier:6,name:'六档武器',damage:[20,30]}];
+    state.residents[5].roomId=4;
+    assert.ok(staff().actions.some(a=>a.role==='craftDaily'&&a.room===502));
+    setup.context[flag]=true;
+    assert.ok(!staff().actions.some(a=>a.role==='craftDaily'),flag);
+    state.residents[5].roomId=502;
+    state.rooms.find(r=>r.id===501).craft={tier:6,doneAt:model.now+3600000};
+    assert.ok(!staff().actions.some(a=>a.role==='craftDaily-release'),flag);
+    setup.context[flag]=false;state.residents[5].roomId=4;
+    assert.ok(staff().actions.some(a=>a.role==='craftDaily'&&a.room===502));
+  }
+});
+
 test('制作轮换：空闲工坊唯一可用居民直接交接，更新用途并在重读后开工',()=>{
   const {setup,state,model,staff,choose}=fixture();
   state.items=[{id:900,slot:'weapon',tier:6,name:'六档武器',damage:[20,30]}];

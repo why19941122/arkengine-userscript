@@ -859,6 +859,18 @@ test('综合发展：只召回有原出发记录的普通探险，伤势优先�
   assert.equal(run(v,{explore:true},{trips:[{id:11,resident:4,hours:6,at:now-3600000}]}).choice.kind,'explore-recall');
   v.state.explorers[0].abyss=true;assert.equal(run(v,{explore:true},{trips:[{id:11,resident:4,hours:6,at:now-3600000}]}).actions.some(a=>a.kind==='explore-recall'),false);
 });
+test('夜间周任务：封顶、冷却、已完成和成功率分别记录，不为凑队降低门槛',()=>{
+  const v=campaignView(),record={attempts:[{operation:'wait',week:v.env.week,quest:'w1',at:now-10}]};
+  const runQuest=changes=>run(v,{quests:true,...changes},record);
+  assert.equal(runQuest().questCheck.capped,1);
+  const cooling=runQuest({attempts:2});assert.equal(cooling.questCheck.cooling,1);
+  assert.equal(cooling.questCheck.retryAt,now-10+21600000);assert.ok(cooling.events.includes(21600000-10));
+  record.attempts=[];v.env.quests[0].difficulty=1000;v.env.quests[0].stages=40;
+  const hard=runQuest({chance:99});assert.ok(hard.questCheck.belowChance>0);assert.equal(hard.questCheck.eligible,0);
+  assert.ok(hard.questCheck.shortlisted<=20);assert.match(hard.questCheck.reason,/成功率不足/);
+  assert.equal(hard.actions.some(a=>a.kind==='quest-start'),false);
+  v.state.weekly.completed=['w1'];assert.equal(runQuest().questCheck.completed,1);
+});
 test('综合发展：周任务每周次数及六小时间隔跨刷新约束，新周恢复',()=>{
   const v=campaignView(),record={attempts:[{operation:'abc',week:v.env.week,quest:'w1',at:now-21600001}]};
   assert.equal(run(v,{quests:true},record).actions.length,0);assert.ok(run(v,{quests:true,attempts:2},record).choice);
