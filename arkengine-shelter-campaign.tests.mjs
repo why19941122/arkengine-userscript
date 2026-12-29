@@ -2170,13 +2170,37 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate(`sm.calls.filter(c=>['build','upgrade','dig'].includes(c.type)).length`),0,JSON.stringify(await diagnose()));
     assert.equal(await evaluate('sm.view.state.resources.scrap'),3000);assert.equal(await evaluate(pending),null);
   });
-  const parallelFamilyScene=()=>familyGrowthScene()+`
+  // 补水场景与家庭扩产离线用例一致，父母已完成培养，单独验证并行开工和占满后撤单。
+  const parallelFamilyScene=dig=>familyGrowthScene()+`
     sm.view.state.rooms.push({...sm.view.state.rooms.find(r=>r.id===4),id:200,floor:5,col:2,
       level:2,stored:0,upgradeAt:clock+9*3600000});
     const parallelBudget=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));
+    parallelBudget.dig=${dig};
+    if(!parallelBudget.dig){
+      const familyConfig=JSON.parse(localStorage.getItem('${key}'));
+      familyConfig.parentPreparation=false;
+      localStorage.setItem('${key}',JSON.stringify(familyConfig));
+      for(const p of sm.view.state.residents.filter(p=>[6,7].includes(p.id)))
+        for(const stat of Object.keys(p.stats))p.stats[stat]=Math.max(10,p.stats[stat]);
+    }
     parallelBudget.scrapLimit=120;localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(parallelBudget));`;
+  await t.test('家庭扩产并行浏览器：普通布局开启持续下挖时保留九小时工程，先挖一层且刷新不重复扣费',async()=>{
+    await setupShelter(parallelFamilyScene(true));
+    const floor=await evaluate('sm.view.state.depth+1'),cost=Math.ceil(120*floor**1.4);
+    const original=await evaluate('sm.view.state.rooms.find(r=>r.id===200).upgradeAt');
+    await settle('continuous dig while recycler is upgrading');
+    assert.deepEqual(await evaluate(`sm.calls.filter(c=>['build','upgrade','dig'].includes(c.type)).map(c=>c.type)`),['dig']);
+    assert.equal(await evaluate('sm.view.state.digging.floor'),floor);
+    assert.equal(await evaluate('sm.view.state.resources.scrap'),3000-cost);
+    assert.equal(await evaluate(pending),null);
+    await reloadCampaign();await settle('do not repeat a confirmed parallel dig');
+    assert.equal(await evaluate('sm.calls.filter(c=>c.type==="dig").length'),1);
+    assert.equal(await evaluate('sm.view.state.rooms.find(r=>r.id===200).upgradeAt'),original);
+    assert.equal(await evaluate('sm.view.state.resources.scrap'),3000-cost);
+    assert.equal(await evaluate(pending),null);
+  });
   await t.test('家庭扩产并行浏览器：九小时回收工程不挡补水开工，刷新保留两项施工且不重复付款',async()=>{
-    await setupShelter(parallelFamilyScene());
+    await setupShelter(parallelFamilyScene(false));
     const original=await evaluate('sm.view.state.rooms.find(r=>r.id===200).upgradeAt');
     await settle('independent water starts before unrelated recycler finishes');
     assert.deepEqual(await evaluate(`sm.calls.filter(c=>['build','upgrade','dig'].includes(c.type)).map(c=>[c.type,c.room,c.floor,c.col])`),
@@ -2191,9 +2215,10 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate('sm.view.state.rooms.find(r=>r.id===200).upgradeAt'),original);
     assert.equal(await evaluate(pending),null);
   });
-  await t.test('家庭扩产并行浏览器：确认窗口期间第二施工占满名额，撤销补水且不扣款',async()=>{
-    await setupShelter(parallelFamilyScene());
+  for(const dig of [false,true])await t.test('家庭扩产并行浏览器：确认窗口期间第二施工占满名额，撤销'+(dig?'下挖':'补水')+'且不扣款',async()=>{
+    await setupShelter(parallelFamilyScene(dig));
     await drive(`!!document.querySelector('[data-construction-dialog]')`,'parallel family build confirmation');
+    assert.equal(await evaluate(`document.querySelector('[data-construction-dialog]').dataset.constructionDialog`),dig?'dig':'build');
     await evaluate(`sm.view.state.rooms.push({...sm.view.state.rooms.find(r=>r.id===200),id:201,floor:6});`);
     await settle('cancel parallel build when capacity changes');
     assert.equal(await evaluate(`sm.calls.filter(c=>['build','upgrade','dig'].includes(c.type)).length`),0);
@@ -5844,10 +5869,20 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate('sm.view.state.residents[4].roomId'),30);
   });
   await t.test('综合调度浏览器：已保存关闭设置保留，折叠面板和设置独立保存',async()=>{
-    await setupShelter(scene());await drive(done,'campaign default off');assert.deepEqual(await evaluate('sm.calls'),[]);
+    await setupShelter(scene({},`localStorage.setItem('arkengine:auto-shelter:staff:v1','off');`));
+    await drive(done,'campaign and production disabled');assert.deepEqual(await evaluate('sm.calls'),[]);
     assert.ok(await evaluate(`${panel}.querySelector('[data-panel-section="shelter-campaign"]')`));
+    await evaluate(`${panel}.getElementById('panel-fold').click();`);
     await evaluate(`const p=${panel};p.getElementById('shelter-campaign-explore').checked=true;p.getElementById('shelter-campaign-hours').value='12';p.getElementById('shelter-campaign-save').click();`);
     assert.equal(await evaluate(`JSON.parse(localStorage.getItem('${key}')).hours`),12);
+    assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:staff:v1')`),'off');
+    assert.equal(await evaluate(`${panel}.getElementById('panel-content').hidden`),true);
+  });
+  await t.test('综合调度浏览器：未指定人员管理时默认补回收岗，探险和训练仍保持关闭',async()=>{
+    await setupShelter(scene());await drive(done,'production staffed independently of campaign settings');
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.residentId,c.roomId])'),[['assign',5,4]]);
+    assert.equal(await evaluate(`JSON.parse(localStorage.getItem('${key}')).training`),false);
+    assert.equal(await evaluate(`JSON.parse(localStorage.getItem('${key}')).explore`),false);
   });
   await t.test('综合调度浏览器：普通出发绑定人选区域补给，保存原探险身份',async()=>{
     await setupShelter(scene({explore:true}));await drive(done,'normal explorer starts');

@@ -15,6 +15,39 @@ export const holdShelterClaimReads=`sm.holdClaimReads=true;const priorClaimFetch
     new Promise((resolve,reject)=>claimReadWaiters.push(()=>Promise.resolve(priorClaimFetch(url,options)).then(resolve,reject))):priorClaimFetch(url,options);
   sm.releaseClaimReads=()=>{sm.holdClaimReads=false;claimReadWaiters.splice(0).forEach(release=>release());};`;
 
+// 在本地模拟房间整理后的读档。新房号、拆分分组和合并保留编号都是测试输入。
+export function applyLayoutFixture(s,a){
+  const room=s.rooms.find(r=>r.id===a.roomId);
+  if(!room||room.level!==3||room.incident||room.upgradeAt!=null)throw Error('整理目标错误');
+  const row=f=>s.rooms.filter(r=>r.floor===f&&r.col>=2).sort((x,y)=>x.col-y.col);
+  if(a.type==='split_room'){
+    if(room.width!==6||room.separate)throw Error('拆分目标错误');
+    const start=Math.max(...s.rooms.map(r=>r.id))+1;
+    s.rooms=s.rooms.filter(r=>r!==room);
+    for(let i=0;i<6;i++){
+      const invested=Object.fromEntries(Object.entries(room.invested).map(([k,n])=>[k,Math.floor(n/6)+Number(i<n%6)]));
+      s.rooms.push({...room,col:2+i,width:1,stored:room.stored/6,id:start+i,separate:true,invested});
+    }
+    s.residents.filter(p=>p.roomId===room.id).forEach((p,i)=>p.roomId=start+Math.floor(i/2));
+  }else if(a.type==='move_room'){
+    const old=room.floor,col=row(a.floor).reduce((n,r)=>n+r.width,2);
+    if(!room.separate||a.beforeRoomId!==null||col>7||!s.rooms.some(r=>r.floor===a.floor&&r.type==='elevator'))throw Error('移动目标错误');
+    room.floor=a.floor;room.col=col;
+    row(old).forEach((r,i)=>r.col=2+i);
+  }else if(a.type==='auto_merge'){
+    if(!room.separate)throw Error('合并目标错误');
+    room.separate=false;
+    let prev;
+    for(const r of row(room.floor)){
+      if(prev&&!prev.separate&&!r.separate&&prev.type===r.type&&prev.level===r.level){
+        prev.width+=r.width;prev.stored+=r.stored;
+        for(const k of ['scrap','parts'])prev.invested[k]+=r.invested[k];
+        for(const p of s.residents)if(p.roomId===r.id)p.roomId=prev.id;
+        s.rooms=s.rooms.filter(q=>q!==r);
+      }else prev=r;
+    }
+  }else throw Error('整理操作错误');
+}
 // 2026-11-03 公开前端的原生按钮/页签结构；只在本机模拟，不使用真实账户。
 export const shelterMarkup = farmMarkup + `<script>
 window.sm = { tab:'避难所', tabs:[], reads:0, calls:[], receipts:{}, snapshots:[], busy:false, mode:'success', tutorial:true, filter:'all',
@@ -154,14 +187,33 @@ window.fetch=async (url,options)=>{
      if(!p||p.away||!item||item.slot!==a.slot||!['outfit','weapon'].includes(a.slot))throw Error('错误穿戴');
      for(const other of s.residents)if(other[a.slot+'Id']===item.id)other[a.slot+'Id']=null;
      p[a.slot+'Id']=item.id;
+   } else if(sm.layout&&['split_room','move_room','auto_merge'].includes(a.type)){
+     (${applyLayoutFixture})(s,a);
+     if(sm.layoutLoss&&a.type==='split_room'){
+       const changed=s.rooms.find(r=>r.floor===32&&r.separate);
+       if(sm.layoutLoss==='stored')changed.stored=0;
+       else changed.invested[sm.layoutLoss]--;
+     }
+   } else if(sm.refit&&a.type==='demolish'){
+     const room=s.rooms.find(r=>r.id===a.roomId);
+     if(!room||room.col!==7||room.width!==1||room.stored!==0||room.level!==1||room.incident||room.upgradeAt!==null||
+       s.residents.some(p=>p.roomId===room.id))throw Error('错误拆除');
+     s.rooms=s.rooms.filter(r=>r!==room);
+     sm.view.progress.score--;
+     s.resources.scrap+=50;
    } else if(a.type==='build'){
      const base=fixtureRoomPrices[a.room];
      if(!base||(a.room==='training'?!['str','per','end','cha','int','agi','lck'].includes(a.trainStat):a.trainStat!==null)||s.rooms.some(r=>r.floor===a.floor&&r.col<=a.col&&r.col+r.width>a.col))throw Error('错误建造');
      const cost=Math.ceil(base*(1+.2*s.rooms.filter(r=>r.type===a.room).reduce((n,r)=>n+r.width,0)));
      if(s.resources.scrap<cost)throw Error('建造资金不足');s.resources.scrap-=cost;
-     const merge=sm.mergeStorage&&a.room==='storage'&&s.rooms.find(room=>room.type==='storage'&&room.floor===a.floor&&room.col+room.width===a.col&&room.level===1&&!room.separate);
+     const adjacentMerge=sm.mergeStorage&&a.room==='storage'||sm.mergeTower&&a.room==='cooling_tower';
+     const merge=adjacentMerge&&s.rooms.find(room=>room.type===a.room&&room.floor===a.floor&&room.col+room.width===a.col&&room.level===1&&!room.separate);
      if(merge)merge.width++;
      else s.rooms.push({id:Math.max(...s.rooms.map(r=>r.id))+1,type:a.room,trainStat:a.trainStat,floor:a.floor,col:a.col,width:1,level:1,stored:0,builtAt:clock+(s.builderHired?480000:600000),upgradeAt:null,incident:null,unpowered:false});
+   } else if(sm.simulateWake&&a.type==='set_room_sleeping'&&a.sleeping===false){
+     const room=s.rooms.find(r=>r.id===a.roomId);
+     if(room?.type!=='smelter'||room.sleeping!==true||room.stored!==0||s.residents.some(p=>p.roomId===room.id))throw Error('错误唤醒');
+     room.sleeping=false;
    } else if(sm.simulateSleep&&a.type==='set_room_sleeping'){
      const room=s.rooms.find(r=>r.id===a.roomId);
      if(!room||room.sleeping!==false||a.sleeping!==true||s.residents.some(p=>p.roomId===room.id))throw Error('错误休眠');
@@ -215,6 +267,8 @@ window.fetch=async (url,options)=>{
    else throw Error('意外写操作 '+a.type);
    if(!sm.simulateResources)s.lastSettledAt=clock;
  const receipt={view:shelterData(),result:sm.resultMessages?.[a.type]?{message:sm.resultMessages[a.type]}:a.type==='rescue_incident'?{message:'已核对房间救援'}:{}};
+   if(a.type==='demolish'&&sm.refitBadReceipt)receipt.view.state.rooms.find(r=>r.id===8132).id=9100;
+   if(a.type===sm.layoutBadReceipt)receipt.view.state.rooms.find(r=>r.floor===32&&r.col===2).level=2;
    sm.receipts[envelope.idempotencyKey]=receipt;return new Response(JSON.stringify(receipt));
  }
  return farmFetch(url,options);
@@ -241,6 +295,12 @@ window.fixtureConfirm=async(title,description)=>{
  d.remove();prior.forEach(el=>el.removeAttribute('inert'));return yes;
 };
 window.shelterAct=async a=>{
+ if(sm.refit&&a.type==='demolish'){
+   const room=sm.view.state.rooms.find(r=>r.id===a.roomId);
+   if(sm.refitOccupy)sm.view.state.residents[0].roomId=room.id;
+   if(sm.refitLoseGain)sm.view.state.residents.filter(p=>p.roomId===8132).slice(-2).forEach(p=>p.roomId=4);
+   if(!await fixtureConfirm(sm.refitTitle||'拆除'+shelterLabels[room.type]+'？',sm.refitDescription||'退还一半投入的废料和零件。'))return false;
+ }
  if(sm.ui20261121&&a.type==='upgrade'){
    const room=sm.view.state.rooms.find(room=>room.id===a.roomId),base=fixtureRoomPrices[room.type];
    const scrap=Math.ceil(base*room.width*(room.level===1?2.5:6)),parts=room.level===1?0:15*room.width;
@@ -292,7 +352,7 @@ window.openConstruction=(kind,target)=>{
    const ul=document.createElement('ul');d.append(ul);
    for(const [type,base] of Object.entries(fixtureRoomPrices)){
      const row=document.createElement('li');row.innerHTML='<p>'+shelterLabels[type]+'</p>';ul.append(row);
-     if(sm.mergeStorage&&type==='storage')row.firstChild.append(' 会和左边合并');
+     if(sm.mergeStorage&&type==='storage'||sm.mergeTower&&type==='cooling_tower')row.firstChild.append(' 会和左边合并');
      const cost=Math.ceil(base*(1+.2*s.rooms.filter(r=>r.type===type).reduce((n,r)=>n+r.width,0)));
      const action={type:'build',room:type,...target,trainStat:type==='training'?'str':null};
      if(type==='training'){
@@ -310,7 +370,20 @@ window.openConstruction=(kind,target)=>{
    const base=fixtureRoomPrices[r.type],parts=r.level===1?0:15*r.width;
    const management=sm.collapsedManagement?document.createElement('details'):d;
    if(management!==d){management.innerHTML='<summary>管理</summary>';d.append(management);}
+   if(sm.refit&&r.col+r.width===8)actionButton(management,'拆除',{type:'demolish',roomId:r.id});
+   if(sm.layout){
+     const panel=document.createElement('details');
+     panel.innerHTML='<summary>移动 / 排序 / 拆分房间</summary><p>移动会自动整理两层的连续通道，人员、装备、待产、存量和投入保留。拆分不收费、不返资源，拆分后关闭自动合并。</p>'+
+       '<select aria-label="房间移动位置"><option value="">选择位置</option></select>';
+     management.append(panel);
+     const select=panel.querySelector('select');
+     for(let i=1;i<=s.depth;i++)if(i!==r.floor)select.add(new Option('第 '+i+' 层末尾',i+':0'));
+     select.onchange=()=>actionButton(panel,'确认移动',{type:'move_room',roomId:r.id,floor:Number(select.value.split(':')[0]),beforeRoomId:null});
+     if(r.width>1)actionButton(panel,'拆为 '+r.width+' 个单格房间',{type:'split_room',roomId:r.id});
+     if(r.separate)actionButton(panel,'恢复自动合并',{type:'auto_merge',roomId:r.id});
+   }
    if(sm.simulateSleep&&r.sleeping===false)actionButton(management,'休眠房间',{type:'set_room_sleeping',roomId:r.id,sleeping:true});
+   if(sm.simulateWake&&r.type==='smelter'&&r.sleeping===true)actionButton(management,'唤醒房间',{type:'set_room_sleeping',roomId:r.id,sleeping:false});
    if(r.damaged){
      const units=r.width*r.level*(sm.repairFactor??1),scrap=Math.max(30,Math.round(120*units))+(sm.wrongRepairPrice||0),parts=Math.max(1,Math.round(3*units));
      actionButton(management,'立即维修（'+scrap.toLocaleString('en-US')+' 废料 · '+parts+' 零件）',{type:'repair_room',roomId:r.id});

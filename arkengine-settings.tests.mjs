@@ -5,7 +5,7 @@ import {campaignView} from './arkengine-shelter-campaign.fixture.mjs';
 import {stockOwnedPosition} from './arkengine-stock.fixture.mjs';
 import {stockHistoricalRequest} from './arkengine-stock-history.fixture.mjs';
 
-export async function settingsTests({t,setupShelter,reloadShelter,setupStock,reloadStock,evaluate,pulse,drive,until,viewport,screenshot,pressEnter}) {
+export async function settingsTests({t,setupShelter,reloadShelter,setupStock,reloadStock,evaluate,pulse,drive,until,viewport,screenshot,pressEnter,input,pressKey,foreground}) {
   const panel=`document.getElementById('ark-auto-expedition').shadowRoot`;
   const stockKey='arkengine:auto-stock:config:v1',shelterKey='arkengine:auto-shelter:construction:v1';
   const stock=`JSON.parse(localStorage.getItem('${stockKey}'))`,construction=`JSON.parse(localStorage.getItem('${shelterKey}'))`;
@@ -185,14 +185,22 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
     assert.ok(await evaluate(`!sm.calls.some(c=>c.type==='explore_start')`));
     assert.match(await evaluate(`${panel}.getElementById('shelter-campaign-status').textContent`),/概率为0/);
   });
-  await t.test('培养效率浏览器：同样短板先安排三级训练室，房间列表顺序不让一级房抢先',async()=>{
-    await setupShelter(`sm.view=${JSON.stringify(campaignView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
+  const trainingSlots=`sm.view=${JSON.stringify(campaignView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
       sm.fixtureSearch=location.search;sm.tutorial=false;sm.dailyIncomplete=true;sm.achievementIncomplete=true;
       const room=(id,trainStat,level,col)=>({id,type:'training',trainStat,level,col,floor:3,width:1,builtAt:0,stored:0,upgradeAt:null,incident:null,unpowered:false});
       sm.view.state.rooms.push(room(30,'end',1,2),room(31,'str',3,3));
-      localStorage.setItem('arkengine:auto-shelter:campaign:v1',JSON.stringify({...${JSON.stringify(campaign)},training:true,trainTarget:9}));`);
+      localStorage.setItem('arkengine:auto-shelter:campaign:v1',JSON.stringify({...${JSON.stringify(campaign)},training:true,trainTarget:9}));`;
+  await t.test('培养效率浏览器：同样短板先安排三级训练室，房间列表顺序不让一级房抢先',async()=>{
+    await setupShelter(trainingSlots+`localStorage.setItem('arkengine:auto-shelter:staff:v1','off');`);
     await drive(`sm.calls.some(c=>c.type==='assign')`,'higher level training selected');
     assert.equal(await evaluate(`sm.calls.find(c=>c.type==='assign').roomId`),31);
+  });
+  await t.test('培养效率浏览器：默认生产先补回收岗，再按增产回报安排耐力课并预留返岗位',async()=>{
+    await setupShelter(trainingSlots);
+    await drive(`${state}?.campaign?.roles?.some(r=>r.purpose==='production')`,'production training after staffing');
+    assert.deepEqual(await evaluate(`sm.calls.filter(c=>c.type==='assign').map(c=>c.roomId).slice(0,2)`),[4,30]);
+    const role=await evaluate(`${state}.campaign.roles.find(r=>r.purpose==='production')`);
+    assert.equal(role.stat,'end');assert.equal(role.room,30);assert.equal(role.destination,4);
   });
   await t.test('自动资金收益：待确认期间切回手动小额度，不按旧自动额度续发',async()=>{
     await setupStock(paused+stockHistoricalRequest());await click('stock-preset');await click('toggle');
@@ -266,7 +274,7 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
   await t.test('推荐预设面板：375宽度默认不展示参数，按键可展开高级设置且刷新记忆',async()=>{
     await setupStock(paused);await viewport({width:375,height:812,deviceScaleFactor:1,mobile:false});
     try {
-      await evaluate(`for(const name of ['settings','shelter','stock'])${panel}.querySelector('[data-panel-section="'+name+'"]>summary').click();`);
+      await evaluate(`for(const name of ['settings','shelter','other','stock'])${panel}.querySelector('[data-panel-section="'+name+'"]>summary').click();`);
       assert.equal(await evaluate(`${panel}.getElementById('stock-trade-limit').checkVisibility()`),false);
       assert.equal(await evaluate(`${panel}.getElementById('shelter-staff').checkVisibility()`),false);
       assert.equal(await evaluate(`${panel}.querySelector('.box').scrollWidth<=${panel}.querySelector('.box').clientWidth`),true);
@@ -318,6 +326,111 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
       assert.deepEqual(await evaluate('sm.calls'),[]);
     }finally{await viewport({width:1280,height:900,deviceScaleFactor:1,mobile:false});}
   });
+  const positionKey='arkengine:auto-panel:expedition:position:v1';
+  const position=()=>evaluate(`JSON.parse(localStorage.getItem('${positionKey}'))`);
+  const bounds=(selector='.box')=>evaluate(`${panel}.querySelector('${selector}').getBoundingClientRect().toJSON()`);
+  const grip=async()=>{
+    const {x,y,height}=await bounds('.panel-heading');
+    return {x:Math.round(x+32),y:Math.round(y+height/2)};
+  };
+  const mouse=(type,point,clickCount=1)=>input('dispatchMouseEvent',{type,...point,button:'left',buttons:type==='mouseReleased'?0:1,clickCount});
+  const drag=async(from,to)=>{
+    await mouse('mousePressed',from);
+    await mouse('mouseMoved',to,0);
+    await mouse('mouseReleased',to);
+  };
+  const mobileSize=(width,height)=>viewport({width,height,deviceScaleFactor:1,mobile:false});
+  const capturePanel=async name=>{
+    if(!process.env.ARKENGINE_TEST_SCREENSHOT_DIR)return;
+    await mkdir(process.env.ARKENGINE_TEST_SCREENSHOT_DIR,{recursive:true});
+    const {data}=await screenshot();
+    await writeFile(join(process.env.ARKENGINE_TEST_SCREENSHOT_DIR,name+'.png'),Buffer.from(data,'base64'));
+  };
+  await t.test('面板操作：升级后只露出总开关和更多，详情与状态中的操作均可从首页到达',async()=>{
+    await setupShelter(paused+`localStorage.setItem('arkengine:auto-panel:expedition:section:settings:collapsed:v1','false');`);
+    const visible=selector=>evaluate(`[...${panel}.querySelectorAll('${selector}')].filter(e=>e.checkVisibility()).map(e=>e.id)`);
+    const home=()=>visible('#panel-content button,#panel-content input,#panel-content select');
+    const compact=['toggle','panel-more'];
+    try{
+      await mobileSize(320,568);
+      assert.deepEqual(await home(),compact);
+      assert.equal(await evaluate(`${panel}.querySelector('.farm-warning').checkVisibility()`),true);
+      assert.ok((await bounds()).height<=120);
+      await capturePanel('home');
+      await click('status-short');assert.ok((await home()).includes('farm-resume'));
+      await click('status-short');await click('panel-more');
+      assert.deepEqual(await home(),['toggle','shelter-check','panel-more','panel-settings','panel-income','panel-logs']);
+      assert.deepEqual(await evaluate(`[...${panel}.querySelectorAll('#module-settings summary')].filter(e=>e.checkVisibility()).map(e=>e.textContent)`),['方舟避难所','其他玩法']);
+      await capturePanel('more');
+      await evaluate(`for(const id of ['other','farm','shelter','stock'])${panel}.querySelector('[data-panel-section="'+id+'"]>summary').click();`);
+      assert.deepEqual(await visible('input,select'),[]);
+      await evaluate(`${panel}.getElementById('farm-crop').closest('details').querySelector('summary').click()`);
+      assert.deepEqual(await visible('input,select'),['farm-supply','farm-crop']);
+      await click('panel-logs');await click('panel-more');
+      assert.deepEqual(await home(),compact);
+      assert.equal(await evaluate(`${panel}.activeElement.id`),'panel-more');
+      await click('panel-more');await click('panel-income');
+      await evaluate(`${panel}.getElementById('panel-income').focus()`);
+      await pressKey('Escape');
+      assert.deepEqual(await home(),compact);
+      assert.equal(await evaluate(`${panel}.activeElement.id`),'panel-more');
+      assert.equal(await position(),null);assert.deepEqual(await evaluate('sm.calls'),[]);
+    }finally{await mobileSize(1280,900);}
+  });
+  await t.test('面板拖动：鼠标移出标题、刷新、折叠、缩窗与展开都不丢位置，双击复位',async()=>{
+    await setupShelter(paused);
+    await foreground();
+    try{
+      await mobileSize(1280,900);
+      const start=await grip(),box=await bounds(),target={x:535,y:281};
+      await drag(start,{x:start.x+target.x-box.x,y:start.y+target.y-box.y});
+      assert.deepEqual(await position(),target);
+      await reloadShelter();
+      const at=async(x,y)=>{const b=await bounds();return b.x===x&&b.y===y;};
+      await until(()=>at(target.x,target.y),'restore panel position on reload');
+      await click('panel-fold');assert.ok(await at(target.x,target.y));
+      const folded=await grip();
+      await drag(folded,{x:1279,y:899});
+      const edge=await bounds(),saved=await position();
+      assert.equal(edge.right,1272);assert.equal(edge.bottom,892);
+      await click('panel-fold');await click('panel-more');
+      await mobileSize(320,375);
+      const fits=async()=>{
+        const r=await bounds();
+        return r.top>=0&&r.left>=0&&r.right<=320&&r.bottom<=375;
+      };
+      await until(fits,'expanded view stays in the viewport');
+      await evaluate(`${panel}.querySelector('[data-panel-section="shelter"]>summary').click();`);
+      await until(fits,'resized content stays in the viewport');
+      assert.ok(await evaluate(`${panel}.querySelector('.box').scrollWidth<=${panel}.querySelector('.box').clientWidth`));
+      assert.deepEqual(await position(),saved);
+      await mobileSize(1280,900);await click('panel-fold');
+      await until(()=>at(saved.x,saved.y),'return to the preferred coordinates');
+      const second=await grip();
+      for(const count of [1,2]){await mouse('mousePressed',second,count);await mouse('mouseReleased',second,count);}
+      assert.equal(await position(),null);
+      const reset=await bounds();assert.equal(reset.right,1266);assert.equal(reset.bottom,882);
+      assert.equal(await evaluate("localStorage.getItem('arkengine:auto-expedition:enabled:v1')"),'false');
+      assert.deepEqual(await evaluate('sm.calls'),[]);
+    }finally{await mobileSize(1280,900);}
+  });
+  await t.test('面板拖动：触摸、键盘和存储异常，按钮不会启动拖动',async()=>{
+    await setupShelter(paused+`localStorage.setItem('${positionKey}','{"x":"NaN","y":-1}');
+      const original=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(key,v){if(key==='${positionKey}')throw Error('unavailable');return original.call(this,key,v);};`);
+    await foreground();
+    const touch=(type,point)=>input('dispatchTouchEvent',{type,touchPoints:point?[point]:[]});
+    const original=await bounds();assert.equal(original.right,await evaluate('innerWidth-14'));
+    const fold=await bounds('#panel-fold');
+    await drag({x:fold.x+10,y:fold.y+10},{x:10,y:10});
+    assert.deepEqual(await bounds(),original);
+    await touch('touchStart',await grip());await touch('touchMove',{x:3,y:3});await touch('touchEnd');
+    const moved=await bounds();assert.equal(moved.x,8);assert.equal(moved.y,8);
+    await evaluate(`${panel}.querySelector('.panel-heading').focus()`);await pressKey('ArrowRight');
+    assert.equal((await bounds()).x,18);
+    await pressKey('Home');assert.deepEqual(await bounds(),original);
+    assert.equal(await position(),null);assert.deepEqual(await evaluate('sm.calls'),[]);
+  });
   await t.test('精简首页：单行状态可展开，默认授权与报告收起，表单编号唯一',async()=>{
     await setupShelter(paused+`localStorage.setItem('arkengine:auto-farm:enabled:v1','true');`);
     const visible=id=>evaluate(`${panel}.getElementById('${id}').checkVisibility()`);
@@ -343,12 +456,6 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
         build:false,upgrade:false,dig:false,scrapLimit:0,partsLimit:0,scrapReserve:100,partsReserve:0}));`);
     const visible=id=>evaluate(`${panel}.getElementById('${id}').checkVisibility()`);
     const open=id=>evaluate(`${panel}.getElementById('${id}').open`);
-    const capture=async name=>{
-      if(!process.env.ARKENGINE_TEST_SCREENSHOT_DIR)return;
-      await mkdir(process.env.ARKENGINE_TEST_SCREENSHOT_DIR,{recursive:true});
-      const {data}=await screenshot();
-      await writeFile(join(process.env.ARKENGINE_TEST_SCREENSHOT_DIR,name+'.png'),Buffer.from(data,'base64'));
-    };
     try {
       for(const [width,height] of [[320,568],[375,667],[667,375],[1280,900]]){
         await viewport({width,height,deviceScaleFactor:1,mobile:false});
@@ -356,7 +463,7 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
         assert.equal(await visible('shelter-campaign-training'),false);
         assert.ok(await evaluate(`(()=>{const box=${panel}.querySelector('.box'),r=box.getBoundingClientRect();
           return box.scrollWidth<=box.clientWidth&&r.left>=0&&r.bottom<=innerHeight&&r.top>=0;})()`));
-        if(width===320)await capture('missing-320');
+        if(width===320)await capturePanel('missing-320');
       }
       await click('shelter-complete');assert.equal(await visible('shelter-complete'),false);
       assert.ok(await evaluate(`${panel}.querySelector('.box').getBoundingClientRect().height<=240`));

@@ -786,9 +786,9 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       const section=name=>`${panel}.querySelector('[data-panel-section="${name}"]')`;
       const preference=name=>`localStorage.getItem('arkengine:auto-panel:expedition:section:${name}:collapsed:v1')`;
       assert.deepEqual(await evaluate(`[...${panel}.querySelectorAll('.panel-section')].map(d=>[d.dataset.panelSection,d.open])`),
-        [['cultivate',false],['expedition',false],['farm',false],['shelter',false],['stock',false]]);
+        [['shelter',false],['other',false],['farm',false],['cultivate',false],['expedition',false],['stock',false]]);
       assert.equal(await evaluate(`${panel}.getElementById('script-version').textContent`),`v${scriptVersion}`);
-      for(const name of ['farm','shelter','shelter-staff','stock']) {
+      for(const name of ['other','farm','shelter','shelter-staff','stock']) {
         await evaluate(`${section(name)}.querySelector('summary').click();`);
         await until(()=>evaluate(`${preference(name)}==='false'`),'expanded section saved');
       }
@@ -800,7 +800,8 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       await cdp.send('Page.reload',{},tab.sessionId);
       await until(()=>evaluate(`typeof renderExp==='function'&&!document.getElementById('ark-auto-expedition')`),'panel reloaded');
       await evaluate(source);
-      assert.deepEqual(await evaluate(`[...${panel}.querySelectorAll('.panel-section')].map(d=>d.open)`),[false,false,true,false,true]);
+      assert.deepEqual(await evaluate(`[...${panel}.querySelectorAll('.panel-section')].map(d=>[d.dataset.panelSection,d.open])`),
+        [['shelter',false],['other',true],['farm',true],['cultivate',false],['expedition',false],['stock',true]]);
       assert.equal(await evaluate(`${section('shelter-staff')}.open`),true,'父项折叠仍保留子项偏好');
       assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-expedition:enabled:v1')`),'false');
       assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-farm:enabled:v1')`),'false');
@@ -840,6 +841,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       const farm=`${panel}.querySelector('[data-panel-section="farm"]')`;
       await cdp.send('Page.bringToFront',{},tab.sessionId);
       await evaluate(`${panel}.querySelector('[data-panel-section="settings"]>summary').click();`);
+      await evaluate(`${panel}.querySelector('[data-panel-section="other"]>summary').click();`);
       await evaluate(`${farm}.querySelector('summary').focus();`);
       assert.equal(await evaluate(`${panel}.activeElement===${farm}.querySelector('summary')`),true);
       for(const [key,code,keyCode] of [['Enter','Enter',13],[' ','Space',32]]) {
@@ -990,6 +992,8 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
     await enabledDefaultsTests({t,setupShelter,reloadShelter,setupStock,reloadStock,evaluate,pulse,drive,secondStock});
     await settingsTests({t,setupShelter,reloadShelter,setupStock,reloadStock,evaluate,pulse,drive,until,
       viewport:params=>cdp.send('Emulation.setDeviceMetricsOverride',params,tab.sessionId),
+      input:(method,params)=>cdp.send('Input.'+method,params,tab.sessionId),
+      pressKey:trustedStaffKey,foreground:()=>cdp.send('Page.bringToFront',{},tab.sessionId),
       pressEnter:async()=>{await cdp.send('Page.bringToFront',{},tab.sessionId);
         await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',text:'\r',windowsVirtualKeyCode:13},tab.sessionId);
         await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13},tab.sessionId);},

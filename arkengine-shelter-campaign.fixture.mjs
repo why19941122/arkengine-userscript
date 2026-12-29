@@ -115,6 +115,47 @@ export function worldLevelStorageView(){
   state.digging={floor:28,doneAt:view.serverTime+43200000};
   return syncWorldLevel(view);
 }
+// 同样的工程队列，两层可追加的回收站。31 层先出现但只有一人，32 层满员。
+export function worldProductionFloorView(){
+  const view=worldSurplusView(),s=view.state,base=s.rooms.find(r=>r.id===2004);
+  for(const floor of [31,32])s.rooms.push({...base,id:8100+floor,floor,type:'scrap',width:4,col:2,level:3});
+  s.residents.filter(p=>p.roomId%4===0&&p.roomId<41).slice(0,9).forEach((p,i)=>p.roomId=i===8?8131:8132);
+  s.resources.scrap=106000;
+  return syncWorldLevel(view);
+}
+export function worldRefitView(){
+  const view=worldProductionFloorView(),s=view.state;
+  s.rooms.find(r=>r.id===8132).width=5;
+  s.residents.filter(p=>p.roomId%4===0&&p.roomId<41).slice(0,2).forEach(p=>p.roomId=8132);
+  s.rooms.push({...s.rooms.find(r=>r.id===2004),id:9000,type:'water',floor:32,col:7});
+  return syncWorldLevel(view);
+}
+export function worldLayoutView(){
+  const view=worldRefitView(),s=view.state;
+  s.rooms=s.rooms.filter(r=>r.id!==9000);
+  Object.assign(s.rooms.find(r=>r.id===8132),{width:6,stored:2.4,invested:{scrap:27301,parts:91}});
+  s.rooms.find(r=>r.id===8131).invested={scrap:18400,parts:60};
+  for(const id of [48,52])s.residents.find(p=>p.id===id).roomId=8132;
+  s.rooms.find(r=>r.id===6053).builtAt=view.serverTime+3600000;
+  s.rooms.find(r=>r.id===6054).upgradeAt=view.serverTime+7200000;
+  return syncWorldLevel(view);
+}
+// 高库存、有可用空层的一轮决策。只复现日志中的施工负载，不依赖账号数据。
+export function worldSurplusView(){
+  const view=worldRushView(),{state:s,serverTime:now}=view;
+  const store=s.rooms.find(r=>r.id===2004),lift=s.rooms.find(r=>r.type==='elevator');
+  for(let floor=37;floor<=72;floor++)s.rooms.push({...lift,id:3000+floor,floor});
+  for(let floor=45;floor<=53;floor++)s.rooms.push({...store,id:7000+floor,floor,col:2,width:6,level:3});
+  s.depth=72;s.builderHired=true;
+  s.rooms.push({...store,id:6050,type:'drone_bay',floor:30,col:2,level:3},
+    {...store,id:6051,type:'power',floor:42,col:2,width:3,level:2,upgradeQueuedAt:now-172800000},
+    {...store,id:6052,type:'smelter',floor:41,col:2,width:5,upgradeQueuedAt:now-172800000},
+    {...store,id:6053,floor:43,col:2,builtAt:now+360000},
+    {...store,id:6054,floor:44,col:2,upgradeAt:now+720000});
+  s.residents.at(-1).roomId=6050;
+  Object.assign(s.resources,{scrap:298995,parts:8624,power:6000,food:3000,water:3000});
+  return syncWorldLevel(view);
+}
 export function worldLifeView(training=false){
   const view=worldGrowthView(),{state}=view;
   Object.assign(state.resources,{power:1500,water:1500,food:1500});
