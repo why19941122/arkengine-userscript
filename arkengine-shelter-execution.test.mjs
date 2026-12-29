@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import {setupPowerInvestment} from './arkengine-shelter-power-investment.fixture.mjs';
 import {readyCampaignConstructionScene,growthInvestmentScene} from './arkengine-shelter-growth-investment.fixture.mjs';
-import {worldLifeView,syncWorldLevel} from './arkengine-shelter-campaign.fixture.mjs';
+import {worldLifeView,worldRushView,syncWorldLevel} from './arkengine-shelter-campaign.fixture.mjs';
 
 const source=readFileSync(process.env.ARKENGINE_TEST_SOURCE||new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
 function setup(fixture=readyCampaignConstructionScene()){
@@ -29,6 +29,26 @@ function setup(fixture=readyCampaignConstructionScene()){
   const advance=ms=>{local+=ms;f.view.serverTime+=ms;};
   return {c,f,api:api2,native:api,model,capture,advance,local:ms=>local+=ms};
 }
+
+test('专层报价：重选同一工程时允许房间存量自然增加，减少或人员变化仍撤单',()=>{
+  for(const change of ['increase','decrease','resident']){
+    const x=setup({...readyCampaignConstructionScene(),view:worldRushView()});
+    Object.assign(x.c,{shelterState:{campaign:{roles:[]}},shelterCampaign:{},worldDecisionCache:null,shelterLevelTarget:'auto',
+      shelterConstruction:{worldGrowth:true,worldStaff:false,worldLife:true,optimize:true,levelAll:true,worldClaims:true,
+        build:true,upgrade:true,dig:true,growthMode:'rush',budgetMode:'stock',scrapLimit:0,partsLimit:0,scrapReserve:100,partsReserve:0}});
+    const s=x.f.view.state,room=s.rooms.find(r=>r.type==='scrap');room.stored=1;
+    const order={scrap:0,parts:0};
+    Object.assign(x.c,{shelterOptimize:true,shelterSodaOrderCurrent:()=>order,shelterRewardPeriodCurrent:()=>true});
+    const model=()=>Object.assign(x.model(),{sodaOrder:order});
+    const plan=x.c.shelterWorldDecision(model()),choice=plan.choice;
+    assert.ok(choice?.rush&&choice.kind==='build',choice?.title||plan.reason);
+    const work={project:choice,execution:x.api.capture(model(),choice,null)};
+    room.stored+=change==='decrease'?-.01:.01;
+    if(change==='resident')s.residents[0].hp--;
+    const result=x.api.current(model(),work);
+    assert.equal(Boolean(result),change==='increase',JSON.stringify(work.executionFailure));
+  }
+});
 
 function completedReturn(){
   const x=setup(),p=x.f.view.state.residents.find(p=>p.id===5);

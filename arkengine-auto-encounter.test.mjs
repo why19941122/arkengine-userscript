@@ -937,7 +937,7 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
     await shelterConfirmationTests({t,setupShelter,reloadShelter,evaluate,pulse,drive,until,trustedStaffKey,secondShelter});
     await shelterAssignmentRecoveryTests({t,setupShelter,reloadShelter,evaluate,pulse,drive});
     await shelterRecoveryTests({t,setupShelter,reloadShelter,evaluate,pulse,drive});
-    await shelterProductionTests({ t, setupShelter, reloadShelter, evaluate, pulse, drive });
+    await shelterProductionTests({ t, setupShelter, reloadShelter, evaluate, pulse, drive, until });
     await shelterPopulationTests({ t, setupShelter, reloadShelter, evaluate, pulse, drive, trustedStaffKey, secondShelter, until });
     const setupStock=async(code='',path='/stock')=>{
       await cdp.send('Page.navigate',{url:`${origin}${path}?stock-fixture=${++pageSerial}`},tab.sessionId);
@@ -1291,6 +1291,20 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       await drive(`${farmCalls('harvest')}.length===1`,'reopen plots with real stamina',35);
       assert.deepEqual(await evaluate('fm.switches.slice(0,2)'),['交易所','田地']);
       assert.equal(await evaluate("sessionStorage.getItem('arkengine:auto-farm:stamina-sync:v1')"),null);
+      assert.equal(await evaluate(farmCalls('harvest')+'.length'),1);
+    });
+    await t.test('体力同步：交易所附数字徽标时优先重挂田地，不重复收获',async()=>{
+      await setupFarm(`addRuns(6);fm.headerStamina=14;fm.stamina=24;fm.switches=[];
+        fm.crops=Array.from({length:12},(_,i)=>({plot:i+1,key:'crop-0',name:'小麦',at:clock-1}));
+        const show=renderFarm;window.renderFarm=()=>{show();
+          if(!fm.switches.length)game.querySelector('[title^="每 "]').textContent='体力 8/100（4:00 恢复 1 点）';
+          for(const tab of game.querySelectorAll('[role="tab"]')){
+            if(tab.textContent==='交易所')tab.append('（3）');
+            tab.addEventListener('click',()=>fm.switches.push(tab.textContent),true);
+          }
+        };`, '/farm');
+      await drive(`${farmCalls('harvest')}.length===1`,'reopen badged plots',35);
+      assert.deepEqual(await evaluate('fm.switches.slice(0,2)'),['交易所（3）','田地']);
       assert.equal(await evaluate(farmCalls('harvest')+'.length'),1);
     });
     await t.test('体力同步：种植前田地旧值先重开页签，体力一致才种一次',async()=>{

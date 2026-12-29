@@ -4024,10 +4024,13 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     const calls=await evaluate('sm.calls'),index=calls.findIndex(action=>action.type==='craft');
     assert.ok(calls.slice(0,index).some(action=>action.type==='assign'&&action.roomId===90));
     assert.equal(calls[index].roomId,90);assert.equal(calls[index].tier,6);
-    assert.ok(await evaluate(`${state}.constructionLedger.some(row=>row.scrap===3920&&row.parts===24)`));
-    const before=await evaluate(`${state}.constructionLedger.filter(row=>row.scrap===3920&&row.parts===24).map(row=>row.id)`);
+    const [scrap,parts]=type==='tailor'?[5880,38]:[3920,24];
+    if(type==='tailor')assert.ok(['str','per','end','cha','int','agi','lck'].includes(calls[index].outfitStat));
+    else assert.equal(Object.hasOwn(calls[index],'outfitStat'),false);
+    const receipt=`${state}.constructionLedger.filter(row=>row.scrap===${scrap}&&row.parts===${parts}).map(row=>row.id)`;
+    const before=await evaluate(receipt);assert.equal(before.length,1);
     await reloadCampaign();await drive(`${state}.nextAt>clock&&!${pending}`,'surplus craft reload');
-    assert.deepEqual(await evaluate(`${state}.constructionLedger.filter(row=>row.scrap===3920&&row.parts===24).map(row=>row.id)`),before);
+    assert.deepEqual(await evaluate(receipt),before);
     const worker=calls.slice(0,index).find(action=>action.type==='assign'&&action.roomId===90).residentId;
     assert.equal(await evaluate(`sm.view.state.residents.find(p=>p.id===${worker}).roomId`),90);
     await evaluate(`{const r=sm.view.state.rooms.find(r=>r.id===90);clock=Math.max(clock,r.craft.doneAt,${state}.nextAt);r.craft=null;}`);
@@ -4209,7 +4212,8 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await reloadCampaign();await drive(`${done}&&!${pending}`,'rotation finished returns',180);
     assert.deepEqual(await evaluate(`sm.calls.filter(c=>c.type==='assign').map(c=>[c.residentId,c.roomId])`),[[5,91],[5,90],[5,4]]);
     assert.equal(await evaluate(`${state}.campaign.roles.some(r=>r.id===5)`),false);
-    assert.equal(await evaluate(`${state}.constructionLedger.filter(r=>r.scrap===3920&&r.parts===24).length`),2);
+    assert.deepEqual(await evaluate(`${state}.constructionLedger.map(r=>[r.scrap,r.parts])`),[[5880,38],[3920,24]]);
+    assert.deepEqual(await evaluate(`sm.calls.filter(c=>c.type==='craft').map(c=>c.outfitStat??null)`),['cha',null]);
   });
   await t.test('v177制作轮换：跨工坊调岗结果未知时刷新保留原单，两边均不开工',async()=>{
     await setupShelter(gearRotationScene('sm.assignUnknown=true;'));
@@ -4258,6 +4262,10 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     await settle('craft waiting');
     const calls=await evaluate('sm.calls'),move=calls.find(a=>a.type==='assign'&&a.roomId===90);
     assert.ok(move,JSON.stringify(calls));assert.equal(calls.filter(a=>a.type==='craft').length,1);
+    const {idempotencyKey,...action}=calls.find(a=>a.type==='craft');
+    assert.match(idempotencyKey,/^[A-Za-z0-9-]{8,64}$/);
+    assert.deepEqual(action,{type:'craft',roomId:90,tier:0});
+    assert.deepEqual(await evaluate(`${state}.constructionLedger.map(r=>[r.scrap,r.parts])`),[[80,0]]);
     assert.ok(calls.indexOf(move)<calls.findIndex(a=>a.type==='craft'));
     await reloadCampaign();await settle('staffed craft reload');
     assert.equal(await evaluate(`sm.calls.filter(a=>a.type==='craft').length`),1);

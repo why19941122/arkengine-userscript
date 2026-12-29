@@ -193,6 +193,25 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
     assert.ok(await evaluate(`${events}.some(event=>event.type==='shelter-block-recovered'&&event.data.reason==='schedule-changed')`));
     assert.deepEqual(await evaluate('sm.calls'),[]);
   });
+  await t.test('返程同步：两次预约已过仍无按钮，持久化一次刷新标记，冷却期间不连刷',async()=>{
+    const key="arkengine:auto-shelter:blocks:v1";
+    const stale=`${claimOnly}const e=s.explorers[0],ledger={vault:sm.view.vaultNo,at:clock,total:0,
+      rows:[{kind:'returning',target:e.id,identity:JSON.stringify([e.residentId,e.startedAt,e.returnAt]),
+        failures:2,blockedMs:180000,retryAt:clock,reopened:true}]};
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:clock,note:'返程复查',vaultNo:ledger.vault}));
+      const render=renderShelter;window.renderShelter=()=>{render();
+        if(sm.tab==='废土')for(const node of game.querySelectorAll('li p'))if(node.textContent==='到家了')node.textContent='返程中';};`;
+    await setupShelter(stale+`sessionStorage.setItem('${key}',JSON.stringify(ledger));`);
+    const marker=`JSON.parse(sessionStorage.getItem('${key}'))`;
+    await until(async()=>{
+      await pulse(1000).catch(()=>{});
+      return evaluate(`${marker}?.rows?.some(r=>r.kind==='returning'&&r.synced)&&${marker}.uiReloadAt>0`).catch(()=>false);
+    },'one return sync');
+    await setupShelter(stale+`ledger.uiReloadAt=clock-30000;sessionStorage.setItem('${key}',JSON.stringify(ledger));`);
+    await drive(done,'return reload cooldown');
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+    assert.ok(await evaluate(`${state}.nextAt<=clock+120000`));
+  });
   const modern=modernTrips+staffOff;
   await t.test('阻塞接续：领取另一队时已看到原队归家，不再空等返程预约',async()=>{
     await setupShelter(`${modern}const render=renderShelter;window.renderShelter=()=>{render();

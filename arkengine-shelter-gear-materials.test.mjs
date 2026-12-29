@@ -153,9 +153,11 @@ test('制作房升级备料：四栋依次重评并升级，施工中不重复�
   s.rooms.push({...s.rooms.find(r=>r.id===90),id:94,floor:4,col:2},
     {...s.rooms.find(r=>r.id===91),id:95,floor:4,col:4});
   s.residents[0].stats.str=10;s.residents[0].xp=7203;
+  // 一格仓上限 8,880，无法同时覆盖服装房升级、指定款、保留量和整批供料。
+  Object.assign(s.rooms.find(r=>r.id===6),{width:2,floor:5,col:2});
   const upgraded=[];
   for(let i=0;i<4;i++){
-    s.resources.parts=2;s.resources.scrap=8800;
+    s.resources.parts=2;s.resources.scrap=m().caps.scrap;
     assert.ok(run().actions.some(a=>a.role==='workshop'));
     const planned=x.plan().development.next.project;assert.equal(planned.level,3);
     assert.ok(!upgraded.includes(planned.id));assert.notEqual(x.api.construction(m())?.kind,'craft');
@@ -168,10 +170,27 @@ test('制作房升级备料：四栋依次重评并升级，施工中不重复�
     room.upgradeAt=null;room.level=3;upgraded.push(c.id);
   }
   assert.equal(new Set(upgraded).size,4);
-  s.resources.scrap=8800;s.resources.parts=26;
+  s.resources.scrap=m().caps.scrap;s.resources.parts=26;
   const staffing=run().actions.find(a=>a.role==='craftDaily');assert.ok(staffing);
   s.residents.find(p=>p.id===staffing.id).roomId=staffing.room;
   const craft=x.api.construction(m());assert.equal(craft.kind,'craft');assert.equal(craft.targets[1],6);
+});
+
+test('指定款：升级服装工坊还要留足指定款本金、库存底线和整批供料',()=>{
+  const {x,s,m,run}=fixture();x.f.construction.upgrade=true;
+  Object.assign(s.rooms.find(r=>r.id===6),{width:2,floor:5,col:2});
+  s.rooms=s.rooms.filter(r=>r.id!==90);
+  s.rooms.find(r=>r.id===91).level=2;
+  s.resources.parts=2;
+  const minimum=3600+5880+100+90;
+  assert.ok(minimum<m().caps.scrap*.9);
+  s.resources.scrap=minimum-1;
+  assert.ok(!run().actions.some(a=>a.role==='workshop'));
+  assert.equal(x.plan().development.next?.project,undefined);
+  s.resources.scrap=minimum;
+  assert.ok(run().actions.some(a=>a.role==='workshop'));
+  assert.equal(x.plan().development.next.project.id,91);
+  assert.notEqual(x.api.construction(m())?.kind,'craft');
 });
 
 test('制作房升级备料：六格房按90零件计算整批供料，本金不足一单位不能启动',()=>{

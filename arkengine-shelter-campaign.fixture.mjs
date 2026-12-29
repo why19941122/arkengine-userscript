@@ -130,6 +130,15 @@ export function worldRefitView(){
   s.rooms.push({...s.rooms.find(r=>r.id===2004),id:9000,type:'water',floor:32,col:7});
   return syncWorldLevel(view);
 }
+export function hotSmelterView(){
+  const v=worldLayoutView(),s=v.state,oven=s.rooms.find(r=>r.id===8132);
+  Object.assign(oven,{type:'smelter',width:5});
+  const tower={...oven,type:'cooling_tower',id:9981,col:7,width:1,stored:0,invested:{scrap:3500,parts:12}};
+  s.rooms.push(tower);
+  const crew=s.residents.filter(p=>p.roomId===oven.id);
+  crew[10].roomId=tower.id;crew[11].roomId=8131;
+  return syncWorldLevel(v);
+}
 export function worldLayoutView(){
   const view=worldRefitView(),s=view.state;
   s.rooms=s.rooms.filter(r=>r.id!==9000);
@@ -155,6 +164,37 @@ export function worldSurplusView(){
   s.residents.at(-1).roomId=6050;
   Object.assign(s.resources,{scrap:298995,parts:8624,power:6000,food:3000,water:3000});
   return syncWorldLevel(view);
+}
+export function warmReactorView(){
+  const v=worldSurplusView(),s=v.state;
+  v.env.unlockedTechs.push('tech_fusion_core');
+  for(const [i,type] of ['fusion_reactor','hydroponics','air_scrubber','battery_bank'].entries()){
+    const room={...s.rooms.find(r=>r.id===2004),type,col:2,floor:31+i,id:8131+i,level:i?3:2};
+    s.rooms.push(room);
+    if(i<3)s.residents[i+4].roomId=room.id;
+  }
+  s.residents[7].roomId=8131;
+  return syncWorldLevel(v);
+}
+export function gearPartsView(){
+  const v=worldRushView(),s=v.state,store=s.rooms.find(r=>r.id===2004);
+  s.rooms.find(r=>r.id===2001).width=1;
+  s.resources.parts=0;
+  s.rooms.push({...store,id:8133,floor:33,col:2,type:'drone_bay'});
+  s.residents.at(-1).roomId=8133;
+  for(const p of s.residents.slice(0,2)){p.stats.str=4;p.outfitId=null;}
+  for(const [i,type] of ['armory','tailor'].entries()){
+    s.rooms.push({...store,id:8131+i,floor:31+i,type,level:3,width:5,col:2});
+    s.residents[8+i].roomId=8131+i;
+  }
+  return syncWorldLevel(v);
+}
+export function towerUpgradeView(){
+  const v=warmReactorView(),s=v.state;
+  s.rooms.find(r=>r.id===8131).width=2;
+  s.rooms.push({...s.rooms.find(r=>r.id===2004),id:8999,floor:31,col:4,type:'cooling_tower',level:1});
+  s.residents[9].roomId=8999;
+  return syncWorldLevel(v);
 }
 export function worldLifeView(training=false){
   const view=worldGrowthView(),{state}=view;

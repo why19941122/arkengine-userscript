@@ -251,6 +251,13 @@ test('出发前留守：主力不能带走过半力量武器指标，但可改�
   assert.notEqual(trip.id,5);assert.ok(!p.actions.some(a=>a.role==='defense'));
   assert.match(p.notes.join(' '),/留守/);assert.equal(v.state.residents[4].roomId,null);
 });
+test('全员练级：必须留守的高战力居民不抬高可离岗门槛，仍须达到可离岗最高战力九成',()=>{
+  const v=guardedView();
+  const trip=()=>run(v,{explore:true,defense:true,levelAll:true,worldLeveling:true}).actions.find(a=>a.kind==='explore-start');
+  assert.ok([4,6].includes(trip()?.id));
+  Object.assign(v.state.residents[5],{xp:7203,hp:394});
+  assert.equal(trip(),undefined);
+});
 test('探险轮换：留守卡住高收益人选时，选达标的未满级替补而非满级者',()=>{
   const view=guardedView(),{state}=view;
   state.items[0].damage=[4,4];
@@ -859,6 +866,34 @@ test('综合发展：只召回有原出发记录的普通探险，伤势优先�
   assert.equal(run(v,{explore:true},{trips:[{id:11,resident:4,hours:6,at:now-3600000}]}).choice.kind,'explore-recall');
   v.state.explorers[0].abyss=true;assert.equal(run(v,{explore:true},{trips:[{id:11,resident:4,hours:6,at:now-3600000}]}).actions.some(a=>a.kind==='explore-recall'),false);
 });
+test('周任务补选：多人争用同一把闲置武器时，纳入自带武器的居民再核对成功率',()=>{
+  const v=campaignView(),s=v.state;
+  for(let id=7;id<=23;id++)s.residents.push({...structuredClone(s.residents[4]),id,name:'候选'+id,roomId:id>20?id-20:null});
+  for(const r of s.rooms.slice(0,3))Object.assign(r,{width:2,floor:r.id+2});
+  for(const id of [19,20]){
+    const p=s.residents[id-1];p.weaponId=100+id;p.stats.agi--;
+    s.items.push({id:p.weaponId,slot:'weapon',tier:1,name:'自带'+id,damage:[35,35]});
+  }
+  s.items.push({id:101,slot:'weapon',tier:1,name:'闲置',damage:[40,40]});
+  Object.assign(v.env.quests[0],{difficulty:4,stages:4});
+  const plan=api.plan({...api.model(v),worldPreview:true},cfg({worldExploreOnly:true,quests:true,combatGear:true,chance:70}),{},20);
+  const q=plan.actions.find(a=>a.kind==='quest-start');
+  assert.ok(q?.team.includes(19)||q?.team.includes(20),JSON.stringify(plan.questCheck));
+  assert.equal(q.team.filter(id=>[19,20].includes(id)).length,1,'主力不能同时离岗');
+  assert.ok(plan.questCheck.guard>0);
+  assert.ok(q.assessment.chance>=.7);
+  assert.equal(plan.actions.filter(a=>a.kind==='equip'&&a.item===101).length,1);
+  assert.ok(plan.actions.every(a=>!a.fromOwner));
+});
+test('周任务上限：最强实际队伍达到理论上限仍不达标时，不反复枚举弱队',()=>{
+  const v=campaignView();
+  Object.assign(v.env.quests[0],{difficulty:1000,stages:40});
+  const search=worldExploreOnly=>run(v,{worldExploreOnly,quests:true,chance:70}).questCheck;
+  const full=search(false),quick=search(true);
+  assert.ok(full.teams>1);
+  assert.equal(quick.bestChance,full.bestChance);assert.equal(quick.teams,1);
+  assert.equal(quick.eligible,0);assert.equal(quick.pruned,full.teams-1);
+});
 test('夜间周任务：封顶、冷却、已完成和成功率分别记录，不为凑队降低门槛',()=>{
   const v=campaignView(),record={attempts:[{operation:'wait',week:v.env.week,quest:'w1',at:now-10}]};
   const runQuest=changes=>run(v,{quests:true,...changes},record);
@@ -1046,6 +1081,40 @@ test('规则纠正：启用训练时派遣不能拿走全部候选，单开训�
   assert.ok(train);assert.ok(trip);assert.notEqual(train.id,trip.id);
   assert.ok(!p.actions.some(a=>a.team?.includes(train.id)));
   const only=run(v,{training:true,trainTarget:9});assert.equal(only.actions.filter(a=>a.role==='training').length,2);
+});
+test('指定款：原请求、回执、再回读逐一核对款式，保留旧价随机在途订单',()=>{
+  const v=campaignView(),room={...v.state.rooms[0],id:90,type:'tailor',level:3,floor:3,col:2,craft:{tier:6,doneAt:now+60000}};
+  v.state.rooms.push(room);
+  const make=(targets=[90,6,'int'],cost={scrap:5880,parts:38},type='tailor')=>{
+    const choice={kind:'craft',id:90,type,targets,cost,surplusGear:true};
+    return {kind:'craft',id:'operation',campaignKey:'native-key',vaultNo:77,targets,before:{serverTime:now,campaign:{choice,ids:[],hp:0}}};
+  };
+  const p=make(),request={idempotencyKey:p.campaignKey,action:api.action('craft',p.targets)};
+  assert.deepEqual({...request.action},{type:'craft',roomId:90,tier:6,outfitStat:'int'});
+  assert.equal(api.valid(p),true);
+  for(const bad of [make([90,6,'bad']),make([90,5,'int']),make(undefined,{scrap:5880,parts:37}),
+    make(undefined,{scrap:3920,parts:24}),make(undefined,undefined,'armory'),make([90,6])])assert.equal(api.valid(bad),false);
+  for(const action of [api.action('craft',[90,6]),{...request.action,outfitStat:'cha'},{...request.action,other:1}]){
+    assert.equal(api.proof(p,200,{...request,action},{view:v}),null);
+  }
+  assert.equal(api.confirmed(p,api.model(v)),false);
+  const proof=api.proof(p,200,request,{view:v});
+  assert.deepEqual({...proof.outfit},{stat:'int',vault:77,room:90,doneAt:now+60000});
+  p.result={campaignProof:proof};
+  assert.equal(api.confirmed(p,api.model(v)),true);
+  room.craft.outfitStat='cha';
+  assert.equal(api.proof(p,200,request,{view:v}),null);
+  assert.equal(api.confirmed(p,api.model(v)),false);
+  room.craft.outfitStat='int';
+  assert.equal(api.confirmed(p,api.model(v)),true);
+  const old=make([90,6],{scrap:3920,parts:24});
+  delete room.craft.outfitStat;
+  assert.equal(api.valid(old),true);
+  const oldAction=api.action('craft',old.targets);
+  assert.deepEqual({...oldAction},{type:'craft',roomId:90,tier:6});
+  assert.ok(api.proof(old,200,{...request,action:oldAction},{view:v}));
+  room.craft=null;v.serverTime=now+70000;
+  assert.equal(api.confirmed(p,api.model(v)),true);
 });
 test('综合发展：新出发需要原请求回执，错误账号、键、目标和过早状态不确认',()=>{
   const v=campaignView(),choice=run(v,{explore:true}).choice;

@@ -34,6 +34,40 @@ function setup(type='training'){
     run:(extra={},record={})=>api.plan(api.model(v),{...cfg,...extra},{...context.shelterState.campaign,...record},14)};
 }
 
+function vacancyScene(){
+  const x=setup('quarters'),{s}=x;
+  s.rooms=['scrap','power','diner','water','quarters'].map((type,i)=>({...s.rooms[0],id:i+1,type,level:1,width:i===4?3:1,stored:0}));
+  s.residents=Array.from({length:8},(_,i)=>({...structuredClone(s.residents[0]),id:i+1,name:'居民'+(i+1),roomId:[5,3,4,1,1,2,3,4][i],
+    stats:{str:3,per:3,end:3,cha:3,int:3,agi:3,lck:3}}));
+  s.residents[0].stats.str=10;s.residents[1].stats.agi=10;s.residents[2].stats.per=10;
+  s.residents[3].stats.end=1;s.residents[4].stats.end=5;s.residents[5].stats.end=10;
+  return x;
+}
+test('回收换位前补岗：保留同等回收增益时先用宿舍强工，只提交本次补岗',()=>{
+  const {s,context,api,v}=vacancyScene(),before=JSON.stringify(s);
+  const hire=api.staff(api.model(v));
+  assert.deepEqual([hire.id,hire.from,hire.room],[1,5,2]);
+  assert.equal(JSON.stringify(s),before);
+  assert.ok(!context.shelterState.swap);
+  s.residents[0].roomId=2;
+  s.residents[5].stats.end=1;
+  assert.equal(api.staff(api.model(v)),null,'到岗后回收增益消失，不再换位');
+  assert.ok(!context.shelterState.swap);
+});
+test('回收换位前补岗：保护家庭、受伤和锁定居民，同等属性或三步收益不足时沿用两步',()=>{
+  for(const change of ['家庭','受伤','锁定','属性相同','换位收益不足']){
+    const {s,context,api,v}=vacancyScene();
+    if(change==='家庭')context.shelterState.families=[{a:1,b:2,room:5}];
+    if(change==='受伤')s.residents[0].hp=10;
+    if(change==='锁定')s.residents[0].locked=true;
+    if(change==='属性相同')s.residents[0].stats.str=3;
+    if(change==='换位收益不足')s.residents[5].stats.end=4;
+    const step=api.staff(api.model(v));
+    assert.deepEqual([step?.id,step?.room],[4,2],change);
+    assert.equal(context.shelterState.swap.moves.length,2,change);
+  }
+});
+
 test('历史宿舍：普通成人与已有子女的成人都能就业，不要求旧自动角色',()=>{
   for(const hasChildren of [false,true]){
     const x=setup('quarters');x.context.shelterOptimize=false;

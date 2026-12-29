@@ -32,6 +32,25 @@ function finish(view){
   }
   assert.fail('clothing plan did not settle');
 }
+test('岗位留衣：只开生产配装时，回收岗不能占用力量岗的唯一工装',()=>{
+  const v=scene([resident(1,1),resident(2,4)],[{id:101,slot:'outfit',tier:6,name:'星核工装',bonus:{str:7,end:2}}]);
+  const m=model(v),[power,scrap]=v.state.residents;
+  assert.equal(gear(m,[scrap]),null);
+  assert.equal(gear(m,[power,scrap]).id,power.id);
+  v.state.items.push({id:102,slot:'outfit',tier:6,name:'星核工装',bonus:{str:6,end:2}});
+  assert.equal(gear(m,[scrap]).item,102);
+});
+test('岗位留衣：普通生产配装不把同岗缺的工装给已穿六档或锁定旧衣的居民',()=>{
+  const v=scene([resident(1,1),resident(2,1)],[{id:101,slot:'outfit',tier:6,name:'星核工装',bonus:{str:7,end:2}},
+    {id:102,slot:'outfit',tier:6,name:'星核护甲',bonus:{end:7,agi:2}}]);
+  const [present,out]=v.state.residents;
+  present.outfitId=102;out.away={kind:'explore'};
+  assert.equal(gear(model(v),[present]),null);
+  Object.assign(v.state.items[1],{tier:3,locked:true});
+  assert.equal(gear(model(v),[present]),null);
+  v.state.items[1].locked=false;
+  assert.equal(gear(model(v),[present]).item,101);
+});
 test('服装整批分配：专用服留给有替代者，多属性服补另一岗位，不被单件最大收益锁死',()=>{
   const v=scene([resident(1,4,{end:3}),resident(2,3,{per:3}),resident(3,1,{str:17}),resident(4,2,{agi:17})],
     [{id:101,slot:'outfit',bonus:{end:5,per:4}},{id:102,slot:'outfit',bonus:{end:5}}]);

@@ -22,6 +22,19 @@ function fixture(){
     staff:(p=plan())=>{staffing(model,p);return p;},release:p=>release(model,p),
     prepare:(project=null)=>craft(model,config,budget,setup.context.shelterState,null,model.now,project,true),plan};
 }
+test('指定款：余料按可付的六档缺口开单，双部位都齐全时不消耗库存',()=>{
+  const {state,model,choose,budget}=fixture();
+  state.items=[{id:900,slot:'weapon',tier:6,damage:[20,30]}];
+  budget.partsLimit=37;assert.equal(choose().type,'armory');
+  budget.partsLimit=38;
+  const order=choose();
+  assert.equal(order.type,'tailor');
+  assert.deepEqual({...order.cost},{scrap:5880,parts:38});
+  assert.equal(order.targets.length,3);
+  for(let i=0;i<state.residents.length;i++)state.items.push({id:1000+i,slot:'outfit',tier:6},{id:2000+i,slot:'weapon',tier:6});
+  model.itemCap=state.items.length+1;
+  assert.equal(choose(),null);
+});
 test('余料制作：没有每日目标也能在两间工坊生产，预留两件成品仓位',()=>{
   const {model,state,choose}=fixture();state.items=[];
   const first=choose();assert.ok(first);assert.equal(first.targets[1],6);

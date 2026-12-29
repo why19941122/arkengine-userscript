@@ -21,12 +21,12 @@ export function applyLayoutFixture(s,a){
   if(!room||room.level!==3||room.incident||room.upgradeAt!=null)throw Error('整理目标错误');
   const row=f=>s.rooms.filter(r=>r.floor===f&&r.col>=2).sort((x,y)=>x.col-y.col);
   if(a.type==='split_room'){
-    if(room.width!==6||room.separate)throw Error('拆分目标错误');
+    if(!(room.width===6||room.width===5&&room.type==='smelter')||room.separate)throw Error('拆分目标错误');
     const start=Math.max(...s.rooms.map(r=>r.id))+1;
     s.rooms=s.rooms.filter(r=>r!==room);
-    for(let i=0;i<6;i++){
-      const invested=Object.fromEntries(Object.entries(room.invested).map(([k,n])=>[k,Math.floor(n/6)+Number(i<n%6)]));
-      s.rooms.push({...room,col:2+i,width:1,stored:room.stored/6,id:start+i,separate:true,invested});
+    for(let i=0;i<room.width;i++){
+      const invested=Object.fromEntries(Object.entries(room.invested).map(([k,n])=>[k,Math.floor(n/room.width)+Number(i<n%room.width)]));
+      s.rooms.push({...room,col:2+i,width:1,stored:room.stored/room.width,id:start+i,separate:true,invested});
     }
     s.residents.filter(p=>p.roomId===room.id).forEach((p,i)=>p.roomId=start+Math.floor(i/2));
   }else if(a.type==='move_room'){
@@ -231,9 +231,12 @@ window.fetch=async (url,options)=>{
      s.resources.scrap-=scrap;s.resources.parts-=parts;r.upgradeAt=clock+r.width*(r.level===1?1:3)*3600000*(s.builderHired ? .8 : 1);
    } else if(a.type==='craft'){
      const r=s.rooms.find(r=>r.id===a.roomId);
-     const scrap=80*(a.tier+1)**2,parts=4*a.tier;
+     const custom=Object.hasOwn(a,'outfitStat');
+     if(custom&&(r?.type!=='tailor'||!['str','per','end','cha','int','agi','lck'].includes(a.outfitStat)))throw Error('错误款式');
+     const scrap=(custom?120:80)*(a.tier+1)**2,parts=4*a.tier+(custom?2*(a.tier+1):0);
      if(!r||!['armory','tailor'].includes(r.type)||r.craft||!Number.isInteger(a.tier)||a.tier<0||a.tier>Math.min(6,r.level*2)||s.resources.scrap<scrap||s.resources.parts<parts)throw Error('错误制作');
      s.resources.scrap-=scrap;s.resources.parts-=parts;r.craft={tier:a.tier,doneAt:clock+3600000};
+     if(custom&&!sm.hideCraftStyle)r.craft.outfitStat=sm.replyStyle||a.outfitStat;
    } else if(a.type==='dig'){
      const cost=Math.ceil(120*(s.depth+1)**1.4);if(s.digging||s.resources.scrap<cost)throw Error('错误下挖');
      s.resources.scrap-=cost;s.digging={floor:s.depth+1,doneAt:clock+3600000};
@@ -366,7 +369,39 @@ window.openConstruction=(kind,target)=>{
    }
  }else if(kind==='upgrade'){
    if(r.incident&&!sm.hideRescue){const rescue=document.createElement('button');rescue.textContent='一键救援（最多 3 人）';rescue.onclick=()=>shelterAct({type:'rescue_incident',roomId:r.id});d.append(rescue);}
-   if(['armory','tailor'].includes(r.type)&&!r.craft)for(let tier=0;tier<=Math.min(6,r.level*2);tier++)actionButton(d,tier+' 档 · '+(80*(tier+1)**2).toLocaleString('en-US')+' 废料'+(tier?(sm.ui20261208?' · ':' ')+4*tier+' 零件':'')+(sm.ui20261208?' · 约 31分3秒':''),{type:'craft',roomId:r.id,tier});
+   if(sm.craftWrongId)d.setAttribute('data-room-id',String(r.id+1));
+   if(['armory','tailor'].includes(r.type)&&!r.craft){
+     const buttons=document.createElement('div');
+     const draw=stat=>{
+       buttons.replaceChildren();
+       for(let tier=0;tier<=Math.min(6,r.level*2);tier++){
+         const scrap=(stat?120:80)*(tier+1)**2+(sm.craftQuoteRoom===r.id?1:sm.craftQuoteDelta||0);
+         const parts=4*tier+(stat?2*(tier+1)+(sm.outfitPartsDelta||0):0);
+         actionButton(buttons,tier+' 档 · '+scrap.toLocaleString('en-US')+' 废料'+(parts?(sm.ui20261208?' · ':' ')+parts+' 零件':'')+
+           (sm.ui20261208?' · 约 31分3秒':''),{type:'craft',roomId:r.id,tier,...(stat?{outfitStat:stat}:{})});
+       }
+     };
+     const mode=sm.styleControl;
+     if(r.type==='tailor'&&mode!=='missing'){
+       const label=document.createElement('label'),select=document.createElement('select');
+       label.append('服装款式',select);select.name='outfit';select.add(new Option('随机制作',''));
+       for(const [stat,name] of Object.entries({str:'工装 · 力量',per:'侦察斗篷 · 感知',int:'白大褂 · 智力',cha:'演出服 · 魅力',end:'护甲 · 耐力',lck:'幸运夹克 · 幸运',agi:'轻行服 · 敏捷'})){
+         const opt=new Option(mode==='wrong-label'?'其他款式':name,stat);
+         opt.disabled=mode==='disabled';select.add(opt);
+         if(mode==='duplicate')select.add(opt.cloneNode(true));
+       }
+       d.append(label);
+       if(mode==='duplicate-control')d.append(label.cloneNode(true));
+       select.value=sm.preselectedStyle||'';
+       select.onchange=()=>{
+         (sm.styleChanges??=[]).push(select.value);
+         if(mode!=='stale-price')draw(select.value);
+         if(mode==='reset')select.value='';
+       };
+       draw(select.value);
+     }else draw('');
+     d.append(buttons);
+   }
    const base=fixtureRoomPrices[r.type],parts=r.level===1?0:15*r.width;
    const management=sm.collapsedManagement?document.createElement('details'):d;
    if(management!==d){management.innerHTML='<summary>管理</summary>';d.append(management);}
