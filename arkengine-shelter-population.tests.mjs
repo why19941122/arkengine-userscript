@@ -144,17 +144,31 @@ export async function shelterPopulationTests({t,setupShelter,reloadShelter,evalu
     assert.equal(await evaluate(`localStorage.getItem('arkengine:auto-shelter:population:v1')`),'40');
     assert.equal(await evaluate(`sm.view.state.residents.find(p=>p.id===49).adultAt`),adultAt);
   });
-  await t.test('深层预算诊断浏览器：单笔下挖超过全天总额度时明确阻塞，不显示可开工或自动提额',async()=>{
+  // 持续下挖按库存扣保留量，普通升级仍受日额限制。用相邻两档额度核查 1000 废料的升级。
+  for(const [reserve,other,limit,action,cost,label] of [
+    [100,true,10000,'dig',10268,'按库存只扣一笔，不自动提额'],
+    [50309,false,10000,null,0,'扣保留量后差一废料不得开工'],
+    [50309,true,999,null,0,'差一废料且普通升级超日额不开工'],
+    [50309,true,1000,'upgrade',1000,'差一废料只允许额度内的普通升级']
+  ])await t.test('深层预算诊断浏览器：持续下挖超过普通日额，'+label,async()=>{
     const high=JSON.parse(readFileSync(new URL('./arkengine-shelter-population-level.fixture.json',import.meta.url),'utf8'));
     await setupShelter(`${stageScene}sm.view=${JSON.stringify(high.view)};clock=sm.view.serverTime;
       localStorage.setItem('arkengine:auto-shelter:population-continuous:v1','false');
       localStorage.setItem('arkengine:auto-shelter:level-target:v1','auto');
-      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({...${JSON.stringify(high.state)},nextAt:0,note:'固定30人深层预算边界',vaultNo:sm.view.vaultNo}));
-      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:true,upgrade:true,dig:true,budgetMode:'daily',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0}));`);
-    await drive(done,'single project exceeds total daily budget',400);
-    assert.match(await evaluate(`${panel}.getElementById('shelter-development').textContent`),/单笔需 10268.*总额度 10000.*等待额度恢复也不足/);
-    assert.equal(await evaluate(`sm.calls.filter(c=>['build','upgrade','dig'].includes(c.type)).length`),0);
-    assert.equal(await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1')).scrapLimit`),10000);
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({...${JSON.stringify(high.state)},nextAt:0,note:'深层下挖与普通升级预算边界',vaultNo:sm.view.vaultNo}));
+      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({build:${other},upgrade:${other},dig:true,budgetMode:'daily',scrapLimit:${limit},partsLimit:100,scrapReserve:${reserve},partsReserve:0}));`);
+    await drive(done,'continuous dig and ordinary upgrade budget '+limit,400);
+    const steps=await evaluate(`sm.calls.filter(c=>['build','upgrade','dig'].includes(c.type)).map(c=>c.type)`);
+    assert.deepEqual(steps,action?[action]:[]);
+    assert.equal(await evaluate('sm.view.state.resources.scrap'),high.view.state.resources.scrap-cost);
+    assert.equal(await evaluate('sm.view.state.digging?.floor??null'),action==='dig'?24:null);
+    assert.equal(await evaluate(pending),null);
+    assert.deepEqual(await evaluate(`${state}.constructionLedger.filter(e=>clock-e.at<86400000).map(e=>e.scrap)`),action?[cost]:[]);
+    if(!action){
+      assert.match(await evaluate(`${panel}.getElementById('shelter-development').textContent`),/下扩至第 24 层.*10268 废料.*尚缺 1 废料/s);
+      assert.ok((await evaluate(`${panel}.getElementById('shelter-construction-status').textContent`)).includes('0/'+limit+' 废料'));
+    }
+    assert.equal(await evaluate(`JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1')).scrapLimit`),limit);
   });
 
   const sharedQuarters = `${scene}${readyPair}${adequate}${childJobs}sm.confirmFamily=true;

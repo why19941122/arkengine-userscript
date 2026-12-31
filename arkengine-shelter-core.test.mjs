@@ -878,6 +878,23 @@ test('长期发展：7/30天逐批库存不超仓容，不预支投料或未来�
   view.env.disaster={type:'deep_freeze',prepEndsAt:now+8*86400000,peakEndsAt:now+9*86400000};
   const limited=world.outlook(model(view),lifeConfig,{});assert.match(limited,/第 7 天.*\n.*极寒/);assert.doesNotMatch(limited,/第 30 天/);
 });
+test('极寒远期预测：持续发展只在全程储电有余、灾期明确且可收取时评估工程',()=>{
+  const view=worldGrowthView(),policy={worldClaims:true,growthMode:'rush',worldPriority:'drone_bay'};
+  const h=3600000,freeze=view.env.disaster={type:'deep_freeze',prepEndsAt:now+25*h,peakEndsAt:now+31*h};
+  view.state.resources.power=10000;
+  const before=structuredClone(view),covered=develop(view,policy);
+  assert.equal(covered.choice?.type,'drone_bay',world.growthText(covered));
+  assert.match(world.growthText(covered),/极寒.*储电/);
+  assert.deepEqual(view,before);
+  assert.equal(develop(view,{...policy,worldClaims:false}).choice,undefined);
+  for(const [start,end] of [[24,30],[26,26],[36,76],[26,NaN]]){
+    Object.assign(freeze,{prepEndsAt:now+start*h,peakEndsAt:now+end*h});
+    assert.equal(develop(view,policy).choice,undefined,String(start));
+  }
+  Object.assign(freeze,before.env.disaster);
+  view.state.resources.power=Math.ceil(model(view).demand.power*4);
+  const low=develop(view,{worldClaims:true,growthMode:'rush'});assert.equal(low.choice,undefined);assert.match(low.reason,/极寒/);
+});
 test('大世界持续发展：200 人首港紧邻仓库，授权与受限领取分开，工业零件未攒够也可做纯废料工程',()=>{
   const view=worldGrowthView(),before=structuredClone(view),snapshot=model(view);
   assert.match(develop(view,{worldGrowth:false,worldClaims:true}).reason,/未开启/);

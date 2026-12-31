@@ -98,6 +98,31 @@ export function researchView(view){
   tech.balances.alloySteel=world.craft.specialties[0].owned=3;
   return world;
 }
+// 复现两类混建、两层餐厅和另一个净水半层。仅换用样本的空楼层与房号。
+export function mixedRushView(){
+  const v=worldRushView(),s=v.state,template=s.rooms.find(r=>r.id===2004),rushFloors=[];
+  for(const [floor,rooms] of [[33,[[6100,'power',1],[6101,'water',2]]],[32,[[6102,'water',2]]],
+    [31,[[6103,'diner',2]]],[30,[[6104,'diner',2]]]]){
+    let col=2;
+    const signature=rooms.map(([id,type,width])=>{
+      const start=col;col+=width;
+      s.rooms.push({...template,id,type,width,col:start,floor,level:1,sleeping:false,invested:{scrap:500*width,parts:0}});
+      return [id,type,start,width,1,false];
+    });
+    rushFloors.push({vault:v.vaultNo,floor,signature:JSON.stringify(signature)});
+  }
+  return {v:syncWorldLevel(v),record:{rushFloors}};
+}
+
+// 截图中的空岗房型与格数。人员、资源、授权和施工记录均为测试数据。
+export function supplyRowsView(){
+  const {v,record}=mixedRushView(),s=v.state,levels={33:59,30:60,31:61,32:62};
+  for(const r of s.rooms)if(r.id>=6100&&r.id<=6104)r.floor=levels[r.floor];
+  for(const entry of record.rushFloors)entry.floor=levels[entry.floor];
+  for(let floor=37;floor<=65;floor++)s.rooms.push({...s.rooms.find(r=>r.type==='elevator'),id:3000+floor,floor});
+  s.depth=65;s.digging={floor:66,doneAt:v.serverTime+43200000};
+  return {v:syncWorldLevel(v),record};
+}
 export function worldRushView(){
   const view=worldGrowthView(),s=view.state;
   for(let floor=28;floor<=36;floor++)s.rooms.push({...s.rooms.find(r=>r.type==='elevator'),id:3000+floor,floor});
@@ -139,6 +164,37 @@ export function hotSmelterView(){
   crew[10].roomId=tower.id;crew[11].roomId=8131;
   return syncWorldLevel(v);
 }
+export function fullShift(type,partner=null,hot=false){
+  const v=hot?hotSmelterView():worldLayoutView(),s=v.state;
+  const room=s.rooms.find(r=>r.id===8132);
+  room.type=type;
+  if(type==='fusion_reactor')v.env.unlockedTechs.push('tech_fusion_core');
+  if(partner){
+    const dest={...s.rooms.find(r=>r.id===2004),id:8133,floor:33,type:partner,level:3,col:2,invested:{scrap:3100,parts:50}};
+    s.rooms.push(dest);
+    s.residents.find(p=>p.roomId===1).roomId=dest.id;
+  }
+  if(['hydroponics','fusion_reactor'].includes(type)){
+    const key=type==='hydroponics'?'food':'power',origin=key==='food'?'diner':'power';
+    // 固定在 20% 到 30% 的供给余量区间，独立于规划器的决策。
+    const count=key==='power'?(hot?42:partner?38:39):partner==='diner'?49:48;
+    for(const p of s.residents.filter(p=>p.roomId!==8133&&s.rooms.find(r=>r.id===p.roomId)?.type===origin).slice(0,count)){
+      p.roomId=null;p.locked=true;
+    }
+  }
+  return syncWorldLevel(v);
+}
+// 五格生产房和一格已有配套。原层有且仅有一间，整间迁走应当空出一层。
+export function partialShift(type='scrap'){
+  const v=fullShift(type,type==='hydroponics'?'diner':'cooling_tower'),s=v.state;
+  s.rooms.find(r=>r.id===8132).width=5;
+  for(const p of s.residents.filter(p=>p.roomId===8132).slice(10))p.roomId=p.id;
+  if(type==='hydroponics')for(const p of s.residents.filter(p=>p.roomId===null&&p.locked&&
+      s.rooms.find(r=>r.id===p.id)?.type==='diner').slice(0,2)){
+    p.roomId=p.id;p.locked=false;
+  }
+  return syncWorldLevel(v);
+}
 export function worldLayoutView(){
   const view=worldRefitView(),s=view.state;
   s.rooms=s.rooms.filter(r=>r.id!==9000);
@@ -174,6 +230,18 @@ export function warmReactorView(){
     if(i<3)s.residents[i+4].roomId=room.id;
   }
   s.residents[7].roomId=8131;
+  return syncWorldLevel(v);
+}
+export function greenhouseFloor(){
+  const v=worldRushView(),s=v.state;
+  const add=(type,floor)=>{
+    const r={...s.rooms.find(r=>r.id===2004),type,id:8100+floor,col:2,floor};
+    s.rooms.push(r);return r.id;
+  };
+  s.residents.at(-1).roomId=add('hydroponics',31);
+  for(const r of s.rooms)if(r.type==='diner'&&r.floor>7)r.sleeping=true;
+  s.rooms.find(r=>r.id===14).level=2;
+  s.residents.find(p=>p.roomId===18).roomId=add('drone_bay',33);
   return syncWorldLevel(v);
 }
 export function gearPartsView(){

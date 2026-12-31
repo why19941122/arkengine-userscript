@@ -23,6 +23,20 @@ function setup(){
   return {context,microtasks,timers,flush,advance};
 }
 
+test('后台唤醒：旧期限过期、迟到消息和 Worker 失效均不丢下一次预约',()=>{
+  const posts=[],timers=new Map();let run=0,clock=1000,worker;
+  const context={Date:{now:()=>clock},observeSessionPage(){},window:{addEventListener(){}},document:{addEventListener(){}},
+    MutationObserver:class{observe(){}},URL,Blob,Worker:class{constructor(){worker=this;}postMessage(value){posts.push(value);}terminate(){}},
+    setTimeout:(fn,delay)=>{timers.set(fn,delay);return fn;},clearTimeout:id=>timers.delete(id),setInterval:()=>1};
+  const api=vm.runInNewContext(source.slice(source.indexOf('  const wakeups = [];'),source.indexOf('  // STOCK_CORE_BEGIN'))+
+    '\n({subscribeWakeup,arm:at=>armWakeup(at)})',context);
+  api.subscribeWakeup(()=>run++,()=>true,()=>true);
+  api.arm(2000);api.arm(3000);assert.equal(posts.length,1);
+  clock=2500;api.arm(4000);assert.equal(posts.at(-1).delay,1500);
+  worker.onmessage({data:posts[0].id});assert.equal(run,0);
+  worker.onerror();assert.deepEqual([...timers.values()],[1500]);
+  clock=4000;[...timers.keys()][0]();assert.equal(run,1);
+});
 test('运行减负：持续DOM自唤醒不会形成无休止微任务，普通检查每秒最多两次',()=>{
   const state=setup();state.context.recur=true;state.context.schedule();state.flush();
   assert.equal(state.context.runs,1);

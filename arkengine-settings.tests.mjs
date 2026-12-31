@@ -14,6 +14,9 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
   const paused=`localStorage.setItem('arkengine:auto-expedition:enabled:v1','false');`;
   const cfg={trade:true,predict:false,tradeLimit:100000,predictionLimit:700,stake:50,reserve:2500};
   const click=id=>evaluate(`${panel}.getElementById('${id}').click();`);
+  const shelterSection=`${panel}.querySelector('[data-panel-section="shelter"]')`;
+  const toggleShelterTools=()=>evaluate(`${shelterSection}.querySelector('summary').dispatchEvent(
+    new MouseEvent('click',{bubbles:true,cancelable:true,shiftKey:true}));`);
   const feedback=()=>evaluate(`${panel}.getElementById('stock-check-feedback').textContent`);
   const diagnostic=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>e.type==='stock-decision').at(-1).data`;
   const campaign={explore:false,quests:false,training:false,medical:false,radio:false,combatGear:false,
@@ -313,6 +316,7 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
             a.top===b.top&&a.right<=b.left&&a.height>=44&&b.height>=44,box.scrollWidth<=box.clientWidth];
         })()`);
         assert.deepEqual(result,[['一键托管','开启避难所'],0,true,true],String(width));
+        assert.deepEqual(await evaluate(`[...${panel}.querySelectorAll('#module-settings summary')].filter(e=>e.checkVisibility()).map(e=>e.textContent)`),['方舟避难所','其他玩法']);
       }
       assert.match(await evaluate(`${panel}.getElementById('shelter-preset-hint').textContent`),/零建设额度.*总开关仍暂停.*保留已关闭/);
       assert.deepEqual(await evaluate(construction),old);
@@ -431,6 +435,34 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
     await pressKey('Home');assert.deepEqual(await bounds(),original);
     assert.equal(await position(),null);assert.deepEqual(await evaluate('sm.calls'),[]);
   });
+  await t.test('精简避难所：旧版全部展开也不显示六个栏目，临时核对后收起和刷新均恢复简版',async()=>{
+    await setupShelter(paused+`for(const key of ['shelter','shelter-advanced','shelter-staff','shelter-campaign','shelter-development'])
+      localStorage.setItem('arkengine:auto-panel:expedition:section:'+key+':collapsed:v1','false');`);
+    const headings=()=>evaluate(`[...${panel}.querySelectorAll('#module-settings summary')].filter(e=>e.checkVisibility()).map(e=>e.textContent)`);
+    const compact=['方舟避难所','其他玩法'];
+    await click('panel-more');
+    assert.ok(await evaluate(`${panel}.getElementById('shelter-preset').checkVisibility()`));
+    assert.deepEqual(await headings(),compact);
+    assert.equal(await evaluate(`${shelterSection}.querySelectorAll('details').length`),0);
+    await capturePanel('shelter-compact');
+    await toggleShelterTools();
+    const expanded=await headings();
+    for(const label of ['运行与报表','自定义托管','当前设置与托管说明','生产与人口','探险、任务与养成','发展规划与建设'])
+      assert.ok(expanded.includes(label),label);
+    await click('panel-fold');await click('panel-fold');
+    assert.deepEqual(await headings(),compact);
+    await toggleShelterTools();
+    await evaluate(`${shelterSection}.querySelector('summary').click();`);
+    await evaluate(`${shelterSection}.querySelector('summary').click();`);
+    assert.deepEqual(await headings(),compact);
+    await toggleShelterTools();
+    await reloadShelter();
+    if(!await evaluate(`${panel}.getElementById('module-settings').open`))await click('panel-more');
+    assert.deepEqual(await headings(),compact);
+    assert.ok(await evaluate(`${panel}.getElementById('shelter-toggle').checkVisibility()`));
+    assert.equal(await evaluate(construction),null);
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+  });
   await t.test('精简首页：单行状态可展开，默认授权与报告收起，表单编号唯一',async()=>{
     await setupShelter(paused+`localStorage.setItem('arkengine:auto-farm:enabled:v1','true');`);
     const visible=id=>evaluate(`${panel}.getElementById('${id}').checkVisibility()`);
@@ -439,7 +471,8 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
     assert.ok(await evaluate(`${panel}.querySelector('.box').getBoundingClientRect().height<=160`));
     await click('status-short');assert.equal(await visible('status'),true);
     await click('panel-settings');
-    await evaluate(`for(const name of ['shelter','shelter-advanced','shelter-development','shelter-campaign'])${panel}.querySelector('[data-panel-section="'+name+'"]').open=true;`);
+    await toggleShelterTools();
+    await evaluate(`for(const name of ['shelter-advanced','shelter-development','shelter-campaign'])${panel}.querySelector('[data-panel-section="'+name+'"]').open=true;`);
     for(const id of ['shelter-world-growth','shelter-world-life','shelter-campaign-training','shelter-status'])assert.equal(await visible(id),false);
     for(const id of ['shelter-world-production','shelter-campaign-medical','shelter-campaign-combatGear'])assert.equal(await visible(id),true);
     for(const id of ['shelter-campaign-guardResidents','shelter-campaign-dailyGoals','shelter-campaign-stimpaks']){
@@ -468,12 +501,18 @@ export async function settingsTests({t,setupShelter,reloadShelter,setupStock,rel
       await click('shelter-complete');assert.equal(await visible('shelter-complete'),false);
       assert.ok(await evaluate(`${panel}.querySelector('.box').getBoundingClientRect().height<=240`));
       await click('panel-settings');assert.ok(await open('module-settings'));
-      await evaluate(`for(const name of ['shelter','shelter-advanced','shelter-campaign'])${panel}.querySelector('[data-panel-section="'+name+'"]').open=true;
+      await toggleShelterTools();
+      await evaluate(`for(const name of ['shelter-advanced','shelter-campaign'])${panel}.querySelector('[data-panel-section="'+name+'"]').open=true;
+        ${panel}.getElementById('shelter-campaign-hours').closest('details').open=true;
         ${panel}.getElementById('shelter-campaign-hours').value='19';`);
+      assert.ok(await visible('shelter-campaign-hours'));
       await click('panel-income');assert.equal(await open('module-settings'),false);
       assert.ok(await open('log-summary'));assert.ok(await visible('log-income-details'));
       await click('panel-logs');assert.ok(await open('local-log'));assert.equal(await open('log-summary'),false);
       await click('panel-settings');assert.equal(await open('local-log'),false);
+      assert.equal(await visible('shelter-campaign-hours'),false);
+      await toggleShelterTools();
+      assert.ok(await visible('shelter-campaign-hours'));
       assert.equal(await evaluate(`${panel}.getElementById('shelter-campaign-hours').value`),'19');
       await viewport({width:320,height:568,deviceScaleFactor:1,mobile:false});
       await evaluate(`${panel}.getElementById('status').textContent='等待核验'.repeat(20);`);

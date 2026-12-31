@@ -1293,6 +1293,21 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       assert.equal(await evaluate("sessionStorage.getItem('arkengine:auto-farm:stamina-sync:v1')"),null);
       assert.equal(await evaluate(farmCalls('harvest')+'.length'),1);
     });
+    await t.test('体力同步：顶栏和田地各自滞后，回到田地后等待分批更新再收获',async()=>{
+      await setupFarm(`addRuns(6);fm.headerStamina=7;fm.stamina=24;fm.switches=[];
+        fm.crops=Array.from({length:12},(_,i)=>({plot:i+1,key:'crop-0',name:'小麦',at:clock-1}));
+        const show=window.originalPlots=renderFarm;window.renderFarm=()=>{show();
+          game.querySelector('[title^="每 "]').textContent='体力 0/100（4:00 恢复 1 点）';
+          for(const tab of game.querySelectorAll('[role="tab"]'))tab.addEventListener('click',()=>fm.switches.push(tab.textContent),true);
+        };`, '/farm');
+      await drive("fm.switches.length===2",'remount before full reload',20);
+      assert.deepEqual(await evaluate('fm.switches'),['交易所','田地']);
+      await pulse(1800);
+      assert.equal(await evaluate(farmCalls('harvest')+'.length'),0);
+      await evaluate("window.renderFarm=originalPlots;renderFarm()");
+      await drive(`${farmCalls('harvest')}.length===1`,'harvest after verified display',25);
+      assert.equal(await evaluate("sessionStorage.getItem('arkengine:auto-farm:stamina-sync:v1')"),null);
+    });
     await t.test('体力同步：交易所附数字徽标时优先重挂田地，不重复收获',async()=>{
       await setupFarm(`addRuns(6);fm.headerStamina=14;fm.stamina=24;fm.switches=[];
         fm.crops=Array.from({length:12},(_,i)=>({plot:i+1,key:'crop-0',name:'小麦',at:clock-1}));

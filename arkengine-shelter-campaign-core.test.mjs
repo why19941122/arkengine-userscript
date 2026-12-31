@@ -893,6 +893,11 @@ test('周任务上限：最强实际队伍达到理论上限仍不达标时，�
   assert.ok(full.teams>1);
   assert.equal(quick.bestChance,full.bestChance);assert.equal(quick.teams,1);
   assert.equal(quick.eligible,0);assert.equal(quick.pruned,full.teams-1);
+  const {current,required}=quick.combatGap;
+  const chance=combat=>Array.from({length:40},(_,i)=>combat/(combat+44*1000/1004*(1+.05*i))).reduce((a,b)=>a*b,1);
+  assert.equal(chance(current),quick.bestChance);
+  assert.ok(chance(required)>=.7&&chance(required-1)<.7);
+  assert.match(quick.reason,/战力还差/);
 });
 test('夜间周任务：封顶、冷却、已完成和成功率分别记录，不为凑队降低门槛',()=>{
   const v=campaignView(),record={attempts:[{operation:'wait',week:v.env.week,quest:'w1',at:now-10}]};

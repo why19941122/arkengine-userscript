@@ -800,9 +800,26 @@ test('大世界医疗和装备：已撤销动作只允许在新快照重选一�
     }
   }
 });
+test('读档更新：整段废料流水变更只能重新规划一次，不能遮住后面的居民变更',()=>{
+  for(const extra of [false,true]){
+    const x=setup(),s=x.f.view.state,choice={kind:'equip',id:5,item:900,targets:[5,900]};
+    s.materialHistory={scrap:Array.from({length:100},(_,i)=>({delta:i,balance:i}))};
+    const w=x.capture(choice);w.execution.worldActivity=true;
+    x.c.shelterWorldActivityAllowed=()=>true;
+    s.materialHistory.scrap.shift();s.materialHistory.scrap.push({delta:30,balance:130});
+    if(extra)s.unknownAfterHistory=1;
+    const m=x.model();m.worldPreview=true;
+    assert.equal(x.api.current(m,w),null);assert.equal(w.executionFailure.reason,'facts');
+    assert.equal(Boolean(x.api.defer(w)),!extra);
+    assert.equal(x.api.deferred(choice),true);
+  }
+});
 test('大世界出发与换装：读档变化须先作废原动作，完整重选一次，保留未决和手动保护',()=>{
   for(const [kind,fields] of [
     ['explore-start',['0.state.explorers.0.losses','0.state.daily.counters.train']],
+    ['explore-start',['0.state.daily.counters.craft','0.state.items.332','0.state.rooms.51.craft','0.state.stats.crafted','0.state.nextId','0.state.season.points']],
+    ['equip',['0.state.stats.wins','0.state.residents.150.xp','0.state.materialHistory.scrap']],
+    ['equip',['0.state.daily.counters.incident','0.state.stats.incidents','0.state.explorers.1.loot.items.0']],
     ['quest-start',['0.state.residents.22.stats.per']],
     ['equip',['0.state.rooms.151.width','0.state.rooms.151.invested.scrap','0.state.rooms.152','0.state.rooms.153','0.progress.score','0.progress.units']]
   ])for(const mode of ['ready','manual','pending','submitted','unknown']){

@@ -16,12 +16,13 @@ export const holdShelterClaimReads=`sm.holdClaimReads=true;const priorClaimFetch
   sm.releaseClaimReads=()=>{sm.holdClaimReads=false;claimReadWaiters.splice(0).forEach(release=>release());};`;
 
 // 在本地模拟房间整理后的读档。新房号、拆分分组和合并保留编号都是测试输入。
-export function applyLayoutFixture(s,a){
+export function applyLayoutFixture(s,a,mergeOnMove){
   const room=s.rooms.find(r=>r.id===a.roomId);
-  if(!room||room.level!==3||room.incident||room.upgradeAt!=null)throw Error('整理目标错误');
+  const tidy=a.type==='move_room'&&typeof mergeOnMove==='boolean';
+  if(!room||(!tidy&&room.level!==3)||room.incident||room.upgradeAt!=null)throw Error('整理目标错误');
   const row=f=>s.rooms.filter(r=>r.floor===f&&r.col>=2).sort((x,y)=>x.col-y.col);
   if(a.type==='split_room'){
-    if(!(room.width===6||room.width===5&&room.type==='smelter')||room.separate)throw Error('拆分目标错误');
+    if(!(room.width===6||room.width===5&&['smelter','fusion_reactor'].includes(room.type))||room.separate)throw Error('拆分目标错误');
     const start=Math.max(...s.rooms.map(r=>r.id))+1;
     s.rooms=s.rooms.filter(r=>r!==room);
     for(let i=0;i<room.width;i++){
@@ -31,9 +32,17 @@ export function applyLayoutFixture(s,a){
     s.residents.filter(p=>p.roomId===room.id).forEach((p,i)=>p.roomId=start+Math.floor(i/2));
   }else if(a.type==='move_room'){
     const old=room.floor,col=row(a.floor).reduce((n,r)=>n+r.width,2);
-    if(!room.separate||a.beforeRoomId!==null||col>7||!s.rooms.some(r=>r.floor===a.floor&&r.type==='elevator'))throw Error('移动目标错误');
+    if((tidy?room.separate:!room.separate)||a.beforeRoomId!==null||col+room.width>8||!s.rooms.some(r=>r.floor===a.floor&&r.type==='elevator'))throw Error('移动目标错误');
     room.floor=a.floor;room.col=col;
-    row(old).forEach((r,i)=>r.col=2+i);
+    let pos=2;
+    for(const r of row(old)){r.col=pos;pos+=r.width;}
+    if(!mergeOnMove)return;
+    const prev=row(a.floor).at(-2);
+    if(prev&&prev.type===room.type&&prev.level===room.level&&!prev.separate){
+      prev.width+=room.width;prev.stored+=room.stored;
+      for(const k of ['scrap','parts'])prev.invested[k]+=room.invested[k];
+      s.rooms=s.rooms.filter(r=>r!==room);
+    }
   }else if(a.type==='auto_merge'){
     if(!room.separate)throw Error('合并目标错误');
     room.separate=false;
@@ -188,7 +197,7 @@ window.fetch=async (url,options)=>{
      for(const other of s.residents)if(other[a.slot+'Id']===item.id)other[a.slot+'Id']=null;
      p[a.slot+'Id']=item.id;
    } else if(sm.layout&&['split_room','move_room','auto_merge'].includes(a.type)){
-     (${applyLayoutFixture})(s,a);
+     (${applyLayoutFixture})(s,a,sm.mergeOnMove);
      if(sm.layoutLoss&&a.type==='split_room'){
        const changed=s.rooms.find(r=>r.floor===32&&r.separate);
        if(sm.layoutLoss==='stored')changed.stored=0;
@@ -412,8 +421,12 @@ window.openConstruction=(kind,target)=>{
        '<select aria-label="房间移动位置"><option value="">选择位置</option></select>';
      management.append(panel);
      const select=panel.querySelector('select');
-     for(let i=1;i<=s.depth;i++)if(i!==r.floor)select.add(new Option('第 '+i+' 层末尾',i+':0'));
-     select.onchange=()=>actionButton(panel,'确认移动',{type:'move_room',roomId:r.id,floor:Number(select.value.split(':')[0]),beforeRoomId:null});
+     for(let i=1;i<=s.depth;i++)if(i!==r.floor&&i!==sm.omitMoveFloor)select.add(new Option('第 '+i+' 层末尾',i+':0'));
+     select.onchange=async()=>{
+       const action={type:'move_room',roomId:r.id,floor:Number(select.value.split(':')[0]),beforeRoomId:null};
+       if(!sm.directMove){actionButton(panel,'确认移动',action);return;}
+       if(await shelterAct(action))close();
+     };
      if(r.width>1)actionButton(panel,'拆为 '+r.width+' 个单格房间',{type:'split_room',roomId:r.id});
      if(r.separate)actionButton(panel,'恢复自动合并',{type:'auto_merge',roomId:r.id});
    }

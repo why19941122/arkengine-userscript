@@ -3378,32 +3378,45 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate(`sm.calls.filter(c=>['build','dig','upgrade','assign'].includes(c.type)).length`),0,JSON.stringify(await diagnose()));
     assert.equal(await evaluate('sm.view.state.resources.scrap'),78857);assert.equal(await evaluate(pending),null);
   });
-  await t.test('扩层供电准备浏览器：先补员再下挖，刷新不重挖，确认新楼层后才建目标房',async()=>{
+  await t.test('扩层供电准备浏览器：持续下挖先核对保留量，完工后补电再建目标房，刷新不重挖',async()=>{
     const cost=Math.ceil(120*8**1.4);
-    for(const limit of [cost-1,10000]){
-      await setupShelter(scene({},`sm.view=${JSON.stringify(digPowerPrerequisiteView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
+    for(const [limit,reserve] of [[cost-1,88000-cost+1],[cost-1,0],[10000,0]]){
+      // 装备仓满才需要建仓，隔离宿舍自动就业以核对供电调岗的时机。
+      const view=digPowerPrerequisiteView(),{rooms,residents}=view.state;
+      const itemCap=20+10*rooms.filter(r=>r.type==='storage').reduce((n,r)=>n+r.width*r.level,0);
+      view.state.items=Array.from({length:itemCap},(_,i)=>({id:10000+i,slot:'outfit',bonus:{end:1}}));
+      for(const p of residents)if(rooms.some(r=>r.id===p.roomId&&r.type==='quarters'))p.hp=1;
+      await setupShelter(scene({},`sm.view=${JSON.stringify(view)};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
         ${construction}localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
         const budget=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));
-        budget.scrapLimit=${limit};localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(budget));`));
-      await settle('prepare power before digging budget '+limit);
+        budget.scrapLimit=${limit};budget.scrapReserve=${reserve};localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(budget));`));
+      await settle('continuous digging with limit '+limit+' reserve '+reserve);
       const calls=await evaluate(`sm.calls.filter(c=>['assign','upgrade','build','dig'].includes(c.type))`);
-      if(limit===cost-1){
-        assert.equal(calls.filter(c=>c.type!=='assign').length,0,'insufficient budget cannot fund construction');
+      if(reserve){
+        assert.equal(calls.filter(c=>c.type!=='assign').length,0,'scrap reserve leaves too little for digging');
         assert.equal(calls.filter(c=>c.type==='assign'&&c.roomId===1).length,0,'no worker reserved to power unaffordable digging');
         assert.equal(await evaluate('sm.view.state.resources.scrap'),88000);
         assert.equal(await evaluate(`${state}.constructionLedger?.length||0`),0);
         continue;
       }
-      const at=calls.findIndex(c=>c.type==='dig');assert.ok(at>0,JSON.stringify(calls));
-      assert.ok(calls.slice(0,at).some(c=>c.type==='assign'&&c.roomId===1));
+      assert.deepEqual(calls.map(c=>[c.type,c.roomId??null,c.residentId??null]),
+        [['dig',null,null],['assign',4,15]]);
+      assert.equal(await evaluate('sm.view.state.resources.scrap'),88000-cost);
+      assert.deepEqual(await evaluate(`${state}.constructionLedger.map(e=>[e.scrap,e.parts])`),[[cost,0]]);
       assert.equal(calls.filter(c=>c.type==='dig').length,1);assert.equal(calls.filter(c=>c.type==='build').length,0);
       assert.equal(await evaluate('sm.view.state.depth'),7);assert.equal(await evaluate('sm.view.state.digging.floor'),8);
       await reloadCampaign();await settle('do not replay pending excavation');
       assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='dig').length`),1);
-      // 只提供已确认完工后的快照，不借用模拟页面的一小时占位值来证明真实下挖工期。
-      await evaluate(`const s=sm.view.state;s.depth=8;s.digging=null;s.rooms.push({...s.rooms.find(r=>r.type==='elevator'),id:1108,floor:8});
+      if(limit===cost-1)continue;
+      // 隔离新楼层供电与建仓。关闭持续下挖，防止读到完工快照后优先开挖第九层。
+      await evaluate(`const k='arkengine:auto-shelter:construction:v1';
+        localStorage.setItem(k,JSON.stringify({...JSON.parse(localStorage.getItem(k)),dig:false}));
+        const s=sm.view.state;s.depth=8;s.digging=null;s.rooms.push({...s.rooms.find(r=>r.type==='elevator'),id:1108,floor:8});
         sm.view.progress={level:8,score:173,next:174};${panel}.getElementById('shelter-check').click();`);
       await settle('new floor permits intended storage');
+      const steps=await evaluate('sm.calls.map(c=>[c.type,c.roomId])');
+      const firstPower=steps.findIndex(([action,room])=>action==='assign'&&room===1);
+      assert.ok(firstPower>steps.findIndex(([action])=>action==='dig')&&firstPower<steps.findIndex(([action])=>action==='build'));
       const builds=await evaluate(`sm.calls.filter(c=>c.type==='build')`);assert.equal(builds.length,1);
       assert.equal(builds[0].room,'storage');assert.equal(builds[0].floor,8);
       assert.equal(await evaluate('sm.view.state.resources.scrap'),88000-cost-480);
@@ -6860,9 +6873,12 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(calls.filter(c=>c.type==='build').length,1);assert.equal(calls.find(c=>c.type==='build').room,'training');
     assert.equal(calls.find(c=>c.type==='build').trainStat,'end');assert.equal(await evaluate(pending),null);
   });
-  await t.test('综合调度浏览器：即使有空地也能按第8层探险位规划下挖',async()=>{
-    await setupShelter(scene({explore:true},construction));await drive(done,'exploration milestone dig');
-    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['dig','explore_start']);assert.equal(await evaluate('sm.view.state.digging.floor'),8);
+  for(const staff of ['off','production'])await t.test('综合调度浏览器：即使有空地也能按第8层探险位规划下挖 · '+staff,async()=>{
+    await setupShelter(scene({explore:true},construction+`localStorage.setItem('arkengine:auto-shelter:staff:v1','${staff}');`));
+    await drive(done,'exploration milestone dig');
+    const calls=await evaluate('sm.calls.map(c=>[c.type,c.roomId??null,c.residentId??null])');
+    assert.deepEqual(calls,[['dig',null,null],...(staff==='production'?[['assign',4,6]]:[]),['explore_start',null,5]]);
+    assert.equal(await evaluate('sm.view.state.digging.floor'),8);
     assert.equal(await evaluate(pending),null);
   });
   const employmentGrowthScene=radio=>{

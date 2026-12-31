@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
-import {gearPartsView,towerUpgradeView,warmReactorView,hotSmelterView,worldRushView as shelter,worldGrowthView,worldLevelStorageView,worldSurplusView,worldProductionFloorView,worldRefitView,worldLayoutView,syncWorldLevel} from './arkengine-shelter-campaign.fixture.mjs';
+import {fullShift,greenhouseFloor,gearPartsView,towerUpgradeView,warmReactorView,hotSmelterView,mixedRushView,worldRushView as shelter,worldGrowthView,worldLevelStorageView,worldSurplusView,worldProductionFloorView,worldRefitView,worldLayoutView,syncWorldLevel} from './arkengine-shelter-campaign.fixture.mjs';
 import {applyLayoutFixture} from './arkengine-shelter.fixture.mjs';
+import {partialShift,supplyRowsView} from './arkengine-shelter-campaign.fixture.mjs';
 
 const source=readFileSync(new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
 const tables=['objectState','shelterResources','shelterRooms','shelterBuildRules','campaignDefaults'].map(key=>source.match(new RegExp('const '+key+'\\s*=[^;]*;'))[0]);
@@ -365,6 +366,241 @@ test('全员六档：未解锁、缺料、保护、原单在制、锁人不拆�
     assert.notEqual(decide(v,config).choice?.layout?.target,'mod_bench',key);
   }
 });
+function activeGearFactory(type='armory'){
+  const v=armamentView(type),s=v.state;
+  for(const p of s.residents.filter(p=>p.roomId===8132).slice(3))p.roomId=null;
+  for(const p of s.residents)if(p.roomId!==8132)p.locked=true;
+  return v;
+}
+const gearRush={...armament,growthMode:'rush',dig:true,upgrade:true};
+const facilityTypes=['freight_hub','battery_bank','smelter','cooling_tower','hydroponics','air_scrubber',
+  'radar_station','fusion_reactor','munitions_plant','mod_bench','drone_bay','surface_turret','awakening_pod'];
+const staffedTypes=facilityTypes.filter(type=>!['freight_hub','battery_bank','mod_bench'].includes(type));
+function unlockedFacilities(){
+  const v=shelter(),s=v.state;
+  v.env.unlockedTechs=['tech_deep_radar','tech_fusion_core','tech_munitions','tech_mod_bench','tech_drone_network',
+    'tech_surface_defense','tech_awakening_lab'];
+  Object.assign(s.resources,{scrap:79000,parts:1450,power:12000,food:6000,water:6000});
+  return v;
+}
+test('设施联动：均衡和极速分别从零建齐 13 类、补齐 10 类值班，直供和散热同时生效',()=>{
+  for(const growthMode of ['balanced','rush']){
+    const v=unlockedFacilities(),s=v.state,cfg={...config,worldStaff:true,growthMode,levelAll:false};
+    s.rooms=s.rooms.filter(r=>!['smelter','freight_hub'].includes(r.type));
+    for(const p of s.residents)if(p.roomId===2001)p.roomId=null;
+    addWorldFacility(v,'armory',32,{level:3,width:3});
+    s.residents.find(p=>p.roomId===1).roomId=8132;
+    s.digging={floor:s.depth+1,doneAt:v.serverTime+43200000};
+    const built=new Set();
+    for(let i=0;i<38;i++){
+      const g=decide(v,cfg),a=g.choice;
+      if(a?.kind==='assign'){s.residents.find(p=>p.id===a.id).roomId=a.room;continue;}
+      if(built.size===13)break;
+      assert.ok(['build','upgrade'].includes(a?.kind),g.reason||a?.title);
+      assert.equal(api.allow(a,api.model(v),cfg,{},null,v.serverTime),'');
+      if(a.kind==='build'){
+        assert.ok(facilityTypes.includes(a.type),a.title);
+        built.add(a.type);
+        addWorldFacility(v,a.type,a.floor,{id:9400+i,col:a.col,invested:{...a.cost}});
+      }else s.rooms.find(r=>r.id===a.id).level=a.level;
+      for(const key of ['parts','scrap'])s.resources[key]-=a.cost[key];
+    }
+    assert.deepEqual(built,new Set(facilityTypes));
+    const m=api.model(syncWorldLevel(v)),w=api.works(m,cfg,{},true);
+    for(const type of staffedTypes)assert.ok(s.rooms.some(r=>r.type===type&&w.working(r)),type);
+    const oven=s.rooms.find(r=>r.type==='smelter'),core=s.rooms.find(r=>r.type==='fusion_reactor');
+    const tower=s.rooms.find(r=>r.type==='cooling_tower'),at=r=>[r.floor,r.col];
+    assert.deepEqual([at(core),at(tower)],[[oven.floor,oven.col+1],[oven.floor,oven.col+2]]);
+    const climate=x=>x.floors.find(h=>h.floor===oven.floor);
+    assert.equal(climate(m).efficiency,1);
+    [core.col,tower.col]=[tower.col,core.col];
+    const blocked=api.model(v);
+    assert.deepEqual(climate(m),climate(blocked));
+    assert.ok(blocked.production.parts>0&&Math.abs(m.production.parts-1.2*blocked.production.parts)<1e-8);
+  }
+});
+test('设施联动：13 类设施单独核对两档升级，工业预留不足时拒绝三级炉',()=>{
+  for(const level of [1,2])for(const type of facilityTypes){
+    const v=unlockedFacilities(),s=v.state,gear=type==='mod_bench';
+    const cfg={...config,worldStaff:true,build:false,dig:false,levelAll:false,
+      protectedFloors:Array.from({length:s.depth},(_,i)=>i+1).filter(f=>f!==32)};
+    if(type==='freight_hub')s.rooms=s.rooms.filter(r=>r.type!==type);
+    if(type==='smelter'){
+      s.rooms=s.rooms.filter(r=>r.type!==type);
+      for(const p of s.residents)if(p.roomId===2001)p.roomId=null;
+      s.resources.parts=level===1?0:15;
+    }
+    const staff=id=>s.residents.find(p=>p.roomId===1).roomId=id;
+    if(gear){addWorldFacility(v,'armory',32,{level:3,width:3});staff(8132);}
+    const unit=addWorldFacility(v,type,32,{id:9980,col:gear?5:2,level,width:1});
+    if(staffedTypes.includes(type))staff(unit.id);
+    if(type==='smelter')staff(unit.id);
+    if(level===2&&['smelter','fusion_reactor','munitions_plant','awakening_pod'].includes(type)){
+      addWorldFacility(v,'cooling_tower',32,{id:9982,col:3,level:3,width:1});
+      staff(9982);
+    }
+    if(type==='cooling_tower')addWorldFacility(v,'smelter',32,{id:9981,col:3,level:3,width:4});
+    const g=decide(v,cfg),a=g.choice;
+    assert.deepEqual([a?.kind,a?.id,a?.type,a?.level],['upgrade',unit.id,type,level+1],g.reason||a?.title);
+    assert.equal(api.allow(a,api.model(v),cfg,{},null,v.serverTime),'');
+    if(level===2&&type==='smelter'){
+      const reserved={...cfg,steelTarget:10,coreTarget:6,machineTarget:6};
+      assert.notEqual(decide(v,reserved).choice?.kind,'upgrade');
+      assert.ok(api.allow(a,api.model(v),reserved,{},null,v.serverTime));
+    }
+  }
+});
+for(const type of ['armory','tailor'])test('设施联动：指定改装台首格允许先腾位，逐步回读直到建台 '+type,()=>{
+  const v=activeGearFactory(type),s=v.state,cfg={...gearRush,worldPriority:'mod_bench'};
+  s.digging={floor:s.depth+1,doneAt:v.serverTime+43200000};
+  for(const change of [{build:false},{worldStaff:false},{protectedFloors:[32]},{surplusGear:false},{optimize:false}]){
+    assert.notEqual(decide(v,{...cfg,...change}).choice?.kind,'layout');
+  }
+  let record={};
+  for(const action of ['split_room','move_room',...Array(6).fill('auto_merge'),'build']){
+    const g=decide(v,cfg,record),c=g.choice;
+    assert.equal(c?.action??c?.kind,action,g.reason);
+    assert.equal(api.allow(c,api.model(v),cfg,record,null,v.serverTime),'');
+    if(action==='split_room'){
+      const m=api.model(v),report=api.facilities(m,cfg,api.plan(m,cfg),g);
+      assert.match(report,/装备改装台 0\/0 · 32 层正在腾位/);
+      assert.ok(api.allow(c,m,{...cfg,worldPriority:'air_scrubber'},record,null,v.serverTime));
+    }
+    if(action==='build')assert.deepEqual([c.type,c.floor,c.col],['mod_bench',32,7]);
+    else record=layoutReceipt(v,c);
+  }
+});
+test('设施联动：可用聚变直供先于非紧急塔，塔接在聚变堆右侧',()=>{
+  for(const growthMode of ['rush','balanced']){
+    const v=shelter(),s=v.state,cfg={...config,worldStaff:true,levelAll:false,growthMode};
+    v.env.unlockedTechs.push('tech_fusion_core');
+    Object.assign(s.resources,{scrap:79000,parts:1450,power:12000,food:6000,water:6000});
+    s.digging={floor:s.depth+1,doneAt:v.serverTime+43200000};
+    const oven=s.rooms.find(r=>r.id===2001);oven.width=1;
+    const sequence=[];
+    for(let i=0;i<20&&sequence.length<2;i++){
+      const c=decide(v,cfg).choice;
+      if(c?.kind==='assign'){s.residents.find(p=>p.id===c.id).roomId=c.room;continue;}
+      assert.equal(c?.kind,'build',c?.title);
+      if(c.floor===26)sequence.push([c.type,c.col]);
+      addWorldFacility(v,c.type,c.floor,{id:9600+i,col:c.col,invested:{...c.cost}});
+      s.resources.scrap-=c.cost.scrap;
+    }
+    assert.deepEqual(sequence,[['fusion_reactor',3],['cooling_tower',4]]);
+  }
+});
+test('设施联动：已损坏和排队中的塔不再提供增产或散热，报表区分人手与覆盖',()=>{
+  const v=hotSmelterView(),s=v.state,t=s.rooms.find(r=>r.id===9981);
+  for(const change of [{damaged:true},{damaged:false,upgradeQueuedAt:v.serverTime-1000}]){
+    Object.assign(t,change);
+    const m=api.model(v),h=m.floors.find(r=>r.floor===32);
+    assert.deepEqual([h.boost,h.cooling],[0,8]);
+  }
+  t.upgradeQueuedAt=null;
+  for(const p of s.residents.filter(p=>p.roomId===8132).slice(1))p.roomId=null;
+  addWorldFacility(v,'mod_bench',33);
+  const m=api.model(syncWorldLevel(v)),report=api.facilities(m,rich,api.plan(m,rich),decide(v,rich));
+  assert.match(report,/精密冶炼炉 .*在岗 3\/14/);
+  assert.match(report,/装备改装台 1\/1 .*有效邻接 0\/1/);
+});
+test('设施联动：改装台紧邻在制工坊仍计入覆盖，缺人或停电时停止计入',()=>{
+  const v=activeGearFactory(),s=v.state,r=s.rooms.find(r=>r.id===8132);
+  r.width=5;r.craft={tier:6,doneAt:v.serverTime+60000};
+  addWorldFacility(v,'mod_bench',32,{col:7,id:9955});
+  const report=()=>{
+    const m=api.model(syncWorldLevel(v));
+    return api.facilities(m,rich,api.plan(m,rich));
+  };
+  assert.match(report(),/装备改装台 1\/1 .*有效邻接 1\/1/);
+  r.unpowered=true;
+  assert.match(report(),/装备改装台 1\/1 .*有效邻接 0\/1/);
+  r.unpowered=false;r.craft=null;
+  for(const p of s.residents)if(p.roomId===8132)p.roomId=null;
+  assert.match(report(),/装备改装台 1\/1 .*有效邻接 0\/1/);
+});
+test('设施联动：炉的直供伙伴受损、排队、缺电均不提供 20% 加成',()=>{
+  const v=shelter(),s=v.state,r=s.rooms.find(r=>r.id===2001);
+  const power=addWorldFacility(v,'power',r.floor,{id:9955,col:r.col+r.width});
+  s.residents.find(p=>p.roomId===1).roomId=power.id;
+  const rate=()=>api.model(syncWorldLevel(v)).rooms.find(row=>row.id===r.id).rate;
+  const full=rate();
+  assert.ok(full>0);
+  for(const key of ['damaged','unpowered','upgradeQueuedAt']){
+    power[key]=key==='upgradeQueuedAt'?v.serverTime-1000:true;
+    assert.ok(Math.abs(rate()*1.2-full)<1e-8);
+    delete power[key];
+  }
+});
+for(const type of ['armory','tailor'])test('工坊完工：在制不动，远期极寒储电足够时先分流再给两条线接单 '+type,()=>{
+  const v=activeGearFactory(type),s=v.state,room=s.rooms.find(r=>r.id===8132),h=3600000;
+  v.env.disaster={type:'deep_freeze',prepEndsAt:v.serverTime+36*h,peakEndsAt:v.serverTime+41*h};
+  room.craft={tier:6,doneAt:v.serverTime+60000};
+  assert.notEqual(decide(v,gearRush).choice?.layout?.target,'mod_bench');
+  room.craft=null;
+  const snapshot=structuredClone(v);
+  let g=decide(v,gearRush),record={};
+  assert.deepEqual(v,snapshot);
+  assert.ok(g.freezeReserve>0);
+  assert.equal(g.choice?.layout?.target,'mod_bench',g.reason);
+  assert.ok(g.freezeReserve<=s.resources.power);
+  for(const action of ['split_room','move_room',...Array(6).fill('auto_merge'),'build']){
+    const c=g.choice;
+    assert.equal(c?.action??c?.kind,action,g.reason);
+    assert.equal(api.allow(c,api.model(v),gearRush,record,null,v.serverTime),'');
+    if(action==='build'){
+      assert.equal(c.type,'mod_bench');assert.equal(c.floor,32);assert.equal(c.col,7);
+      break;
+    }
+    record=layoutReceipt(v,c);g=decide(v,gearRush,record);
+  }
+  assert.deepEqual(s.rooms.filter(r=>r.type===type).map(r=>[r.width,r.level,s.residents.filter(p=>p.roomId===r.id).length]).sort((a,b)=>b[0]-a[0]),[[5,3,2],[1,3,1]]);
+});
+test('工坊完工：高峰临近、储电只够原布局、无领取授权和灾期不全不放行',()=>{
+  for(const key of ['near','low','base','off','invalid']){
+    const v=activeGearFactory(),cfg={...gearRush},h=3600000;
+    const cold=v.env.disaster={type:'deep_freeze',prepEndsAt:v.serverTime+36*h,peakEndsAt:v.serverTime+41*h};
+    if(key==='near')cold.prepEndsAt=v.serverTime+23*h;
+    if(key==='off')cfg.worldClaims=false;
+    if(key==='invalid')delete cold.peakEndsAt;
+    if(key==='low')v.state.resources.power=1;
+    if(key==='base'){
+      const preview={};
+      api.develop(api.model(syncWorldLevel(v)),cfg,{},'auto','production',preview);
+      v.state.resources.power=preview.plan.baseline.freezeReserve;
+      assert.ok(v.state.resources.power>0);
+    }
+    const g=decide(v,cfg);
+    assert.notEqual(g.choice?.layout?.target,'mod_bench',key);
+    assert.equal(g.gearHold,undefined);
+  }
+});
+test('工坊完工：仅在近期确定腾出施工位且能完整支付改造和两单时短留空岗',()=>{
+  for(const key of ['ready','queued','long','release','parts','busy','tech','protected','off','no-site','reserve']){
+    const v=activeGearFactory(),s=v.state,cfg={...gearRush},until=v.serverTime+240000;
+    if(key!=='queued')for(const r of s.rooms)if(r.upgradeQueuedAt!=null){r.upgradeQueuedAt=null;r.upgradeAt=v.serverTime+1800000;}
+    const room=addWorldFacility(v,'storage',35,{builtAt:key==='long'?until+3600000:until});
+    if(key==='parts')s.resources.parts=47;
+    if(key==='busy')s.rooms.find(r=>r.id===8132).craft={tier:6,doneAt:until};
+    if(key==='tech')v.env.unlockedTechs=[];
+    if(key==='protected')cfg.protectedFloors=[32];
+    if(key==='off')cfg.optimize=false;
+    if(key==='no-site')cfg.protectedFloors=Array.from({length:s.depth},(_,i)=>i+1).filter(f=>f!==32);
+    if(key==='reserve')cfg.gearReserve=api.model(v).itemCap-1;
+    if(key==='release')room.builtAt=0;
+    const g=decide(v,cfg);
+    if(key==='ready'){
+      assert.equal(g.choice,undefined);
+      assert.deepEqual([g.gearHold?.room,g.gearHold?.floor,g.gearHold?.until],[8132,32,until]);
+      assert.deepEqual([g.gearHold.scrap,g.gearHold.parts],[900+2*3920,48]);
+      assert.match(g.reason,/32 层.*改装台/);
+    }else{
+      assert.equal(g.gearHold,undefined,key);
+      if(key==='release')assert.equal(g.choice?.layout?.target,'mod_bench');
+      else assert.notEqual(g.choice?.kind,'layout',key);
+    }
+  }
+});
+
 function workshopPairView(){
   const v=armamentView(),s=v.state;
   s.rooms.find(r=>r.id===8132).width=5;
@@ -373,6 +609,34 @@ function workshopPairView(){
   s.residents.find(p=>p.roomId===8132).roomId=8133;
   return syncWorldLevel(v);
 }
+test('工坊完工：有待命人员时仍优先短留可分流工坊，超出窗口则正常补岗',()=>{
+  const v=compactGearView(),s=v.state;
+  for(const r of s.rooms)if(r.upgradeQueuedAt!=null){r.upgradeQueuedAt=null;r.upgradeAt=v.serverTime+1800000;}
+  const room=addWorldFacility(v,'storage',35,{builtAt:v.serverTime+600000});
+  assert.equal(decide(v,gearRush).gearHold?.room,8132);
+  room.builtAt++;
+  const next=decide(v,gearRush);
+  assert.equal(next.gearHold,undefined);
+  assert.equal(next.choice?.kind,'assign');
+});
+test('工坊配套：极速追级先分出独立队列，有邻位先补台，缺科技继续下挖',()=>{
+  const v=compactGearView(),s=v.state;
+  const first=decide(v,gearRush);
+  assert.equal(first.choice?.layout?.dest,33,first.reason);
+  s.rooms.find(r=>r.id===8132).width=5;
+  const bench=decide(v,gearRush);
+  assert.deepEqual([bench.choice?.type,bench.choice?.floor],['mod_bench',32],bench.reason);
+  v.env.unlockedTechs=[];
+  const idle=s.residents.filter(p=>p.roomId===null).length;
+  let dig=decide(v,gearRush);
+  for(let i=0;i<idle&&dig.choice?.kind==='assign';i++){
+    const worker=s.residents.find(p=>p.id===dig.choice.id);
+    assert.equal(worker.roomId,null);
+    worker.roomId=dig.choice.room;
+    dig=decide(v,gearRush);
+  }
+  assert.equal(dig.choice?.kind,'dig',dig.reason);
+});
 test('工坊配套：另一种工坊有改装台时补齐五格主工坊，预留订单成本，完工不再追加',()=>{
   const v=workshopPairView(),s=v.state,before=structuredClone(v);
   const g=decide(v,armament),c=g.choice;
@@ -632,6 +896,309 @@ test('预留散热：两步资金需可用，缺授权、科技、在岗人员�
     assert.notEqual(g.choice?.type,'cooling_tower',key+' '+JSON.stringify(g.choice));
   }
 });
+function rushRecord(v,floor=33){
+  return {rushFloors:[{vault:v.vaultNo,floor,signature:api.works(api.model(v),config,{}).rows.get(floor).signature}]};
+}
+const tidy={...config,worldStaff:true};
+test('专层整理：优先整间移到同类专层，合并与保留原房号两种回执都能续建',()=>{
+  for(const merge of [true,false]){
+    const {v,record}=mixedRushView(),s=v.state;
+    s.digging={floor:37,doneAt:v.serverTime+43200000};
+    const original=structuredClone(v),g=decide(v,tidy,record),c=g.choice;
+    assert.deepEqual([c.kind,c.action,c.floor,c.id,c.width,c.layout?.dest],['layout','move_room',33,6101,2,32]);
+    assert.deepEqual(v,original);
+    assert.equal(api.allow(c,api.model(v),tidy,record,null,v.serverTime),'');
+    assert.equal(g.rushStatus.mixed,1);
+    assert.equal(api.layoutAfter(api.model(v),c),null);
+    applyLayoutFixture(s,{type:c.action,roomId:c.id,floor:32,beforeRoomId:null},merge);
+    const m=api.model(syncWorldLevel(v));
+    assert.ok(api.layoutAfter(m,c));
+    const next={rushFloors:api.receipt(m,record,c)},works=api.works(m,tidy,next);
+    assert.equal(next.rushFloors.length,4);
+    assert.deepEqual([33,32].map(f=>[works.rows.get(f).rush,works.rows.get(f).cells]),[[true,1],[true,4]]);
+    assert.deepEqual([31,30].map(f=>next.rushFloors.find(r=>r.floor===f)),record.rushFloors.slice(2));
+    const build=decide(v,config,next).choice;
+    assert.deepEqual([build.kind,build.type,build.floor,build.col],['build','water',32,6]);
+    assert.equal(decide(v,tidy,next).rushStatus.mixed,0);
+    assert.deepEqual(api.receipt(m,{rushFloors:record.rushFloors.slice(1)},c),record.rushFloors.slice(1));
+  }
+});
+test('专层整理：下挖中整理四层后，逐笔补齐六格、升满三级，仅休眠有回执的类型',()=>{
+  const {v,record}=mixedRushView(),s=v.state;
+  s.digging={floor:37,doneAt:v.serverTime+43200000};
+  const c=decide(v,tidy,record).choice;
+  assert.equal(c.action,'move_room');
+  applyLayoutFixture(s,{type:c.action,roomId:c.id,floor:c.layout.dest,beforeRoomId:null},true);
+  record.rushFloors=api.receipt(api.model(syncWorldLevel(v)),record,c);
+  // 关闭人员补岗，单独验证后续工程。每次模拟完工，并用新回执重算下一步。
+  s.resources.parts=1000;s.resources.scrap=100000;
+  const policy={...config,sleep:true,sleepProofs:['diner','water'].map(type=>
+    ({action:'set_room_sleeping',type,vault:v.vaultNo,at:v.serverTime}))};
+  const counts={build:0,upgrade:0,sleep:0};
+  for(let i=0;i<26;i++){
+    const step=decide(v,policy,record).choice;
+    assert.ok(step&&[30,31,32,33].includes(step.floor),step?.title);
+    const r=s.rooms.find(r=>r.floor===step.floor&&r.col===2);
+    assert.equal(r.type,step.type);
+    assert.equal(api.allow(step,api.model(v),policy,record,null,v.serverTime),'');
+    counts[step.kind]++;
+    if(step.kind==='sleep'){
+      assert.equal(r.level,3);assert.notEqual(r.type,'power');r.sleeping=true;
+      continue;
+    }
+    if(step.kind==='upgrade'){
+      assert.equal(r.width,6);assert.equal(r.level+1,step.level);r.level++;
+    }else{
+      assert.equal(step.kind,'build');assert.equal(r.level,1);assert.equal(r.width+2,step.col);r.width++;
+    }
+    for(const key of ['scrap','parts'])s.resources[key]-=step.cost[key];
+    const m=api.model(syncWorldLevel(v));
+    record.rushFloors=api.receipt(m,record,step);
+    assert.ok(api.works(m,policy,record).rows.get(r.floor).rush);
+  }
+  assert.deepEqual(counts,{build:15,upgrade:8,sleep:3});
+  for(const r of s.rooms.filter(r=>r.floor>=30&&r.floor<=33&&r.col===2))
+    assert.deepEqual([r.width,r.level,r.sleeping],[6,3,r.type!=='power']);
+});
+test('专层整理：没有同类落点时移最小一间到非预留空层，缺少归属时绝不借用人工层',()=>{
+  const {v,record}=mixedRushView(),s=v.state;
+  record.rushFloors=record.rushFloors.filter(r=>![31,32].includes(r.floor));
+  s.rooms=s.rooms.filter(r=>r.id!==6103);
+  const c=decide(v,tidy,record).choice;
+  assert.deepEqual([c.action,c.id,c.layout?.dest],['move_room',6100,31]);
+  applyLayoutFixture(s,{type:c.action,roomId:c.id,floor:31,beforeRoomId:null},false);
+  const m=api.model(syncWorldLevel(v)),next=api.receipt(m,record,c);
+  assert.deepEqual(next.map(r=>r.floor).sort(),[30,31,33]);
+  assert.deepEqual(JSON.parse(next.find(r=>r.floor===33).signature),[[6101,'water',2,2,1,false]]);
+  assert.deepEqual(JSON.parse(next.find(r=>r.floor===31).signature),[[6100,'power',2,1,1,false]]);
+});
+test('专层整理：保护、授权、岗位、在建、库存、归属或报价变化均不提交，其他层可继续',()=>{
+  const {v,record}=mixedRushView(),c=decide(v,tidy,record).choice;
+  assert.equal(c.action,'move_room');
+  for(const change of [{build:false},{optimize:false},{worldStaff:false},{worldLife:false},{growthMode:'balanced'},
+      {protectedFloors:[32]},{protectedFloors:[33]}]){
+    const cfg={...tidy,...change};
+    assert.ok(api.allow(c,api.model(v),cfg,record,null,v.serverTime));
+    assert.notEqual(decide(v,cfg,record).choice?.action,'move_room');
+  }
+  for(const mutate of [
+    (r,s,rec)=>rec.rushFloors.shift(),(r,s,rec)=>rec.rushFloors[1].vault++,
+    (r,s,rec)=>rec.campaign={roles:[{original:6101}]},(r,s)=>s.residents[0].roomId=r.id,
+    r=>r.upgradeQueuedAt=v.serverTime,r=>r.builtAt=v.serverTime+1000,r=>r.sleeping=true,r=>r.stored=1,
+    r=>r.invested=null,r=>r.locked=true,r=>r.unpowered=true,r=>r.damaged=true,r=>r.separate=true,
+    r=>r.incident={kind:'fire'},r=>r.level=2,r=>r.width=5]){
+    const w=structuredClone(v),rec=structuredClone(record);
+    mutate(w.state.rooms.find(r=>r.id===6102),w.state,rec);
+    assert.ok(api.allow(c,api.model(syncWorldLevel(w)),tidy,rec,null,w.serverTime));
+  }
+  for(const change of [{id:6100},{action:'split_room'},{cost:{scrap:1,parts:0}},{level:3},{score:c.score+1}])
+    assert.ok(api.allow({...c,...change},api.model(v),tidy,record,null,v.serverTime));
+  assert.ok(api.allow(c,api.model(v),tidy,record,{},v.serverTime));
+  const g=decide(v,config,record);
+  assert.equal(g.choice.kind,'build');
+  assert.notEqual(g.choice.floor,33);
+  assert.match(api.summary(api.model(v),api.works(api.model(v),config,record),g,config),/混建/);
+});
+test('专层整理：六格三种房型按回执逐次重算，移动后不会来回搬',()=>{
+  const {v,record}=mixedRushView(),s=v.state;
+  addWorldFacility(v,'diner',33,{id:6105,width:3,col:5,level:2,invested:{scrap:3000,parts:0},sleeping:false});
+  record.rushFloors[0]=rushRecord(v).rushFloors[0];
+  const moves=[];
+  for(let i=0;i<2;i++){
+    const c=decide(v,tidy,record).choice;
+    assert.equal(c.action,'move_room');
+    moves.push([c.id,c.width,c.layout.dest]);
+    applyLayoutFixture(s,{type:c.action,roomId:c.id,floor:c.layout.dest,beforeRoomId:null},false);
+    record.rushFloors=api.receipt(api.model(syncWorldLevel(v)),record,c);
+  }
+  assert.deepEqual(moves,[[6101,2,32],[6105,3,31]]);
+  const after=decide(v,tidy,record);
+  assert.equal(after.rushStatus.mixed,0);
+  assert.notEqual(after.choice?.action,'move_room');
+  assert.deepEqual(s.rooms.filter(r=>r.floor===31&&r.col>=2).map(r=>[r.col,r.level,r.width]),[[2,1,2],[4,2,3]]);
+});
+test('专层整理：同类放不下也没有空层时不碰预留，仍可续建或下挖',()=>{
+  const {v,record}=mixedRushView(),s=v.state;
+  s.rooms.find(r=>r.id===6102).width=5;
+  record.rushFloors[1]=rushRecord(v,32).rushFloors[0];
+  const m=api.model(syncWorldLevel(v)),works=api.works(m,tidy,record);
+  assert.deepEqual([...works.reserve].sort(),[34,35,36]);
+  assert.equal(decide(v,tidy,record).rushStatus.mixed,1);
+  assert.notEqual(decide(v,tidy,record).choice?.kind,'layout');
+  assert.equal(api.rush(m,works,tidy,m.demand,{scrap:200000,parts:400},api.level(m))[0].room.floor,32);
+  assert.equal(decide(v,{...config,build:false,upgrade:false},record).choice?.kind,'dig');
+});
+
+test('专层整理：回执中房号、投入、存量、等级或人员变化时保留两层旧记录',()=>{
+  const {v,record}=mixedRushView(),c=decide(v,tidy,record).choice;
+  assert.equal(c.action,'move_room');
+  applyLayoutFixture(v.state,{type:c.action,roomId:c.id,floor:32,beforeRoomId:null},true);
+  for(const mutate of [r=>r.id=9300,r=>r.level++,r=>r.width--,r=>r.invested.scrap--,r=>r.invested.parts++,r=>r.stored++,
+    r=>r.separate=true,(r,s)=>s.residents[0].roomId=r.id,(r,s)=>s.rooms.find(x=>x.id===6100).invested.scrap--]){
+    const w=structuredClone(v);
+    mutate(w.state.rooms.find(r=>r.id===6102),w.state);
+    const m=api.model(syncWorldLevel(w));
+    assert.equal(api.layoutAfter(m,c),null);
+    assert.deepEqual(api.receipt(m,record,c),record.rushFloors);
+  }
+});
+
+test('专层接续：第二格在开工或完工时合并，重载后仍能逐格补齐并认领下一笔',()=>{
+  for(const timing of ['finish','immediate','newId']){
+    const v=shelter(),s=v.state,first=decide(v).choice;
+    let record=begin(v,first);
+    const room=s.rooms.at(-1);room.builtAt=0;
+    for(let col=3;col<=7;col++){
+      const next=decide(v,config,record).choice;
+      assert.deepEqual([next?.kind,next?.type,next?.floor,next?.col],['build',first.type,first.floor,col],timing+' '+col);
+      if(timing==='finish')s.rooms.push({...room,width:1,col,id:7000+col,builtAt:v.serverTime+600000});
+      else {room.width++;if(timing==='newId')room.id=7000+col;}
+      record=JSON.parse(JSON.stringify({rushFloors:api.receipt(api.model(v),record,next)}));
+      if(timing==='finish'){s.rooms.pop();room.width++;}
+      const row=api.works(api.model(v),config,record).rows.get(first.floor);
+      assert.equal(row.rush,true,timing+' '+col);assert.equal(row.cells,col-1);
+    }
+  }
+});
+test('专层接续：旧回执只接纳同层同级相邻合并，人工增格、换房、改级和保护仍拦截',()=>{
+  const v=shelter(),a=addWorldFacility(v,'water',33,{id:6101}),b=addWorldFacility(v,'water',33,{id:6102,col:3});
+  const record=rushRecord(v);v.state.rooms.pop();a.width=2;
+  const allowed=(cfg=config,r=record)=>api.works(api.model(v),cfg,r).rushSites.some(s=>s.floor===33);
+  assert.ok(allowed());a.id=b.id;assert.ok(allowed());
+  for(const change of [{width:3},{level:2},{type:'power'},{separate:true},{locked:true},{stored:1},{damaged:true},{sleeping:true},{id:7999}]){
+    const original={...a};Object.assign(a,change);assert.equal(allowed(),false,JSON.stringify(change));
+    for(const k of Object.keys(change))if(!(k in original))delete a[k];Object.assign(a,original);
+  }
+  assert.equal(allowed({...config,protectedFloors:[33]}),false);
+  assert.equal(allowed(config,{rushFloors:[{...record.rushFloors[0],signature:'invalid'}]}),false);
+  assert.equal(allowed(config,{rushFloors:[{...record.rushFloors[0],vault:v.vaultNo+1}]}),false);
+  v.state.residents.at(-1).roomId=a.id;assert.equal(allowed(),false);
+});
+test('专层接续：先补最接近整层的同类，整层升二级再升三级，费用和开关独立核对',()=>{
+  const v=shelter(),s=v.state;
+  s.resources.parts=500;
+  addWorldFacility(v,'power',30,{width:6,level:3}); // 保证两级升级都还有追级缺口。
+  const a=addWorldFacility(v,'water',33,{width:5}),b=addWorldFacility(v,'diner',32,{width:2});
+  const rec=()=>({rushFloors:[...rushRecord(v).rushFloors,...rushRecord(v,32).rushFloors]});
+  const cfg={...config,dig:false};
+  let c=decide(v,cfg,rec()).choice;
+  assert.deepEqual([c.floor,c.type,c.col],[33,'water',7]);
+  a.width=6;
+  c=decide(v,cfg,rec()).choice;
+  assert.deepEqual([c.floor,c.type,c.col],[32,'diner',4]);
+  b.builtAt=v.serverTime+600000;
+  let record=rec();
+  for(const level of [2,3]){
+    c=decide(v,cfg,record).choice;
+    assert.deepEqual([c.kind,c.id,c.level,c.cost.scrap,c.cost.parts],['upgrade',a.id,level,level===2?1500:3600,level===2?0:90]);
+    assert.notEqual(decide(v,{...cfg,upgrade:false},record).choice?.kind,'upgrade');
+    if(level===3){s.resources.parts=89;assert.notEqual(decide(v,cfg,record).choice?.id,a.id);s.resources.parts=500;}
+    a.level=level;record={rushFloors:api.receipt(api.model(v),record,c)};
+  }
+  assert.notEqual(decide(v,cfg,record).choice?.id,a.id);
+});
+test('专层接续：下挖期间仍可升级和休眠已升满的空层，同层在建或缺回执不操作',()=>{
+  const v=shelter(),s=v.state;
+  const room=addWorldFacility(v,'water',33,{level:2,width:6,sleeping:false});
+  s.resources.parts=500;s.digging={floor:37,doneAt:v.serverTime+43200000};
+  const cfg={...config,sleep:true,sleepProof:{action:'set_room_sleeping',type:'water',vault:v.vaultNo,at:v.serverTime}};
+  const initial=decide(v,cfg,rushRecord(v)),upgrade=initial.choice;
+  assert.equal(initial.progress.remaining,2);
+  assert.equal(initial.progress.committed-initial.progress.score,3);
+  assert.equal(initial.target,initial.progress.level+2);
+  assert.equal(initial.progress.next,1023,'报表仍显示实际下一级');
+  const fixed=api.develop(api.model(v),{...cfg,sleep:false},rushRecord(v),initial.progress.level+1,'production');
+  assert.equal(fixed.choice,undefined);
+  assert.match(fixed.reason,/在途/);
+  assert.deepEqual([upgrade?.kind,upgrade?.level],['upgrade',3]);
+  room.level=3;
+  addWorldFacility(v,'power',32,{builtAt:v.serverTime+600000});
+  const record=rushRecord(v),pick=(p=cfg)=>decide(v,p,record).choice;
+  assert.equal(pick()?.kind,'sleep');assert.notEqual(pick({...cfg,sleepProof:null})?.kind,'sleep');
+  room.upgradeAt=v.serverTime+3600000;assert.notEqual(pick()?.kind,'sleep');
+});
+test('大世界持续追级：在途已够跨级时继续下挖，仍按实际等级解锁并遵守固定终点',()=>{
+  for(const growthMode of ['rush','balanced']){
+    const v=shelter(),cfg={...config,growthMode,build:false,upgrade:false};
+    addWorldFacility(v,'power',31,{width:5,level:3,builtAt:v.serverTime+600000});
+    const g=decide(v,cfg),p=g.progress;
+    assert.ok(p.committed>=p.next);
+    assert.equal(g.target,p.level+2);
+    assert.equal(g.choice?.kind,'dig');
+    assert.ok(g.choice.unitCost>0&&Number.isFinite(g.choice.unitCost));
+    assert.equal(api.develop(api.model(v),cfg,{},p.level+1,'production').choice,undefined);
+    assert.equal(api.develop(api.model(v),cfg,{},p.level+2,'production').choice?.kind,'dig');
+    assert.equal(decide(v,{...cfg,dig:false}).choice,undefined);
+    assert.equal(decide(v,{...cfg,protectedFloors:[37]}).choice,undefined);
+    assert.equal(decide(v,{...cfg,growthMode:'economy'}).choice,undefined);
+    assert.match(api.summary(api.model(v),api.works(api.model(v),cfg,{}),g,cfg),/在途.*继续追/);
+  }
+});
+test('极寒前施工：储电可覆盖等待期、整个高峰和缓冲时补层，低电量、临峰、跨峰升级不放行',()=>{
+  const v=shelter(),s=v.state,h=3600000;
+  const room=addWorldFacility(v,'water',33,{width:3}),pick=()=>decide(v,{...config,dig:false},rushRecord(v)).choice;
+  const cold=v.env.disaster={type:'deep_freeze',prepEndsAt:v.serverTime+10*h,peakEndsAt:v.serverTime+15*h};
+  s.resources.power=15000;
+  const c=pick();assert.deepEqual([c?.kind,c?.floor,c?.col],['build',33,5]);
+  s.resources.power=2500;assert.equal(pick(),undefined);
+  s.resources.power=15000;cold.prepEndsAt=v.serverTime+h;assert.equal(pick(),undefined);
+  cold.prepEndsAt=v.serverTime+5*h;room.width=6;
+  assert.notEqual(pick()?.kind,'upgrade');
+  cold.prepEndsAt=v.serverTime;assert.equal(pick(),undefined);
+});
+test('极寒前施工：常态供电有余而高峰产量不足，逐项核实新增和未完工用电',()=>{
+  const v=shelter(),s=v.state,h=3600000;
+  addWorldFacility(v,'water',33,{width:3});
+  v.env.disaster={type:'deep_freeze',prepEndsAt:v.serverTime+10*h,peakEndsAt:v.serverTime+15*h};
+  for(const p of s.residents)if([1,5,9,13,17,21].includes(p.roomId))p.roomId=null;
+  const record=rushRecord(v),pick=(cfg={},r=record)=>decide(v,{...config,dig:false,...cfg},r);
+  const m=api.model(v);
+  assert.ok(m.production.power>1.2*(m.demand.power+1)&&m.production.power<1.6*m.demand.power);
+  s.resources.power=Math.ceil((m.demand.power+1)*(10+5*1.6+2));
+  assert.equal(pick().choice?.kind,'build');assert.equal(pick().freezeReserve,s.resources.power);
+  for(const cfg of [{worldClaims:false},{protectedFloors:[33]},{budgetMode:'daily',scrapLimit:1},{build:false}])
+    assert.equal(pick(cfg).choice,undefined,JSON.stringify(cfg));
+  assert.equal(pick({},{}).choice,undefined,'没有专层回执不能借极寒例外开新层');
+  s.resources.power--;assert.equal(pick().choice,undefined);s.resources.power++;
+  addWorldFacility(v,'water',31,{width:2,builtAt:v.serverTime+600000});
+  assert.equal(pick().choice,undefined);
+  s.resources.power+=40;assert.equal(pick().choice?.kind,'build');
+  for(const p of s.residents)if(p.roomId===25)p.roomId=null;
+  assert.equal(pick().choice,undefined,'常态供电也不够时不能只看库存');
+});
+test('极寒前施工：足额现货才允许无额外耗电的下挖，保护、授权、额度和临峰仍有效',()=>{
+  const v=shelter(),s=v.state,h=3600000,cold=v.env.disaster={type:'deep_freeze',prepEndsAt:v.serverTime+10*h,peakEndsAt:v.serverTime+15*h};
+  const pick=(cfg={})=>decide(v,{...config,build:false,upgrade:false,...cfg}).choice;
+  s.resources.power=15000;
+  assert.equal(pick()?.kind,'dig');
+  for(const cfg of [{protectedFloors:[37]},{worldClaims:false},{dig:false},{budgetMode:'daily',scrapLimit:18821},{scrapReserve:20000}])
+    assert.equal(pick(cfg),undefined,JSON.stringify(cfg));
+  s.resources.power=1000;assert.equal(pick(),undefined);
+  s.resources.power=15000;cold.prepEndsAt=v.serverTime+2*h;assert.equal(pick(),undefined);
+});
+test('专层接续：升级完工时同级合并仍归属原层，不接受同时改了别的格',()=>{
+  const v=shelter(),room=addWorldFacility(v,'water',33,{width:3,level:2});
+  addWorldFacility(v,'water',33,{id:6250,col:5,width:3});
+  const record=rushRecord(v),choice=decide(v,{...config,dig:false},record).choice;
+  assert.deepEqual([choice.kind,choice.id,choice.level],['upgrade',6250,2]);
+  v.state.rooms.pop();room.id=6250;room.width=6;
+  assert.deepEqual(api.receipt(api.model(v),record,choice)[0].signature,JSON.stringify([[6250,'water',2,6,2,false]]));
+  room.width=5;
+  assert.deepEqual(api.receipt(api.model(v),record,choice),record.rushFloors);
+});
+test('专层接续：已开工时优先下挖再排长升级，库存刚够下挖时不先花掉',()=>{
+  const v=shelter(),s=v.state;
+  addWorldFacility(v,'water',33,{width:6});
+  const rec=rushRecord(v);
+  assert.equal(decide(v,config,rec).choice?.kind,'upgrade');
+  const busy=addWorldFacility(v,'power',31,{builtAt:v.serverTime+600000});
+  assert.equal(decide(v,config,rec).choice?.kind,'dig');
+  s.digging={floor:37,doneAt:v.serverTime+3600000};
+  assert.equal(decide(v,config,rec).choice?.kind,'upgrade');
+  s.digging=null;busy.builtAt=0;
+  s.resources.scrap=18822+100+40;
+  assert.equal(decide(v,config,rec).choice?.kind,'dig');
+});
 test('专层续建：富余时补齐同类，额度紧时按报价另开空层，旧专层不混建',()=>{
   const v=shelter(),s=v.state;
   const signatures=[];
@@ -716,6 +1283,77 @@ test('生产配套：工坊转炉节料，原岗留人，锁定、原岗预留�
   const after=api.model(v);assert.ok(after.production.parts>m.production.parts&&api.net(after)>api.net(m)+1.5);
   assert.notEqual(next()?.from,room.id);
 });
+test('主动配套：食物余量不足三成，温室先补相邻空岗，无邻居时才建餐厅，回读后不重复',()=>{
+  for(const partner of ['diner','water',null]){
+    const v=greenhouseFloor(),s=v.state;
+    const attach=()=>addWorldFacility(v,partner||'diner',31,{id:8991,col:3});
+    if(partner)attach();
+    const before=api.model(syncWorldLevel(v));
+    assert.ok(before.production.food>1.2*before.demand.food&&before.production.food<1.3*before.demand.food);
+    if(!partner){
+      const g=decide(v,productive),c=g.choice;
+      assert.deepEqual([c?.kind,c?.floor,c?.col,c?.type],['build',31,3,'diner'],g.reason);
+      assert.match(g.reason,/温室产量 \+15%.*食物 \+/);
+      assert.equal(api.allow(c,api.model(v),productive,{},null,v.serverTime),'');
+      attach();
+    }
+    const c=decide(v,productive).choice;
+    assert.deepEqual([c?.kind,c?.room],['assign',8991],c?.title);
+    assert.match(c.reason,/温室产量 \+15%/);
+    s.residents.find(p=>p.id===c.id).roomId=c.room;
+    const after=api.model(v);
+    assert.ok(after.production.food>before.production.food);
+    assert.ok(after.production.water>=1.2*after.demand.water);
+    assert.ok(Math.abs(after.rooms.find(r=>r.id===8131).rate/before.rooms.find(r=>r.id===8131).rate-1.15)<1e-9);
+    assert.doesNotMatch(decide(v,productive).choice?.title||'',/温室产量|新建餐厅/);
+  }
+});
+test('主动配套：食物充足、停岗、保护、关优化、施工中、预算不足时不为温室花费',()=>{
+  for(const key of ['full','idle','protected','off','life','staff','busy','budget','power','adjacent']){
+    const v=greenhouseFloor(),s=v.state,cfg={...productive};
+    if(key==='full')s.rooms.find(r=>r.id===14).level=3;
+    if(key==='idle')s.residents.at(-1).roomId=null;
+    if(key==='protected')cfg.protectedFloors=[31];
+    if(key==='off')cfg.optimize=false;
+    if(key==='life')cfg.worldLife=false;
+    if(key==='staff')cfg.worldStaff=false;
+    if(key==='busy')s.rooms.find(r=>r.id===8131).upgradeAt=v.serverTime+60000;
+    if(key==='budget')cfg.scrapReserve=s.resources.scrap;
+    if(key==='power')s.resources.power=1;
+    if(key==='adjacent')addWorldFacility(v,'water',31,{id:8991,col:3,sleeping:true});
+    const g=decide(v,cfg);
+    assert.ok(!(g.choice?.floor===31&&['diner','water'].includes(g.choice.type)),key);
+  }
+});
+test('主动配套：建设预测显示工坊在制、科技、接收层、空岗和可补位置，保护层不列为可建',()=>{
+  const v=activeGearFactory(),s=v.state,r=s.rooms.find(r=>r.id===8132);
+  const report=(cfg=gearRush)=>{
+    const m=api.model(syncWorldLevel(v));
+    return api.facilities(m,cfg,api.plan(m,cfg,{}),decide(v,cfg));
+  };
+  r.craft={tier:6,doneAt:v.serverTime+60000};
+  assert.match(report(),/32 层武器工坊.*制作中.*完工/);
+  r.craft=null;
+  assert.match(report(),/32 层武器工坊.*改装台.*接收层/);
+  assert.match(report({...gearRush,protectedFloors:[32]}),/32 层武器工坊.*保护/);
+  v.env.unlockedTechs=v.env.unlockedTechs.filter(t=>t!=='tech_mod_bench');
+  assert.match(report(),/32 层武器工坊.*改装台.*科技/);
+  const a=greenhouseFloor(),text=()=>{const m=api.model(syncWorldLevel(a));return api.facilities(m,productive,api.plan(m,productive,{}));};
+  assert.match(text(),/31 层水培温室.*第 3 列.*餐厅/);
+  addWorldFacility(a,'water',31,{id:8991,col:3});
+  assert.match(text(),/31 层水培温室.*净水站.*未生效/);
+  a.state.residents[12].roomId=8991;
+  assert.doesNotMatch(text(),/31 层水培温室.*未生效/);
+});
+test('主动配套：远期极寒重算过热分流的储电，储电不足禁止拆炉',()=>{
+  const v=hotSmelterView(),cfg={...productive,protectedFloors:[31]};
+  v.env.disaster={type:'deep_freeze',prepEndsAt:v.serverTime+36*3600000,peakEndsAt:v.serverTime+41*3600000};
+  const g=decide(v,cfg);
+  assert.equal(g.choice?.layout?.divert,true,g.reason);
+  assert.ok(g.freezeReserve>0);
+  v.state.resources.power=1;
+  assert.notEqual(decide(v,cfg).choice?.layout?.divert,true);
+});
 test('生产配套：满员炉缺件时反向补电站，完工后补岗，原有直供不会重复建',()=>{
   const v=shelter(),s=v.state,cfg={...productive,steelTarget:10};
   s.rooms.find(r=>r.id===2001).width=1;s.resources.parts=0;
@@ -755,6 +1393,48 @@ test('生产配套：双向邻接优先、已有加成不重算，杂房避开�
   const open=worldProductionFloorView(),air=decide(open,{...productive,worldPriority:'air_scrubber'}).choice;
   assert.equal(air.type,'air_scrubber');assert.equal(air.col,2);
   assert.ok(air.floor>=36&&air.floor<=40);
+});
+test('整体布局：基础房先续同类，避开无增益的混建，保留配套和唯一保供位置',()=>{
+  for(const [type,other] of [['water','power'],['power','diner'],['diner','water']]){
+    const v=shelter(),first=addWorldFacility(v,other,30,{width:2});
+    const pick=(floors,policy=productive)=>{
+      const m=api.model(syncWorldLevel(v)),w=api.works(m,policy,{});
+      w.sites=w.sites.filter(s=>floors.includes(s.floor));
+      const site=api.site(w,type,w.sites),advanced=api.worldSite(w,new Map(m.floors.map(h=>[h.floor,h])),type);
+      assert.equal(advanced.floor,site.floor);
+      return site.floor;
+    };
+    assert.equal(pick([30,31]),31,type);
+    assert.equal(pick([30,31],{...productive,optimize:false}),30);
+    assert.equal(pick([30]),30);
+    const tail=addWorldFacility(v,type,30,{id:8320,col:4,width:2,level:1});
+    addWorldFacility(v,type,32,{level:1});
+    assert.equal(pick([30,31,32]),32);
+    v.state.rooms=v.state.rooms.filter(r=>r!==tail);
+    addWorldFacility(v,type,33,{width:5,level:3});
+    assert.equal(pick([30,31,32,33]),33);
+    first.type=type==='power'?'smelter':'hydroponics';
+    v.state.residents[1].roomId=first.id;
+    assert.equal(pick([30,31,32,33]),30);
+  }
+});
+test('整体布局：楼层报告区分基础供给混建、普通层和有效配套，不擅自接管',()=>{
+  const {v,record}=mixedRushView(),s=v.state;
+  const base=s.rooms.find(r=>r.id===6103);
+  s.rooms.push({...base,id:9810,type:'water',col:4});
+  record.rushFloors=record.rushFloors.filter(r=>r.floor!==31);
+  const greenhouse=addWorldFacility(v,'hydroponics',30,{id:9811,col:4});
+  s.residents[1].roomId=greenhouse.id;s.residents[2].roomId=6104;
+  const m=api.model(syncWorldLevel(v)),w=api.works(m,tidy,record);
+  const report=api.report(m,w,record),g=decide(v,tidy,record);
+  assert.equal(g.space.supplyMix,12); // 原夹具另有十层满格、有人值班的基础供给。
+  assert.equal(g.space.idleSupplyMix,2);
+  assert.deepEqual(g.space.idleSupplyFloors,[31,33]);
+  assert.match(report,/31 层 · [^\n]*基础供给混建[^\n]*无专层回执/);
+  assert.match(report,/33 层 · [^\n]*混建待整理/);
+  assert.match(report,/30 层 · [^\n]*温室产量 \+15%/);
+  assert.doesNotMatch(report,/30 层 · [^\n]*基础供给混建/);
+  assert.equal(w.rows.get(31).tracked,false);
 });
 test('配套选址：新工坊留出改装台位置和热量，已有可用改装台时两侧都能用',()=>{
   const v=worldLayoutView(),s=v.state;
@@ -877,11 +1557,347 @@ test('改造备选：闲置末格按实际七十二小时回本选择，失败�
   assert.notEqual(decide(v,{...productive,protectedFloors:[32]}).choice?.kind,'demolish');
 });
 function layoutReceipt(v,step){
-  applyLayoutFixture(v.state,{type:step.action,roomId:step.id,floor:step.layout.dest,beforeRoomId:null});
+  applyLayoutFixture(v.state,{type:step.action,roomId:step.id,floor:step.layout.dest,beforeRoomId:null},step.layout.whole?false:undefined);
   const route=api.layoutAfter(api.model(syncWorldLevel(v)),step);
   assert.ok(route,step.title);
   return {worldLayout:structuredClone(route)};
 }
+for(const [type,key] of [['scrap','scrap'],['hydroponics','food']]){
+  test('整体布局：五格生产房整间并入已有配套，腾出原层，不再另建 '+type,()=>{
+    const v=partialShift(type),before=api.model(v),snapshot=structuredClone(v),g=decide(v,productive),c=g.choice;
+    assert.deepEqual([c?.action,c?.id,c?.floor,c?.width,c?.layout?.target,c?.layout?.dest],
+      ['move_room',8132,32,5,'reuse',33],c?.title||g.reason);
+    assert.deepEqual(v,snapshot);
+    assert.equal(api.allow(c,before,productive,{},null,v.serverTime),'');
+    assert.equal(c.cost.scrap,0);
+    const record=layoutReceipt(v,c),m=api.model(v),w=api.works(m,productive,record);
+    assert.equal(w.rows.get(32).cells,0);
+    assert.equal(w.rows.get(33).cells,6);
+    assert.equal(w.rows.get(33).row.at(-1).id,8132);
+    assert.ok(m.production[key]>before.production[key]);
+    assert.equal(v.progress.score,snapshot.progress.score);
+    assert.deepEqual(v.state.residents,snapshot.state.residents);
+    assert.equal(decide(v,productive,record).cancelLayout,true);
+    assert.notEqual(decide(v,productive).choice?.action,'move_room');
+    v.state.rooms.find(r=>r.id===8132).stored++;
+    assert.equal(api.layoutAfter(api.model(v),c),null);
+  });
+}
+test('整体布局：中间生产房可移入已有塔，右侧原房前移，回执逐间核对',()=>{
+  const v=partialShift(),s=v.state,main=s.rooms.find(r=>r.id===8132);
+  main.col=3;main.width=4;
+  const side=[2,7].map((col,i)=>({...main,col,id:9800+i,width:1,type:i?'water':'power',stored:0}));
+  s.rooms.push(...side);
+  for(const [i,p] of s.residents.filter(p=>p.roomId===main.id).slice(8).entries())p.roomId=side[i].id;
+  const before=api.model(syncWorldLevel(v)),c=decide(v,productive).choice;
+  assert.deepEqual([c?.action,c?.id,c?.col,c?.layout?.dest],['move_room',8132,3,33],c?.title);
+  assert.equal(api.allow(c,before,productive,{},null,v.serverTime),'');
+  assert.deepEqual(layoutReceipt(v,c).worldLayout.rows[0].map(r=>[r[0],r[2]]),[[9800,2],[9801,3]]);
+  side[1].invested={...side[1].invested,parts:0};
+  assert.equal(api.layoutAfter(api.model(v),c),null);
+});
+test('整体布局：保护、在制、预留、投入、自动收取或人员变化时不放行原搬迁',()=>{
+  const v=partialShift(),c=decide(v,productive).choice;
+  for(const policy of [{protectedFloors:[32]},{protectedFloors:[33]},{optimize:false},{build:false},{worldLife:false},{worldStaff:false}])
+    assert.ok(api.allow(c,api.model(v),{...productive,...policy},{},null,v.serverTime));
+  const duty={vaultNo:v.vaultNo,origin:8133,room:8000,id:48,type:'training',stat:'end',base:3};
+  for(const record of [{campaign:{roles:[{original:8132}]}},{worldDuties:[duty]},rushRecord(v,32),{swap:{}}])
+    assert.ok(api.allow(c,api.model(v),productive,record,null,v.serverTime));
+  for(const mutate of [
+    (r,d,s)=>s.handies=[{id:1,floor:32}],r=>r.locked=true,r=>r.separate=true,r=>r.invested=null,
+    r=>r.craft={endAt:v.serverTime+60000},(r,d)=>d.upgradeQueuedAt=v.serverTime,
+    (r,d,s)=>s.residents.find(p=>p.roomId===r.id).locked=true,
+    (r,d,s)=>s.residents.find(p=>p.roomId===d.id).roomId=null,
+    (r,d)=>d.sleeping=true,(r,d)=>d.damaged=true,(r,d)=>d.unpowered=true]){
+    const w=structuredClone(v),s=w.state;
+    mutate(s.rooms.find(r=>r.id===8132),s.rooms.find(r=>r.id===8133),s);
+    assert.ok(api.allow(c,api.model(syncWorldLevel(w)),productive,{},null,w.serverTime),String(mutate));
+    assert.notEqual(decide(w,productive).choice?.layout?.whole,8132,String(mutate));
+  }
+});
+test('整体布局：取走中间房会合并两侧或破坏温室配套时不搬',()=>{
+  for(const type of ['water','hydroponics']){
+    const v=partialShift(),s=v.state,main=s.rooms.find(r=>r.id===8132);
+    main.col=3;main.width=4;
+    const side=[2,7].map((col,i)=>({...main,col,id:9800+i,width:1,type:i?'water':type,stored:0}));
+    s.rooms.push(...side);
+    for(const [i,p] of s.residents.filter(p=>p.roomId===main.id).slice(8).entries())p.roomId=side[i].id;
+    if(type==='hydroponics'){
+      main.type='water';side[1].type='scrap';
+      for(const p of s.residents.filter(p=>s.rooms.find(r=>r.id===p.roomId)?.type==='water'&&p.roomId!==main.id)){
+        p.roomId=null;p.locked=true;
+        if(api.model(v).production.water<1.30*api.model(v).demand.water)break;
+      }
+    }
+    assert.notEqual(decide(v,productive).choice?.layout?.whole,8132);
+  }
+});
+function pairedShift(type,partner){
+  const v=['armory','tailor'].includes(type)?armamentView(type):fullShift(type,partner),s=v.state;
+  const left=s.rooms.find(r=>r.id===8132);
+  Object.assign(left,{width:3,invested:{scrap:14301,parts:46}});
+  s.rooms.push({...left,id:9756,col:5,stored:0,invested:{scrap:13000,parts:45}});
+  for(const p of s.residents.filter(p=>p.roomId===8132).slice(6))p.roomId=9756;
+  return syncWorldLevel(v);
+}
+for(const [type,target] of [['armory','mod_bench'],['tailor','mod_bench'],['hydroponics','diner'],['scrap','cooling_tower']]){
+  test('全所空间：两间三连满层保留两班原岗，整间搬迁后按实际空列配套 '+type,()=>{
+    const v=pairedShift(type),s=v.state,cfg=target==='mod_bench'?{...armament,worldPriority:target}:productive;
+    const before=api.model(v),snapshot=structuredClone(v),g=decide(v,cfg),c=g.choice;
+    assert.deepEqual(v,snapshot);
+    assert.equal(c?.action,'move_room',g.reason||c?.title);
+    assert.deepEqual([c.width,c.id,c.layout.target,c.cost.scrap],[3,9756,target,0]);
+    assert.equal(api.allow(c,before,cfg,{},null,v.serverTime),'');
+    const record=layoutReceipt(v,c);
+    assert.deepEqual(s.residents,snapshot.state.residents);
+    assert.equal(v.progress.score,snapshot.progress.score);
+    const build=decide(v,cfg,record).choice;
+    assert.deepEqual([build?.kind,build?.type,build?.floor,build?.col],['build',target,32,5]);
+    assert.equal(api.allow(build,api.model(v),cfg,record,null,v.serverTime),'');
+    assert.ok(api.allow({...build,col:7},api.model(v),cfg,record,null,v.serverTime));
+    s.resources.scrap=0;
+    assert.notEqual(decide(v,cfg,record).choice?.kind,'build');
+  });
+}
+test('设施联动：极速追级有充足现货时同层比较免费分流和新建餐厅，保留下一层资金',()=>{
+  for(const [changes,target] of [[{},'diner'],[{growthMode:'balanced'},'reuse'],[{scrapReserve:90000},'reuse']]){
+    const v=fullShift('hydroponics','diner'),s=v.state,cfg={...config,worldStaff:true,...changes};
+    s.digging={floor:s.depth+1,doneAt:v.serverTime+43200000};
+    const g=decide(v,cfg);
+    assert.equal(g.choice?.layout?.target,target,g.reason);
+    if(target==='diner')assert.match(g.reason,/免费分流/);
+  }
+});
+test('全所空间：混合满层可移动末端二级房，保留其他两间房的列、原岗和投入',()=>{
+  const v=pairedShift('scrap','cooling_tower'),s=v.state;
+  const left=s.rooms.find(r=>r.id===8132),tail=s.rooms.find(r=>r.id===9756);
+  tail.level=2;
+  left.width=2;
+  const middle={...left,id:9760,width:1,type:'water',col:4,stored:0};
+  s.rooms.push(middle);
+  for(const p of s.residents.filter(p=>p.roomId===left.id).slice(4))p.roomId=middle.id;
+  const original=structuredClone([left,middle,s.residents]),g=decide(v,productive),c=g.choice;
+  assert.deepEqual([c?.action,c?.id,c?.level,c?.layout?.target],['move_room',9756,2,'reuse'],g.reason);
+  assert.ok(api.allow({...c,level:3},api.model(v),productive,{},null,v.serverTime));
+  const record=layoutReceipt(v,c);
+  assert.deepEqual([left,middle,s.residents],original);
+  assert.equal(decide(v,productive,record).cancelLayout,true);
+  tail.col++;
+  assert.equal(api.layoutAfter(api.model(v),c),null);
+});
+test('全所空间：三连温室整间移至在岗餐厅右侧，原层不再扣费',()=>{
+  const v=pairedShift('hydroponics','diner'),m=api.model(v),c=decide(v,productive).choice;
+  assert.deepEqual([c?.action,c?.layout?.target,c?.layout?.dest],['move_room','reuse',33]);
+  assert.equal(api.allow(c,m,productive,{},null,v.serverTime),'');
+  const record=layoutReceipt(v,c);
+  assert.ok(api.model(v).production.food>m.production.food);
+  assert.equal(decide(v,productive,record).cancelLayout,true);
+  const moved=v.state.rooms.find(r=>r.id===c.id);
+  moved.invested.scrap--;
+  assert.equal(api.layoutAfter(api.model(v),c),null);
+});
+test('全所空间：双工坊满层遇到在制、锁人、楼层保护或改选首格，禁止腾位',()=>{
+  const v=pairedShift('armory'),cfg={...armament,worldPriority:'mod_bench'},c=decide(v,cfg).choice;
+  assert.equal(c?.action,'move_room');
+  for(const changes of [{protectedFloors:[32]},{worldPriority:'radar_station'},{surplusGear:false}]){
+    assert.notEqual(decide(v,{...cfg,...changes}).choice?.kind,'layout');
+    assert.ok(api.allow(c,api.model(v),{...cfg,...changes},{},null,v.serverTime));
+  }
+  for(const modify of [
+    s=>s.rooms.find(r=>r.id===8132).craft={tier:6,doneAt:v.serverTime+60000},
+    s=>s.residents.find(p=>p.roomId===9756).locked=true,
+    s=>s.rooms.find(r=>r.id===9756).damaged=true,
+    s=>delete s.rooms.find(r=>r.id===9756).invested
+  ]){
+    const copy=structuredClone(v);modify(copy.state);
+    assert.notEqual(decide(copy,cfg).choice?.kind,'layout');
+    assert.ok(api.allow(c,api.model(copy),cfg,{},null,v.serverTime));
+  }
+});
+test('全所空间：满层温室给餐厅让一格，完工后补岗并核实五格受益',()=>{
+  const v=fullShift('hydroponics'),s=v.state,before=api.model(v);
+  let record={};
+  for(const action of ['split_room','move_room',...Array(6).fill('auto_merge')]){
+    const g=decide(v,productive,record),c=g.choice;
+    assert.equal(c?.action,action,g.reason||c?.title);
+    assert.equal(c.layout.target,'diner');
+    assert.equal(api.allow(c,api.model(v),productive,record,null,v.serverTime),'');
+    record=layoutReceipt(v,c);
+  }
+  const c=decide(v,productive,record).choice;
+  assert.deepEqual([c.kind,c.type,c.col,c.floor],['build','diner',7,32]);
+  assert.equal(api.allow(c,api.model(v),productive,record,null,v.serverTime),'');
+  addWorldFacility(v,c.type,32,{id:9191,col:7});
+  s.resources.scrap-=c.cost.scrap;
+  const shift=decide(v,productive).choice;
+  assert.deepEqual([shift.kind,shift.room],['assign',9191]);
+  s.residents.find(p=>p.id===shift.id).roomId=shift.room;
+  const after=api.model(v);
+  assert.ok(after.production.food>before.production.food);
+  assert.match(api.report(after,api.works(after,productive,{}),{}),/温室产量 \+15%/);
+});
+for(const [type,partner,key,divert] of [['hydroponics','diner','food'],['fusion_reactor','cooling_tower','power'],
+    ['scrap','cooling_tower','scrap'],['smelter','cooling_tower','parts',true]]){
+  test('全所空间：满层'+type+'分一格到已有配套层，不多花钱，不丢人员、存量和投入',()=>{
+    const v=fullShift(type,partner,divert),s=v.state,before=api.model(v),score=v.progress.score;
+    const original=structuredClone(s.rooms.find(r=>r.id===8133));
+    const people=()=>s.residents.filter(p=>s.rooms.find(r=>r.id===p.roomId)?.type===type).map(p=>p.id);
+    const ids=people();
+    let record={};
+    for(const action of ['split_room','move_room',...Array(divert?5:6).fill('auto_merge')]){
+      const g=decide(v,productive,record),c=g.choice;
+      assert.equal(c?.action,action,g.reason||c?.title);
+      assert.deepEqual([c.layout.dest,c.layout.target,c.layout.price,c.cost.scrap],[33,'reuse',0,0]);
+      assert.equal(api.allow(c,api.model(v),productive,record,null,v.serverTime),'');
+      record=layoutReceipt(v,c);
+    }
+    const after=api.model(v);
+    assert.equal(v.progress.score,score);
+    assert.deepEqual(people(),ids);
+    assert.deepEqual(s.rooms.find(r=>r.id===8133),original);
+    assert.ok(s.rooms.some(r=>r.floor===33&&r.col===3&&r.type===type&&r.width===1&&!r.separate));
+    assert.ok(after.production[key]>before.production[key]);
+    assert.equal(decide(v,productive,record).cancelLayout,true);
+  });
+}
+test('全所空间：半层已有同类房和塔时补满，保护或布局变化时不搬',()=>{
+  const v=fullShift('scrap','cooling_tower'),s=v.state;
+  Object.assign(s.rooms.find(r=>r.id===8133),{floor:31,col:6});
+  const g=decide(v,productive),c=g.choice;
+  assert.deepEqual([c.layout.target,c.layout.dest],['reuse',31]);
+  assert.ok(g.space.fullProduction>0&&g.space.production>=g.space.fullProduction);
+  assert.ok(g.space.openTail>0&&g.space.spare>=g.space.openTail&&g.space.tailExamples.some(([f,n])=>f===31&&n===1));
+  const m=api.model(v),text=api.report(m,api.works(m,productive,{}),{});
+  assert.match(text,/生产或制作中 .*其中满层/);
+  assert.match(text,/31 层 · .*尾部余 1 格.*已有值班冷却塔/);
+  assert.match(text,/32 层 · .*满层按两层净收益/);
+  assert.ok(api.allow(c,m,{...productive,protectedFloors:[31]}, {},null,v.serverTime));
+  const record=layoutReceipt(v,c),move=decide(v,productive,record).choice;
+  assert.equal(move.action,'move_room');
+  assert.equal(api.allow(move,api.model(v),productive,record,null,v.serverTime),'');
+  const wrong=structuredClone(v);
+  wrong.state.rooms.find(r=>r.id===8133).invested.parts++;
+  assert.ok(api.allow(move,api.model(wrong),productive,record,null,v.serverTime));
+  const next=layoutReceipt(v,move);
+  assert.equal(next.worldLayout.rows[1].at(-1)[2],7);
+  for(const change of [{stored:1},{level:1},{id:8888},{col:7}]){
+    const copy=structuredClone(v);
+    Object.assign(copy.state.rooms.find(r=>r.id===8133),change);
+    assert.equal(api.layoutAfter(api.model(copy),move),null);
+  }
+});
+test('全所空间：热炉迁入冷却塔和电站同层，必须同时通过散热与直供入仓复核',()=>{
+  const v=fullShift('smelter','cooling_tower',true),s=v.state;
+  const power=addWorldFacility(v,'power',33,{id:9201,col:3,width:4,level:3,invested:{scrap:12100,parts:30}});
+  s.residents.find(p=>p.roomId===3).roomId=power.id;
+  const tower=s.rooms.find(r=>r.id===8133);
+  const before=api.model(syncWorldLevel(v));
+  let record={};
+  for(const action of ['split_room','move_room',...Array(5).fill('auto_merge')]){
+    const g=decide(v,productive,record),c=g.choice;
+    assert.deepEqual([c.action,c.layout?.target,c.layout?.dest],[action,'reuse',33],g.reason||c.title);
+    record=layoutReceipt(v,c);
+  }
+  const after=api.model(v),works=api.works(after,productive,{});
+  assert.ok(after.production.parts>before.production.parts);
+  assert.equal(works.rows.get(33).cells,6);
+  assert.equal(works.rows.get(33).hot,false);
+  assert.equal(tower.col,2);
+  assert.match(api.report(after,works,{}),/33 层 · .*冶炼直供 \+20%/);
+});
+test('全所空间：接收层缺人、施工、超热、锁定、停机和投入不明均不能借用，收益消失先恢复',()=>{
+  const v=fullShift('fusion_reactor','cooling_tower'),first=decide(v,productive).choice;
+  for(const change of [{locked:true},{sleeping:true},{unpowered:true},{damaged:true},{separate:true},
+    {invested:null},{upgradeAt:v.serverTime+60000},{type:'power'}]){
+    const copy=structuredClone(v);
+    Object.assign(copy.state.rooms.find(r=>r.id===8133),change);
+    assert.notEqual(decide(copy,productive).choice?.layout?.target,'reuse');
+    assert.ok(api.allow(first,api.model(copy),productive,{},null,v.serverTime));
+  }
+  for(const change of [{locked:true},{roomId:null}]){
+    const copy=structuredClone(v);
+    Object.assign(copy.state.residents.find(p=>p.roomId===8133),change);
+    assert.notEqual(decide(copy,productive).choice?.layout?.target,'reuse');
+    assert.ok(api.allow(first,api.model(copy),productive,{},null,v.serverTime));
+  }
+  const record=layoutReceipt(v,first);
+  v.state.resources.power=api.model(v).caps.power;
+  assert.equal(decide(v,productive,record).choice?.action,'auto_merge');
+});
+for(const hot of [false,true])test('全所空间：过热核聚变堆找不到现成配套，接收层建塔后实测净电增加 '+hot,()=>{
+  const v=fullShift('fusion_reactor',null,hot),s=v.state,before=api.model(v);
+  const cost=api.cost('cooling_tower',s.rooms,650);
+  assert.notEqual(decide(v,{...productive,scrapReserve:s.resources.scrap-cost.scrap+1}).choice?.kind,'layout');
+  let record={};
+  for(const action of ['split_room','move_room',...Array(hot?5:6).fill('auto_merge')]){
+    const g=decide(v,productive,record),c=g.choice;
+    assert.equal(c?.action,action,g.reason||c?.title);
+    assert.equal(api.allow(c,api.model(v),productive,record,null,v.serverTime),'');
+    record=layoutReceipt(v,c);
+  }
+  const c=decide(v,productive,record).choice;
+  assert.deepEqual([c.kind,c.type,c.floor,c.col,c.cost.scrap],['build','cooling_tower',33,3,cost.scrap]);
+  assert.equal(api.allow(c,api.model(v),productive,record,null,v.serverTime),'');
+  assert.ok(api.allow({...c,floor:32,col:7},api.model(v),productive,record,null,v.serverTime));
+  addWorldFacility(v,c.type,c.floor,{col:3,id:9922});
+  s.resources.scrap-=c.cost.scrap;
+  const staff=decide(v,productive).choice;
+  assert.deepEqual([staff.kind,staff.room],['assign',9922]);
+  s.residents.find(p=>p.id===staff.id).roomId=staff.room;
+  const after=api.model(v);
+  assert.ok(after.production.power-after.demand.power>before.production.power-before.demand.power);
+  assert.ok(after.floors.find(h=>h.floor===32).heat<before.floors.find(h=>h.floor===32).heat);
+  assert.ok(after.floors.some(h=>h.floor===33&&h.heat<=h.cooling));
+});
+test('全所空间：高级设施按需续接同类，不挤占配套或造成过热',()=>{
+  const v=shelter(),r=addWorldFacility(v,'hydroponics',31,{width:3,level:1});
+  const pick=()=>{
+    const m=api.model(syncWorldLevel(v)),w=api.works(m,productive,{},true);
+    return api.worldSite(w,new Map(m.floors.map(h=>[h.floor,h])),r.type,true);
+  };
+  assert.deepEqual([pick().floor,pick().col],[31,5]);
+  r.level=3;
+  assert.notEqual(pick().floor,31);
+  r.type='battery_bank';
+  assert.equal(pick().floor,31);
+  r.type='fusion_reactor';
+  assert.notEqual(pick().floor,31);
+});
+
+test('整体布局：四格专层中的三连可补满另一层三连，余下一格不反向搬回',()=>{
+  const {v,record}=mixedRushView(),s=v.state;
+  const a=s.rooms.find(r=>r.id===6103),b=s.rooms.find(r=>r.id===6104);
+  a.width=3;b.width=3;
+  s.rooms.push({...a,id:6110,col:5,width:1,level:2});
+  record.rushFloors=[...rushRecord(v,31).rushFloors,...rushRecord(v,30).rushFloors];
+  const c=decide(v,tidy,record).choice;
+  assert.deepEqual([c?.action,c?.id,c?.layout?.dest],['move_room',6103,30]);
+  assert.equal(api.allow(c,api.model(v),tidy,record,null,v.serverTime),'');
+  applyLayoutFixture(s,{type:c.action,roomId:c.id,floor:30,beforeRoomId:null},true);
+  const m=api.model(syncWorldLevel(v));
+  record.rushFloors=api.receipt(m,record,c);
+  assert.deepEqual([30,31].map(f=>api.works(m,tidy,record).rows.get(f).cells),[6,1]);
+  assert.notEqual(decide(v,tidy,record).choice?.action,'move_room');
+});
+test('全所空间：只有同类回执可合拢，源层搬空后释放归属，不反向迁回',()=>{
+  for(const merge of [true,false]){
+    const {v,record}=mixedRushView(),s=v.state;
+    record.rushFloors=record.rushFloors.slice(2);
+    const r=s.rooms.find(r=>r.id===6103);
+    r.width=4;record.rushFloors[0]=rushRecord(v,31).rushFloors[0];
+    const c=decide(v,tidy,record).choice;
+    assert.deepEqual([c.action,c.floor,c.id,c.layout?.dest],['move_room',30,6104,31]);
+    assert.equal(api.allow(c,api.model(v),tidy,record,null,v.serverTime),'');
+    assert.ok(api.allow(c,api.model(v),tidy,{rushFloors:[record.rushFloors[1]]},null,v.serverTime));
+    assert.ok(api.allow(c,api.model(v),{...tidy,protectedFloors:[31]},record,null,v.serverTime));
+    applyLayoutFixture(s,{type:c.action,roomId:c.id,floor:31,beforeRoomId:null},merge);
+    const m=api.model(syncWorldLevel(v)),next={rushFloors:api.receipt(m,record,c)},works=api.works(m,tidy,next);
+    assert.deepEqual([next.rushFloors.length,works.rows.get(31).cells,works.rows.get(31).rush,works.rows.get(30).tracked],[1,6,true,false]);
+    assert.ok(works.sites.some(r=>r.floor===30));
+    assert.notEqual(decide(v,tidy,next).choice?.action,'move_room');
+  }
+});
+
 test('六连改造：三级十二人和十人回收层都可以移位，带存量，先选同级紧凑层，拆后按真实班组重排',()=>{
   for(const size of [12,10]){
     const v=worldLayoutView(),s=v.state;
@@ -1741,6 +2757,19 @@ test('回收站无可用席位时选有仓容的生产岗，不使用过热、�
   const next=decide(v,{...cfg,protectedFloors:[room.floor]}).choice;
   assert.notEqual(s.rooms.find(r=>r.id===next?.room)?.floor,room.floor);
 });
+test('练级缺战力时，只把闲置六档武器优先给本轮可离岗的候选，不动受保护者',()=>{
+  const v=worldGrowthView(),s=v.state;
+  const pair=s.residents.filter(p=>p.roomId===null).slice(0,2);
+  if(pair.length<2)pair.splice(0,pair.length,...s.residents.slice(-2));
+  for(const p of pair){p.roomId=null;p.weaponId=null;}
+  const held=new Set(s.residents.filter(p=>!pair.includes(p)).map(p=>p.id));
+  s.items.push({id:19001,slot:'weapon',tier:6,name:'六档武器',damage:[20,30]});
+  const m=api.model(v),ids=pair.map(p=>p.id).sort((a,b)=>a-b);
+  assert.equal(api.equip(m,held,[]).id,ids[0]);
+  assert.equal(api.equip(m,held,[],{trainees:[ids[1]]}).id,ids[1]);
+  held.add(ids[1]);assert.equal(api.equip(m,held,[],{trainees:[ids[1]]}).id,ids[0]);
+  assert.equal(api.equip(m,held,[19001],{trainees:ids}),null);
+});
 test('全员 50 级模式普通探险按 2+4，满级和不足最强战力九成者不能占席',()=>{
   const m=api.model(shelter()),people=m.state.residents.slice(0,10),record={trips:[],levelingVisits:[]};
   people.forEach((p,i)=>{p.xp=[7203,7100,7000,90,99,105,110,1,120,90][i];p.stats.int=10;});
@@ -1940,7 +2969,7 @@ test('专层升级只接受原房已开工或正好到达目标等级的回执',
   room.level=2;room.upgradeAt=null;assert.deepEqual(receipt(),running);
   room.level=3;assert.deepEqual(receipt(),record.rushFloors,'人工追加升级后不能据旧回执接管');
 });
-test('预算、灾害、电力、在途分已够、排队和已关闭建造不能触发极速消费',()=>{
+test('预算、灾害、电力、已覆盖固定目标、排队和已关闭建造不能触发极速消费',()=>{
   const v=shelter(),m=api.model(v),w=api.works(m,config,{});
   const rush=(scrap=1500)=>api.rush(m,w,config,m.demand,{scrap,parts:100},api.level(m));
   assert.equal(rush(20).length,0);
@@ -1955,7 +2984,15 @@ test('预算、灾害、电力、在途分已够、排队和已关闭建造不�
   assert.equal(decide(v).choice,undefined);
   delete s.rooms.find(r=>r.id===2004).upgradeQueuedAt;
   s.rooms.push({...s.rooms.find(r=>r.id===2004),id:8000,width:5,floor:31,col:2,level:3,builtAt:m.now+600000});
-  const enough=decide(v);assert.ok(enough.progress.committed>=enough.progress.next);assert.equal(enough.choice,undefined);
+  const ongoing=decide(v);
+  assert.ok(ongoing.progress.committed>=ongoing.progress.next);
+  const enough=api.develop(api.model(v),config,{},ongoing.progress.level+1,'production');
+  assert.ok(enough.progress.committed>=enough.progress.next);assert.equal(enough.choice,undefined);
+  assert.equal(ongoing.choice?.kind,'build');
+  assert.ok(ongoing.choice.rush&&Number.isFinite(ongoing.choice.unitCost)&&ongoing.choice.unitCost>0);
+  assert.notEqual(ongoing.choice.floor,31);
+  assert.equal(decide(v,{...config,budgetMode:'daily',scrapLimit:1}).choice,undefined);
+  assert.equal(api.develop(api.model(v),config,{},null,'production').choice,undefined);
 });
 test('报表展示实际房间、楼层、岗位、等级分、时长和阻塞，展开时不改动模型',()=>{
   const v=shelter(),m=api.model(v),w=api.works(m,config,{}),b=structuredClone(m),g=decide(v);
@@ -1987,6 +3024,31 @@ test('按实际热量复算不同拆分宽度、冷却塔和电力，仅给出�
   assert.match(report(),/利用在岗冷却塔 #7001.*新建约 700 废料/);
   s.rooms.at(-1).sleeping=true;
   assert.doesNotMatch(report(),/利用在岗冷却塔/);
+});
+test('整体布局：59–62 层无归属时只预览同类归拢，有回执才自动搬两笔腾一层',()=>{
+  const {v,record}=supplyRowsView(),s=v.state;
+  const m=api.model(v),before=structuredClone(v);
+  const preview=(policy=tidy,rec={})=>api.move(m,api.works(m,policy,rec)).join('\n');
+  assert.match(preview(),/59 层末尾净水站 #6101 → 62 层第 4 列/);
+  assert.match(preview(),/60 层末尾餐厅 #6104 → 61 层第 4 列/);
+  assert.doesNotMatch(preview(),/→ 41 层/);
+  assert.doesNotMatch(preview({...tidy,protectedFloors:[61,62]}),/→ (61|62) 层/);
+  assert.doesNotMatch(preview(tidy,{campaign:{roles:[{original:6102}]}}),/→ 62 层/);
+  assert.doesNotMatch(preview(tidy,record),/#610[0-4]/);
+  assert.notEqual(decide(v,tidy,{}).choice?.action,'move_room');
+  assert.deepEqual(v,before);
+  for(const [id,dest] of [[6101,62],[6104,61]]){
+    const c=decide(v,tidy,record).choice;
+    assert.deepEqual([c.action,c.id,c.layout.dest],['move_room',id,dest]);
+    assert.ok(api.allow(c,api.model(v),tidy,{},null,v.serverTime));
+    applyLayoutFixture(s,{type:c.action,roomId:id,floor:dest,beforeRoomId:null},true);
+    record.rushFloors=api.receipt(api.model(syncWorldLevel(v)),record,c);
+  }
+  const w=api.works(api.model(v),tidy,record);
+  assert.deepEqual([59,60,61,62].map(f=>w.rows.get(f).row.map(r=>[r.type,r.width])),
+    [[['power',1]],[],[['diner',4]],[['water',4]]]);
+  assert.equal(w.rows.get(60).tracked,false);
+  assert.equal(v.progress.score,before.progress.score);
 });
 test('整理建议避开人工保护和原岗，不在待核对期间提出搬迁',()=>{
   const v=shelter(),s=v.state;
