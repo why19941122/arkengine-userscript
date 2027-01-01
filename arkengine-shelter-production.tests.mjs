@@ -1732,8 +1732,12 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.equal(await evaluate(`${state}.constructionLedger.length`),1);
     assert.equal(await evaluate(pending),null);
   });
-  await t.test('全员六档：两类六连工坊各三人，连续改造共用一层，回读后四间独立下单',async()=>{
-    await setupShelter(layoutSetup()+trainingMode+`
+  for(const cold of [false,true])await t.test((cold?'临峰生产优先':'全员六档')+'：两类六连工坊各三人，连续改造共用一层，回读后四间独立下单',async()=>{
+    await setupShelter(layoutSetup(cold?{growthMode:'rush',worldClaims:true}:{})+trainingMode+`
+      if(${cold}){
+        sm.view.env.disaster={type:'deep_freeze',prepEndsAt:clock+3.75*3600000,peakEndsAt:clock+51.75*3600000};
+        sm.view.state.resources.power=93870;
+      }
       const cfg='arkengine:auto-shelter:campaign:v1';
       localStorage.setItem(cfg,JSON.stringify({...JSON.parse(localStorage.getItem(cfg)),training:false,surplusGear:true}));
       sm.view.env.unlockedTechs.push('tech_mod_bench');
@@ -1761,9 +1765,14 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.deepEqual(await evaluate('sm.calls.filter(a=>a.type==="move_room").map(a=>a.floor)'),[34,34]);
     assert.deepEqual(await evaluate(`sm.view.state.rooms.filter(r=>['armory','tailor'].includes(r.type)).map(r=>[
       r.floor,r.width,r.level,sm.view.state.residents.filter(p=>p.roomId===r.id).length,r.craft?.tier]).sort((a,b)=>a[0]-b[0])`),
-      [[32,5,3,2,6],[33,5,3,2,6],[34,1,3,1,6],[34,1,3,1,6]]);
+      [[32,5,3,2,6],[33,5,3,2,6],[34,1,3,1,6],[34,1,3,1,6]],
+      await evaluate(`[${growthText},${state}.note,(sm.view.env.disaster?.prepEndsAt-clock)/3600000,sm.calls.map(a=>a.type)].join(' / ')`));
     assert.equal(await evaluate('sm.calls.filter(a=>a.type==="craft").length'),4);
     assert.equal(await evaluate('sm.calls.filter(a=>a.type==="build"&&a.room==="mod_bench").length'),2);
+    const samples=await evaluate(`${state}.constructionLedger.filter(e=>e.timing).map(e=>[e.timing.lo,e.timing.hi,!!e.timing.bench])`);
+    assert.equal(samples.length,4);
+    assert.equal(samples.filter(s=>s[2]).length,2);
+    assert.ok(samples.every(([lo,hi])=>lo>0&&lo<=3600000&&hi>=3600000));
     assert.equal(await evaluate(pending),null);
   });
   for(const type of ['armory','tailor'])await t.test('全员六档：'+type+'满层调整经刷新核对，改装台只付一次且两间均可制作',async()=>{
@@ -2188,13 +2197,17 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.equal(await evaluate('sm.view.progress.score'),v.progress.score);
     assert.deepEqual(await evaluate(`${state}.constructionLedger||[]`),[]);
   });
-  await t.test('大世界优化：无证据不休眠，模拟同类保分回执后仅休眠授权专层，刷新不重复',async()=>{
+  for(const peak of [false,true])await t.test((peak?'高峰节电':'大世界优化')+'：无证据不休眠，模拟同类保分回执后仅休眠授权专层，刷新不重复',async()=>{
     const v=worldRushView(),s=v.state,room={...s.rooms.find(r=>r.id===2004),id:6100,col:2,type:'water',width:6,floor:33,sleeping:false};
     s.rooms.push(room,{...room,id:6101,floor:32,width:1});
+    if(peak){
+      v.env.disaster={type:'deep_freeze',prepEndsAt:v.serverTime-60000,peakEndsAt:v.serverTime+12*3600000};
+      s.resources.power=15000;
+    }
     syncWorldLevel(v);
     const signature=JSON.stringify([[6100,'water',2,6,1,false]]);
     const record={vaultNo:v.vaultNo,nextAt:0,note:'idle',rushFloors:[{vault:v.vaultNo,floor:33,signature}]};
-    await setupShelter(growth({...rushConfig,build:false,upgrade:false,dig:false,sleep:true},v)+`
+    await setupShelter(growth({...rushConfig,build:false,upgrade:peak,dig:false,sleep:true},v)+`
       sm.simulateSleep=true;sm.collapsedManagement=true;sm.fixtureSearch=location.search;
       localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify(${JSON.stringify(record)}));`);
     await drive(done,'wait for manual evidence');
@@ -2487,6 +2500,96 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.deepEqual(await evaluate('sm.made'),[]);
     assert.match(await evaluate(`${events}.findLast(e=>e.type==='world-production-end').data.stops['合金钢']`),/重复/);
   });
+  for(const stale of [false,true])await t.test('工坊末份复核：普通容器、标题和禁用控件，'+(stale?'缺背包回执不解锁':'双回执后继续生产'),async()=>{
+    await setupShelter(productionScene()+`
+      sm.used[0]=10;sm.owned[0]=44;sm.used[1]=8;sm.owned[1]=${stale?12:13};sm.rare=0;
+      sm.industry.tech.balances.alloySteel=sm.industry.craft.specialties[0].owned=44;
+      sm.industry.craft.specialties[0].craftedToday=10;
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'双末单',vaultNo:sm.view.vaultNo,production:{
+        day:Math.floor((clock+28800000)/86400000),nextAt:0,held:[{name:'合金钢',used:9,owned:43,at:clock-910000},
+          {name:'抗辐药剂',used:7,owned:12,at:clock-900000}]}}));
+      const original=window.workshop;window.workshop=()=>{original();
+        for(const b of game.querySelectorAll('[data-product]')){
+          const i=+b.dataset.product;if(i>3||sm.used[i]<(i===1?8:10))continue;
+          const card=b.closest('article'),box=document.createElement('div');
+          card.querySelector('strong').outerHTML='<span>'+card.querySelector('strong').textContent+'</span>';
+          if(i%2){b.disabled=true;b.textContent='精制（今日已达上限）';}else b.remove();
+          box.append(...card.childNodes);card.replaceWith(box);
+        }
+      };`);
+    await drive(done,'review two capped orders',120);
+    assert.deepEqual(await evaluate('sm.made'),[2,3]);
+    assert.deepEqual(await evaluate(`${state}.production.held?.map(x=>x.name)||[]`),stale?['抗辐药剂']:[]);
+    assert.deepEqual(await evaluate(`${events}.filter(e=>e.type==='world-production-confirmed').map(e=>e.data.name)`),
+      stale?['合金钢','战备口粮','提神特饮']:['合金钢','抗辐药剂','战备口粮','提神特饮']);
+  });
+  for(const variant of ['余下两卡继续生产','四卡均达额','费用与额度分行','直接文本','今日已用完'])await t.test('工坊日志复现：合金钢第14份和药剂第8份撤下按钮，'+variant,async()=>{
+    const full=variant==='四卡均达额';
+    await setupShelter(productionScene()+`
+      sm.used=[14,8,${full?10:9},${full?10:9},0,0];sm.owned[0]=48;sm.owned[1]=13;sm.rare=0;
+      Object.assign(sm.industry.craft.specialties[0],{owned:48,craftedToday:14,dailyLimit:14});
+      sm.industry.tech.balances.alloySteel=48;
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'末单保留',vaultNo:sm.view.vaultNo,production:{
+        day:Math.floor((clock+28800000)/86400000),nextAt:0,held:[{name:'合金钢',used:13,owned:47,at:clock-910000},
+          {name:'抗辐药剂',used:7,owned:12,at:clock-900000}]}}));
+      const original=window.workshop;window.workshop=()=>{original();
+        for(const b of game.querySelectorAll('[data-product]')){
+          const i=+b.dataset.product,limit=[14,8,10,10][i];
+          if(sm.used[i]!==limit)continue;
+          const card=b.closest('article'),box=document.createElement('section');
+          const cost=card.querySelector('p+p');
+          cost.textContent=cost.textContent.replace('14/10','14/14');
+          if('${variant}'==='费用与额度分行'){
+            const [price,quota]=cost.textContent.split(' · 今日 ');
+            cost.textContent=price;cost.after(Object.assign(document.createElement('p'),{textContent:'今日 '+quota}));
+          }
+          if('${variant}'==='直接文本')cost.replaceWith(cost.textContent);
+          b.replaceWith('${variant}'==='今日已用完'?'今日已用完':'今日配额已用完');box.append(...card.childNodes);card.replaceWith(box);
+        }
+        sm.firstButtons??=game.querySelectorAll('[data-product]').length;
+      };`);
+    await drive(done,'reconcile all capped workshop products',120);
+    assert.equal(await evaluate('sm.firstButtons'),full?2:4);
+    assert.deepEqual(await evaluate('sm.made'),full?[]:[2,3]);
+    assert.deepEqual(await evaluate(`${state}.production.held`),[]);
+    assert.deepEqual(await evaluate(`${events}.filter(e=>e.type==='world-production-confirmed').slice(0,2)
+      .map(e=>[e.data.name,e.data.used,e.data.limit,e.data.source])`),[['合金钢',14,14,'card'],['抗辐药剂',8,8,'card']]);
+    assert.equal(await evaluate(`${events}.findLast(e=>e.type==='world-production-end').detail`),'四种产品今日均已做满');
+  });
+  for(const mode of ['隐藏背包','透明数字','透明字色','透明填色','零字号','缩放到零','隐藏额度','隐藏费用','隐藏库存','无费用','药剂卡缺失','可见未增','可见双增']){
+    await t.test('工坊稀有作物保护：'+mode,async()=>{
+      const verified=mode==='可见双增';
+      await setupShelter(productionScene()+`
+        sm.used=[10,8,9,9,0,0];sm.owned[0]=44;sm.owned[1]=${verified?77:76};sm.rare=11;sm.fine=0;
+        Object.assign(sm.industry.craft.specialties[0],{owned:44,craftedToday:10});
+        sm.industry.tech.balances.alloySteel=44;
+        localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'末单',vaultNo:sm.view.vaultNo,production:{
+          day:Math.floor((clock+28800000)/86400000),nextAt:0,held:[{name:'抗辐药剂',used:7,owned:76,at:clock-900000}]}}));
+        const original=window.workshop;window.workshop=()=>{original();
+          const b=game.querySelector('[data-product="1"]'),card=b.closest('article'),bag=card.querySelector('span'),cost=card.querySelector('p+p');
+          b.replaceWith('今日配额已用完');
+          if(!['可见未增','可见双增'].includes('${mode}'))bag.textContent='背包 ×77';
+          switch('${mode}'){
+            case '隐藏背包':bag.hidden=true;break;
+            case '透明数字':bag.innerHTML='背包 ×<span style="opacity:0">77</span>';break;
+            case '透明字色':bag.innerHTML='背包 ×<span style="color:transparent">77</span>';break;
+            case '透明填色':bag.innerHTML='背包 ×<span style="-webkit-text-fill-color:transparent">77</span>';break;
+            case '零字号':bag.innerHTML='背包 ×<span style="font-size:0">77</span>';break;
+            case '缩放到零':bag.innerHTML='背包 ×<span style="display:inline-block;transform:scale(0)">77</span>';break;
+            case '隐藏额度':cost.innerHTML='消耗：3 份稀有作物 · <span aria-hidden="true">今日 8/8</span>';break;
+            case '隐藏费用':cost.innerHTML='消耗：<span style="display:none">3 份稀有作物</span> · 今日 8/8';break;
+            case '隐藏库存':card.parentElement.querySelector('h3').nextSibling.replaceWith(Object.assign(document.createElement('p'),{hidden:true,textContent:'优质 0 · 稀有 11'}));break;
+            case '无费用':cost.textContent='今日 8/8';break;
+            case '药剂卡缺失':card.remove();break;
+          }
+        };`);
+      await drive(done,'verify rare reserve',120);
+      assert.deepEqual(await evaluate('sm.made'),verified?[2,3]:[]);
+      assert.equal(await evaluate('sm.rare'),verified?0:11);
+      assert.deepEqual(await evaluate(`${state}.production.held.map(x=>x.name)`),verified?[]:['抗辐药剂']);
+      assert.equal(await evaluate(`${events}.filter(e=>e.type==='world-production-confirmed'&&e.data.name==='抗辐药剂').length`),verified?1:0);
+    });
+  }
   for(const settled of [true,false])await t.test('工坊额度边界：旧药剂已达额且仅剩配送，'+(settled?'双回执解除保留':'背包未增继续保留'),async()=>{
     await setupShelter(productionScene()+`
       sm.used[1]=8;sm.owned[1]=${settled?13:12};sm.rare=0;
@@ -2512,6 +2615,62 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.deepEqual(await evaluate('sm.made'),[0,0,1,2,3]);
     assert.deepEqual(await evaluate(`${events}.filter(e=>e.type==='world-production-confirmed').map(e=>[e.data.used,e.data.limit])`),[[9,10],[10,10],[8,8],[10,10],[10,10]]);
     assert.equal(await evaluate(`${state}.production.pending`),undefined);
+  });
+  for(const mode of ['同号双回执','编号缺失','库存冲突','多份数据'])await t.test('工坊末单快照：合金钢卡撤下，'+mode,async()=>{
+    await setupShelter(productionScene()+`
+      const steel=sm.industry.craft.specialties[0];
+      sm.used[0]=steel.craftedToday=10;sm.owned[0]=steel.owned=44;sm.industry.tech.balances.alloySteel=44;
+      if('${mode}'!=='编号缺失')sm.industry.craft.shelter.vaultNo=sm.view.vaultNo;
+      if('${mode}'==='库存冲突')sm.industry.tech.balances.alloySteel=43;
+      if('${mode}'==='多份数据')sm.industry.craft.specialties.push({...steel});
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'末单',vaultNo:sm.view.vaultNo,production:{
+        day:Math.floor((clock+28800000)/86400000),nextAt:0,held:[{name:'合金钢',used:9,owned:43,at:clock-60000}]}}));
+      const original=window.workshop;window.workshop=()=>{original();game.querySelector('[data-product="0"]').closest('article').remove();};`);
+    await drive(done,'steel snapshot recovery',120);
+    assert.deepEqual(await evaluate('sm.made'),[1,2,3]);
+    assert.equal(await evaluate(`${state}.production.held?.length||0`),mode==='同号双回执'?0:1);
+    assert.equal(await evaluate(`${events}.filter(e=>e.type==='world-production-confirmed'&&e.data.source==='ark-world').length`),mode==='同号双回执'?1:0);
+    const end=await evaluate(`${events}.findLast(e=>e.type==='world-production-end')`);
+    if(mode==='同号双回执'){
+      assert.equal(end.detail,'四种产品今日均已做满');
+      assert.equal(end.data.stops.合金钢,'今日已达额');
+      assert.equal(end.data.nextAt-end.at,86400000);
+    }else assert.equal(end.data.stops.合金钢,'原单待核对，未重复生产');
+  });
+  for(const mode of ['已核销','钢卡冲突','快照库存冲突','缺避难所编号','未达额'])await t.test('工坊跨轮达额：'+mode,async()=>{
+    await setupShelter(productionScene()+`
+      const steel=sm.industry.craft.specialties[0];
+      sm.used=[10,8,10,10,0,0];sm.owned[0]=steel.owned=sm.industry.tech.balances.alloySteel=44;
+      steel.craftedToday='${mode}'==='未达额'?9:10;
+      if('${mode}'!=='缺避难所编号')sm.industry.craft.shelter.vaultNo=sm.view.vaultNo;
+      if('${mode}'==='快照库存冲突')sm.industry.tech.balances.alloySteel=43;
+      const original=window.workshop;window.workshop=()=>{original();
+        const card=game.querySelector('[data-product="0"]').closest('article');
+        if('${mode}'==='钢卡冲突')card.querySelector('span').hidden=true;
+        else card.remove();
+      };`);
+    await drive(done,'check capped steel between visits',90);
+    const end=await evaluate(`${events}.findLast(e=>e.type==='world-production-end')`);
+    assert.equal(end.data.nextAt-end.at,mode==='已核销'?86400000:900000);
+    assert.equal(end.detail==='四种产品今日均已做满',mode==='已核销');
+    assert.deepEqual(await evaluate('sm.made'),[]);
+    assert.equal(await evaluate(`${events}.filter(e=>e.type==='world-production-confirmed').length`),0);
+  });
+  await t.test('工坊末份保护：错误日额、重复药剂和额外费用均不释放药剂原单',async()=>{
+    for(const mode of ['未满','重复','增费']){
+      await setupShelter(productionScene()+`
+        sm.used[1]='${mode}'==='未满'?7:8;sm.owned[1]=13;sm.rare=0;
+        localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'末单',vaultNo:sm.view.vaultNo,production:{
+          day:Math.floor((clock+28800000)/86400000),nextAt:0,held:[{name:'抗辐药剂',used:7,owned:12,at:clock-60000}]}}));
+        const original=window.workshop;window.workshop=()=>{original();
+          const b=game.querySelector('[data-product="1"]'),card=b.closest('article');b.remove();
+          if('${mode}'==='重复')card.after(card.cloneNode(true));
+          if('${mode}'==='增费')card.querySelector('p+p').textContent='消耗：3 份稀有作物 · 1 汽水 · 今日 8/8';
+        };`);
+      await drive(done,'reject unverifiable cap',120);
+      assert.deepEqual(await evaluate('sm.made'),[0,0]);
+      assert.equal(await evaluate(`${state}.production.held[0].name`),'抗辐药剂');
+    }
   });
   await t.test('大世界每日生产：高库存仍补足余量，先做药剂，不花汽水或配送',async()=>{
     await setupShelter(productionScene());await drive(done,'world workshop production');
@@ -3171,6 +3330,29 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.ok(await evaluate('sm.view.state.rooms.find(room=>room.id===2004).upgradeAt>clock'));
   });
   const upgradeScene=growth({build:false,dig:false})+`sm.collapsedManagement=true;`;
+  for(const mode of ['暂时禁用','首次缺失','持续禁用','费用变化'])await t.test('升级报价复核：'+mode+'时只重算一次且不误扣料',async()=>{
+    await setupShelter(upgradeScene+`
+      const openUpgrade=window.openConstruction;sm.openCount=0;
+      window.openConstruction=(kind,target)=>{
+        sm.openCount++;
+        if('${mode}'==='费用变化')sm.wrongConstructionPrice=1;
+        openUpgrade(kind,target);
+        const dialog=document.querySelector('[data-construction-dialog="upgrade"]');
+        const b=[...dialog.querySelectorAll('button')].find(el=>el.textContent.startsWith('升到'));
+        if('${mode}'==='持续禁用'||'${mode}'==='暂时禁用'&&sm.openCount===1)b.disabled=true;
+        if('${mode}'==='首次缺失'&&sm.openCount===1)b.remove();
+      };`);
+    if(mode==='暂时禁用'||mode==='首次缺失')await checkGrowth('upgrade',200);
+    else{
+      await drive(done,'no unsafe upgrade',100);
+      assert.deepEqual(await evaluate('sm.calls'),[]);
+      assert.equal(await evaluate(pending),null);
+    }
+    assert.equal(await evaluate('sm.openCount'),mode==='费用变化'?1:2);
+    const rows=await evaluate(`${events}.filter(e=>e.type==='shelter-construction-cancelled').map(e=>e.data)`);
+    assert.equal(rows[0].quoteDisabled,mode.endsWith('禁用'));
+    assert.equal(rows[0].upgradeMissing,mode==='首次缺失');
+  });
   const upgradeFire=async(mode,room=2001,rescueMode='normal')=>{
     await setupShelter(upgradeScene+scoutMode.replace('explore:true','explore:false,defense:true')+`
       sm.mode='${mode}';sm.fixtureSearch=location.search;sm.endRescue=true;`);

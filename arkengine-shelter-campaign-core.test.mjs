@@ -28,6 +28,17 @@ test('实收回执按动作取入库数字，忽略任务要求、房间数和�
     ['daily','完成"收集 300 废料"：预计 20 废料、1 零件'],['explore','图书馆 完成：750 废料、10 零件'],
     ['daily','完成"收集 300 废料"：1,20 废料、1 零件']])assert.equal(parse(kind,message),null);
 });
+test('赛季实收只认对应回执档位和明确入库数量',()=>{
+  const parse=vm.runInNewContext(code+'\nshelterDepositAmounts');
+  for(const tier of [1,2,3]){
+    const msg=`赛季第 ${tier} 档已领 · 入库 ${60*tier} 废料、1 零件`;
+    assert.deepEqual({...parse('season',msg,tier)},{避难所废料:60*tier,避难所零件:1});
+    for(const invalid of [msg+'、1 零件',msg+' '+msg,msg.replace('入库','预计入库'),msg.replace('1 零件','1.5 零件')])
+      assert.equal(parse('season',invalid,tier),null);
+    assert.equal(parse('season',msg,tier+1),null);
+    assert.equal(parse('daily',msg,tier),null);
+  }
+});
 
 const cfg=extra=>({...api.defaults,...extra});
 test('事件后普通探险补派：受灾时不出发；平息后重算空位，针量不足仍不派',()=>{
@@ -153,6 +164,16 @@ test('手动收入前证据：缺少原状态、原房无整批、已领取奖�
   request.action={type:'claim_season',tier:1,premium:false,onlyIfFits:true};assert.equal(api.manualIncome(api.model(view),request).targets[0],1);
   request.action.onlyIfFits=false;assert.equal(api.manualIncome(api.model(view),request),null);
   request.action={type:'upgrade',roomId:1};assert.equal(api.manualIncome(api.model(view),request),null);
+});
+test('赛季批量实收按当前请求档位入账，错档与缺领取证明不入账',()=>{
+  const view=campaignView(),season=view.state.season;
+  const p={id:'season-test',kind:'season',targets:[1,2,3],vaultNo:view.vaultNo,before:{month:season.month,serverTime:now-100}};
+  const request={idempotencyKey:'season-test-002',action:{type:'claim_season',tier:2,premium:false}};
+  const read=tier=>JSON.parse(JSON.stringify(api.income(p,200,request,{view,result:{message:`赛季第 ${tier} 档已领 · 入库 120 废料、1 零件`}})));
+  assert.equal(read(2),null);
+  season.claimedFree=[1,2];
+  assert.deepEqual(read(2),{避难所废料:120,避难所零件:1});
+  assert.deepEqual(read(1),{避难所金额待核对:1});
 });
 test('收入统计核心：只解析原领取回执，支持数字顺序与千分位，不拿错误或预估金额入账',()=>{
   const view=campaignView();view.state.tutorial={claimed:[1]};
@@ -444,6 +465,41 @@ test('大世界汽水：按本所领取回执的北京时间切日，零点前�
   assert.equal(api.sodaQuota({...model,now:start-1},entries).today,null);
   assert.equal(api.sodaQuota({...model,now:start+86400000},entries).today,0);
   assert.equal(api.sodaQuota(model,[receipt,receipt]).today,null);
+});
+test('周任务保供：极寒峰前和峰中计算相同，当前倍率不叠加，余量或储备不足仍拦截',()=>{
+  const v=campaignView(),cfgQuest=cfg({explore:false,quests:true});
+  v.env.disaster={type:'deep_freeze',prepEndsAt:now+3600000,peakEndsAt:now+86400000};
+  const peak=api.model(v).demand.power*1.6;
+  const choose=rate=>{
+    const m=api.model(v);
+    return api.worldScout({...m,production:{...m.production,power:rate}},cfgQuest,{},14,{quests:true});
+  };
+  for(const start of [now+3600000,now-3600000]){
+    v.env.disaster.prepEndsAt=start;
+    const blocked=choose(peak*1.19);
+    assert.equal(blocked.choice,null);assert.equal(blocked.questCheck.safe,0);
+    assert.match(blocked.questCheck.reason,/电力产量.*20%/);
+    assert.ok(Math.abs(blocked.questCheck.shortages[0].required-peak*1.2)<1e-8);
+    assert.equal(choose(peak*1.21).choice?.kind,'quest-start');
+  }
+  v.state.resources.power=1;
+  assert.match(choose(peak*1.21).questCheck.reason,/电力两小时储备/);
+});
+test('周任务保供：已解锁电网稳压，未竣工的两格一级仓库按一份高峰负载预留',()=>{
+  const v=campaignView(),settings=cfg({explore:false,quests:true});
+  const base=api.model(v).demand.power;
+  v.env.unlockedTechs=['tech_grid_stabilizer'];
+  v.state.rooms.push({...v.state.rooms.find(r=>r.type==='storage'),id:99,floor:2,col:4,width:2,level:1,builtAt:now+1800000});
+  const required=(base+1)*1.35*1.2;
+  for(const start of [now+3600000,now-3600000]){
+    v.env.disaster={type:'deep_freeze',prepEndsAt:start,peakEndsAt:now+86400000};
+    const m=api.model(v);
+    const choose=power=>api.worldScout({...m,production:{...m.production,power}},settings,{},14,{quests:true});
+    const blocked=choose(required-.01);
+    assert.equal(blocked.choice,null);
+    assert.ok(Math.abs(blocked.questCheck.shortages.find(row=>row.key==='power').required-required)<1e-8);
+    assert.equal(choose(required+.01).choice?.kind,'quest-start');
+  }
 });
 test('大世界汽水：食水有盈余但未达20%，闲人和多人回收岗可出发，电食水岗位不动',()=>{
   const view=worldScoutReserveView(),s=view.state,flags=cfg({explore:true,sodaEfficiency:true});

@@ -80,12 +80,26 @@ test('弹窗绑定：迟到窗口仍可绑定，隐藏及旧窗口忽略，多�
 
 test('奖励精简：待领奖励判断复用已定位页签，空奖励不点击或重复查找',()=>{
   const model={state:{season:{points:0,claimedFree:[]},daily:{claimed:[]}}};let queries=0,clicks=0;
-  const context={shelterStage:1,shelterUiSkipped:new Set(),shelterUiWait:null,shelterTab(label){queries++;return {label,text:label,getAttribute:()=> 'false',click(){clicks++;}};},
+  const context={shelterStage:1,shelterVisitPeriod:{},shelterUiSkipped:new Set(),shelterUiWait:null,shelterTab(label){queries++;return {label,text:label,getAttribute:()=> 'false',click(){clicks++;}};},
     usable:()=>true,textOf:tab=>tab.text,offer(key,label,perform){perform();},schedule(){}};
   const step=vm.runInNewContext(['shelterSeasonTiers','shelterReadyTab','shelterRewardTabDue','shelterRewardStep'].map(extract).join('\n')+'\nshelterRewardStep',context);
   assert.equal(step(model),false);assert.equal(queries,2);assert.equal(clicks,0);
   context.shelterStage=1;model.state.season.points=60;queries=0;
   assert.equal(step(model),true);assert.equal(queries,1);assert.equal(clicks,1);
+});
+
+test('整条导航缺失共用十五秒，单个页签缺失仍单独等候，恢复后重新计时',()=>{
+  let now=10000,lists=0,ready=false,timeouts=0;
+  const ctx={Date:{now:()=>now},shelterVisitPeriod:{},shelterUiSkipped:new Set(),shelterUiWait:null,shelterPending:null,
+    shelterRecallWork:null,shelterWorkConfirm:null,shelterTab(label,status){status.lists=lists;return ready?{label}:null;},
+    usable:Boolean,visible:Boolean,cancelQueued(){},log:{add(){}},say(){},shelterTabTimeout(){timeouts++;},
+    shelterBlockRecover(){},shelterBlockFind(){}};
+  const tab=vm.runInNewContext(extract('shelterReadyTab')+'\nshelterReadyTab',ctx);
+  tab({},'废土');now+=15000;tab({},'废土');tab({},'避难所');
+  assert.equal(timeouts,1);assert.ok(ctx.shelterUiSkipped.has('废土'));
+  lists=1;ready=true;assert.equal(tab({},'避难所').label,'避难所');
+  ready=false;tab({},'目标');now+=15000;tab({},'目标');tab({},'避难所');
+  assert.equal(timeouts,1);now+=15000;tab({},'避难所');assert.equal(timeouts,2);
 });
 
 test('产出精简：没有满批房间时保留核对记录，无需遍历全页领取按钮',()=>{

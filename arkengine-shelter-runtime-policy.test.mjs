@@ -68,6 +68,19 @@ test('夜间慢读：跨刷新只继承本避难所五分钟内的超时窗口�
   assert.equal(load().read(),12000);api.observe(timeout);assert.equal(load().read(),18000);
   ctx.clock+=300001;assert.equal(load().read(),12000);
 });
+test('重复响应头超时仅在本页同一避难所临时延长等待，不追加请求，过期恢复',()=>{
+  const ctx={clock:1000000,shelterState:{vaultNo:9},shelterPending:null,sessionStorage:{getItem(){},setItem(){}}};
+  ctx.Date=class extends Date{static now(){return ctx.clock;}};
+  const api=vm.runInNewContext("const shelterBlockKey='blocks',shelterSpeed={windowMs:12000,until:0,fast:0};let shelterBlocks;"+
+    ['shelterBlockLedger','shelterBlockSave','shelterReadWindow','shelterReadTiming','observeShelterSpeed'].map(functionSource).join('\n')+
+    '\n({read:shelterReadWindow,observe:observeShelterSpeed})',ctx);
+  const timeout=()=>api.observe({startedAt:ctx.clock-12000,deadline:ctx.clock,cancelReason:'deadline'});
+  timeout();ctx.clock+=600000;assert.equal(api.read(),12000);
+  timeout();ctx.clock+=600000;assert.equal(api.read(),18000);
+  ctx.clock+=1200001;assert.equal(api.read(),12000);
+  timeout();ctx.clock+=600000;timeout();ctx.clock+=600000;assert.equal(api.read(),18000);
+  ctx.shelterState.vaultNo=10;assert.equal(api.read(),12000);
+});
 test('阻塞接续定时：页面静止时按最早检查点唤醒，过期项不空转，暂停时撤销定时',()=>{
   const start=1000000,context={now:start,enabled:true,pageFrozen:false,onPage:()=>true,schedule(){},
     setTimeout:(_callback,delay)=>delay,clearTimeout(){},armWakeup:at=>context.wakeAt=at,idleWakeCadence:()=>60000,
@@ -146,7 +159,7 @@ test('批准运行策略：人工、歧义、已发送、未知、旧页及账�
   }
 });
 test('批准运行策略：非必需页签超时只跳过该页，下次访问可重新检查',()=>{
-  const c={clock:0,shelterUiSkipped:new Set(),shelterUiWait:null,shelterTab:()=>null,usable:x=>Boolean(x),visible:()=>false,
+  const c={clock:0,shelterVisitPeriod:{},shelterUiSkipped:new Set(),shelterUiWait:null,shelterTab:()=>null,usable:x=>Boolean(x),visible:()=>false,
     shelterPending:null,shelterRecallWork:null,shelterWorkConfirm:null,
     cancelQueued(){},log:{add(){}},say(){},finishShelter:()=>c.finished=true};
   c.Date=class extends Date{static now(){return c.clock;}};

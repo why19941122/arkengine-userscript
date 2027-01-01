@@ -11,6 +11,7 @@ const tables=['objectState','shelterResources','shelterRooms','shelterBuildRules
 const logic=source.slice(source.indexOf('  function shelterWorkerRate('),source.indexOf('  function readShelter('));
 const api=vm.compileFunction(tables.join('\n')+'\n'+logic+`
 return {home:shelterHomeGear,outfit:shelterOutfitPlan,six:shelterSixReport,trial:shelterWorldTrial,stock:shelterSixStock,craft:shelterSixCraft,equip:shelterSixEquip,fits:shelterRewardFitsStock,model:shelterModel,develop:shelterWorldDevelopment,works:shelterPlannedWorks,rank:shelterRankExplorers,receipt:shelterRushReceipt,
+  timing:shelterWorkshopTiming,sample:shelterWorkshopSample,
   sleep:shelterSleepChoice,proof:shelterSleepEvidence,report:shelterFloorReport,personal:shelterIndividualReport,facilities:shelterFacilityReport,
   baseline:shelterResidentProgress,summary:shelterLevelReport,jobs:shelterJobReport,health:shelterHealthReport,move:shelterOrganizeSteps,
   plan:shelterWorldPlan,site:shelterBestSite,worldSite:shelterWorldSite,net:shelterNetScrap,parse:shelterProtectedFloors,worker:shelterWorldWorker,level:shelterLevelProgress,
@@ -3082,4 +3083,245 @@ test('自动休眠需同号同类原回执及独立授权，保护、工作中�
   room.upgradeQueuedAt=m.now;assert.equal(select(),null);delete room.upgradeQueuedAt;
   room.stored=1;assert.equal(select(),null);room.stored=0;
   s.residents.at(-1).roomId=room.id;assert.equal(select(),null);
+});
+
+function productionCold(v,before=3.75,duration=48) {
+  v.env.disaster={type:'deep_freeze',prepEndsAt:v.serverTime+before*3600000,peakEndsAt:v.serverTime+(before+duration)*3600000};
+  v.state.resources.power=Math.min(93870,api.model(syncWorldLevel(v)).caps.power);
+  return v;
+}
+function productionSleeper(level=1,type='water'){
+  const v=shelter(),room=addWorldFacility(v,type,33,{width:6,level,sleeping:false});
+  v.state.resources.parts=500;
+  const cfg={...tidy,sleep:true,sleepProof:{action:'set_room_sleeping',type,vault:v.vaultNo,at:v.serverTime}};
+  return {v,room,cfg,record:rushRecord(v)};
+}
+for(const before of [null,23,3.75,0,-1])test('生产优先：整层完工即可按回执节电，优先于冲级 '+before,()=>{
+  const {v,cfg,record}=productionSleeper(1,before===0?'diner':'water');
+  if(before!==null)productionCold(v,before);
+  const g=decide(v,cfg,record);
+  assert.equal(g.choice?.kind,'sleep',g.reason);
+  assert.equal(g.choice.floor,33);
+  assert.equal(api.allow(g.choice,api.model(v),cfg,record,null,v.serverTime),'');
+  assert.equal(g.choice.points,0);
+  assert.ok(g.efficiency.sleep.saving>0);
+  assert.equal(g.efficiency.sleep.status,'可节电');
+});
+test('生产优先：不借极寒放宽手动证据、房间和储备校验',()=>{
+  for(const key of ['disabled','expired','foreign','missing','power','busy','protected','partial','staff','event','layout','unconfirmed','low','stored','other']){
+    const {v,room,cfg,record}=productionSleeper(2,key==='power'?'power':'water');
+    productionCold(v);
+    if(key==='disabled')cfg.sleep=false;
+    if(key==='expired')cfg.sleepProof.at-=86400001;
+    if(key==='foreign')cfg.sleepProof.vault++;
+    if(key==='missing')delete cfg.sleepProof;
+    if(key==='busy')room.upgradeQueuedAt=v.serverTime;
+    if(key==='protected')cfg.protectedFloors=[33];
+    if(key==='partial')room.width=4;
+    if(key==='staff')v.state.residents.at(-1).roomId=room.id;
+    if(key==='event')room.incident={type:'fire'};
+    if(key==='layout')record.worldRefit={floor:33};
+    if(key==='unconfirmed')delete record.rushFloors;
+    if(key==='low')v.state.resources.power=1;
+    if(key==='stored')room.stored=1;
+    if(key==='other')v.env.disaster.type='acid_rain';
+    assert.notEqual(decide(v,cfg,record).choice?.kind,'sleep',key);
+  }
+});
+for(const type of ['armory','tailor'])test('生产优先：极寒储电足额，先给满工坊腾位，逐步复核到建台 '+type,()=>{
+  const v=productionCold(activeGearFactory(type));
+  let record={};
+  for(const action of ['split_room','move_room',...Array(6).fill('auto_merge'),'build']){
+    const g=decide(v,gearRush,record),c=g.choice;
+    assert.equal(c?.action??c?.kind,action,g.reason);
+    assert.equal(api.allow(c,api.model(v),gearRush,record,null,v.serverTime),'');
+    if(action==='build'){
+      assert.deepEqual([c.type,c.floor,c.col],['mod_bench',32,7]);
+      assert.ok(g.freezeReserve>0&&g.freezeReserve<=v.state.resources.power);
+      break;
+    }
+    if(action==='split_room'){
+      assert.ok(g.efficiency.support.some(p=>p.type===type&&!p.paired&&p.reason));
+      const low=structuredClone(v);
+      low.state.resources.power=g.freezeReserve-1;
+      assert.notEqual(api.allow(c,api.model(low),gearRush,record,null,v.serverTime),'');
+      assert.notEqual(decide(low,gearRush).choice?.layout?.target,'mod_bench');
+    }
+    record=layoutReceipt(v,c);
+  }
+});
+test('生产优先：极寒前空邻位直接建台，锁定一单费用和仓位',()=>{
+  const v=activeGearFactory('armory');
+  v.state.rooms.find(r=>r.id===8132).width=5;
+  productionCold(v);
+  const g=decide(v,gearRush);
+  assert.deepEqual([g.choice?.kind,g.choice?.type,g.choice?.floor],['build','mod_bench',32],g.reason);
+  assert.equal(api.allow(g.choice,api.model(v),gearRush,{},null,v.serverTime),'');
+  for(const p of [{worldClaims:false},{worldStaff:false},{optimize:false},{surplusGear:false},{protectedFloors:[32]},{partsReserve:v.state.resources.parts}]){
+    assert.notEqual(decide(v,{...gearRush,...p}).choice?.type,'mod_bench',JSON.stringify(p));
+  }
+});
+test('生产优先：极寒前施工仍须完整预测、两小时缓冲、两单费用及科技',()=>{
+  for(const key of ['late','active','invalid','low','off','protect','locked','budget','tech','craft','other']){
+    const v=productionCold(activeGearFactory(),key==='late'?2.01:key==='active'?0:23),cfg={...gearRush};
+    if(key==='invalid')delete v.env.disaster.peakEndsAt;
+    if(key==='low')v.state.resources.power=6000;
+    if(key==='off')cfg.worldClaims=false;
+    if(key==='protect')cfg.protectedFloors=[32];
+    if(key==='locked')v.state.residents.find(p=>p.roomId===8132).locked=true;
+    if(key==='budget')cfg.partsReserve=v.state.resources.parts;
+    if(key==='tech')v.env.unlockedTechs=v.env.unlockedTechs.filter(t=>t!=='tech_mod_bench');
+    if(key==='craft')v.state.rooms.find(r=>r.id===8132).craft={tier:6,doneAt:v.serverTime+60000};
+    if(key==='other')v.env.disaster.type='acid_rain';
+    const g=decide(v,cfg);
+    assert.notEqual(g.choice?.layout?.target,'mod_bench',key);
+    assert.notEqual(g.choice?.type,'mod_bench',key);
+  }
+});
+
+for(const before of [26,23,3.75])test('生产优先：45/38 分流到配塔补岗，复核净增产后才继续冲级 '+before,()=>{
+  const v=productionCold(hotSmelterView(),before),s=v.state,cfg={...gearRush,protectedFloors:[31]};
+  const initial=api.model(v);
+  let record={};
+  for(const action of ['split_room','move_room',...Array(5).fill('auto_merge'),'build']){
+    const g=decide(v,cfg,record),c=g.choice;
+    if(action==='split_room')assert.ok(g.efficiency.thermal.some(h=>h.heat===45&&h.cooling===38&&h.netPercent===1.04));
+    assert.equal(c?.action??c?.kind,action,g.reason);
+    assert.equal(api.allow(c,api.model(v),cfg,record,null,v.serverTime),'');
+    if(action!=='build'){record=layoutReceipt(v,c);continue;}
+    assert.equal(c.type,'cooling_tower');
+    assert.ok(g.freezeReserve<=s.resources.power);
+    addWorldFacility(v,c.type,c.floor,{id:9999,col:3,width:1,level:1});
+    const staffed=decide(v,cfg);
+    assert.deepEqual([staffed.choice?.kind,staffed.choice?.room],['assign',9999],staffed.reason);
+    s.residents.find(p=>p.id===staffed.choice.id).roomId=9999;
+    const after=api.model(v);
+    assert.ok(after.production.parts>initial.production.parts);
+    assert.ok(after.floors.filter(h=>[32,c.floor].includes(h.floor)).every(h=>h.heat<=h.cooling));
+    assert.equal(s.residents.filter(p=>s.rooms.some(r=>r.type==='smelter'&&r.id===p.roomId&&[32,c.floor].includes(r.floor))).length,10);
+  }
+});
+test('生产优先：改造期间储电或窗口变动只恢复合并，原料无人为消耗',()=>{
+  for(const stage of ['low','deadline','noTech','off']){
+    const v=productionCold(activeGearFactory()),cfg={...gearRush},record=layoutReceipt(v,decide(v,cfg).choice);
+    if(stage==='low')v.state.resources.power=1;
+    if(stage==='deadline')v.env.disaster.prepEndsAt=v.serverTime+2*3600000;
+    if(stage==='off')cfg.surplusGear=false;
+    if(stage==='noTech')v.env.unlockedTechs=v.env.unlockedTechs.filter(t=>t!=='tech_mod_bench');
+    const g=decide(v,cfg,record);
+    assert.equal(g.choice?.action,'auto_merge',g.reason);
+    assert.deepEqual(g.choice.cost,{scrap:0,parts:0});
+  }
+});
+
+for(const [name,make] of [['回收',worldLayoutView],['聚变',warmReactorView]])test('生产优先：有在建工程仍先做有净收益的'+name+'配套，再考虑下挖',()=>{
+  const v=make(),cfg={...gearRush,crafting:false,surplusGear:false};
+  v.state.resources.parts=500;
+  const first=decide(v,cfg),noDig=decide(v,{...cfg,dig:false});
+  assert.ok(first.used>0);
+  assert.equal(noDig.choice?.layout?.target||noDig.choice?.type,'cooling_tower');
+  assert.deepEqual(first.choice,noDig.choice);
+  assert.match(first.reason,/净增|净电/);
+  const resume=decide(v,{...cfg,build:false,upgrade:false});
+  assert.equal(resume.choice?.kind,'dig');
+});
+test('生产优先：已有足额六档零件仍核算冶炼直供的整批增益，禁用优化时保留原策略',()=>{
+  const v=gearPartsView(),cfg={...gearRush,surplusGear:false,crafting:false};
+  v.state.resources.parts=500;
+  const g=decide(v,cfg);
+  assert.equal(g.choice?.type,'power');
+  assert.match(g.reason,/直供.*零件 \+/);
+  assert.notEqual(decide(v,{...cfg,optimize:false}).choice?.type,'power');
+});
+test('生产优先：紧邻改装台施工时先留空，完工后才接单',()=>{
+  const v=activeGearFactory(),r=v.state.rooms.find(r=>r.id===8132);
+  r.width=5;
+  const bench=addWorldFacility(v,'mod_bench',r.floor,{id:9411,col:7,builtAt:v.serverTime+240000});
+  const craft=()=>api.craft(api.model(syncWorldLevel(v)),{scrap:9999,parts:9999});
+  assert.equal(craft(),null);
+  bench.builtAt=0;
+  assert.equal(craft()?.id,r.id);
+});
+
+test('生产优先：六档回执只比较同所同房同班组和同款式，按区间保守报告改装收益',()=>{
+  const v=activeGearFactory('tailor'),s=v.state,r=s.rooms.find(r=>r.id===8132),ledger=[];
+  r.width=5;
+  const model=()=>api.model(syncWorldLevel(v));
+  const sample=(done,lag=1000,stat='per')=>{
+    const now=v.serverTime;
+    r.craft={tier:6,outfitStat:stat,doneAt:now+done};
+    const timing=api.sample(model(),r,stat,now-lag);
+    r.craft=null;
+    return timing;
+  };
+  const check=(stat='per')=>api.timing(model(),r,stat,ledger);
+  assert.equal(check().samples,0);
+  assert.equal(sample(3600000,360001),null);
+  for(let i=0;i<2;i++){ledger.push({timing:sample(3600000)});v.serverTime+=3600000;}
+  const b=addWorldFacility(v,'mod_bench',32,{col:7,id:9210});
+  assert.equal(check().samples,0);
+  for(let i=0;i<2;i++){ledger.push({timing:sample(2700000)});v.serverTime+=2700000;}
+  assert.equal(check().samples,2);
+  assert.equal(check().savedSeconds,899);
+  assert.equal(check().seconds[0],2700);
+  assert.equal(check('str').samples,0);
+  b.unpowered=true;
+  assert.equal(check().samples,2);
+  assert.equal(check().savedSeconds,undefined);
+  b.unpowered=false;
+  s.residents.find(p=>p.roomId===r.id).roomId=null;
+  assert.equal(check().samples,0);
+  assert.equal(check().savedSeconds,undefined);
+});
+test('生产优先：可比多次六档回执显著更快时优先开快工坊，样本不足按邻接和宽度',()=>{
+  const v=activeGearFactory(),s=v.state,r=s.rooms.find(r=>r.id===8132),ledger=[];
+  const second=addWorldFacility(v,'armory',33,{id:9310,width:1,level:3});
+  s.residents.find(p=>p.roomId===r.id).roomId=second.id;
+  const model=()=>api.model(syncWorldLevel(v));
+  const next=()=>api.craft(model(),{scrap:9999,parts:999},null,0,[],ledger).id;
+  assert.equal(next(),r.id);
+  for(let i=0;i<2;i++){
+    for(const room of [r,second]){
+      room.craft={tier:6,doneAt:v.serverTime+(room===r?3600000:3000000)};
+      ledger.push({timing:api.sample(model(),room,null,v.serverTime-1000)});
+      room.craft=null;
+    }
+    if(!i)assert.equal(next(),r.id);
+    v.serverTime+=3600000;
+  }
+  assert.equal(next(),second.id);
+  v.serverTime+=8*86400000;
+  assert.equal(next(),r.id);
+});
+
+test('生产优先：极寒临界点不再预扣第二次工期，峰中和两小时内仍不接单',()=>{
+  for(const before of [0,1.99,2,2.05,23,26]){
+    const v=productionCold(activeGearFactory(),before);
+    const g=decide(v,gearRush);
+    assert.equal(!!g.efficiency.cold?.craft,before>2,String(before));
+    if(before<=2.05)assert.notEqual(g.choice?.layout?.target,'mod_bench');
+    assert.ok(g.efficiency.support.some(s=>s.type==='armory'&&!s.paired));
+  }
+});
+test('生产优先：26 小时后开始持续 48 小时的高峰，改造提交前再次核验全段电量',()=>{
+  const v=productionCold(activeGearFactory(),26),cfg=gearRush;
+  const g=decide(v,cfg);
+  assert.equal(g.choice?.layout?.target,'mod_bench');
+  assert.equal(api.allow(g.choice,api.model(v),cfg,{},null,v.serverTime),'');
+  v.state.resources.power=g.efficiency.cold.reserve-1;
+  assert.notEqual(api.allow(g.choice,api.model(v),cfg,{},null,v.serverTime),'');
+  const denied=decide(v,cfg);
+  assert.notEqual(denied.choice?.layout?.target,'mod_bench');
+  assert.equal(denied.efficiency.cold.ready,false);
+  assert.match(denied.efficiency.cold.stop,/储电/);
+});
+test('生产优先：休眠早返回也记录配套和过热；只报告同层塔、冶炼直供的核算值',()=>{
+  const {v,cfg,record}=productionSleeper();
+  const g=decide(v,cfg,record);
+  assert.equal(g.choice.kind,'sleep');
+  assert.ok(g.efficiency.support.length);
+  const hot=decide(productionCold(hotSmelterView()),gearRush);
+  const floor=hot.efficiency.thermal.find(h=>h.heat===45&&h.cooling===38);
+  assert.equal(floor.lossPercent,6.45);
+  assert.equal(floor.netPercent,1.04);
 });

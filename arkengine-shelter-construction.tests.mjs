@@ -299,14 +299,22 @@ export async function shelterConstructionTests({t,setupShelter,reloadShelter,eva
     assert.equal(await evaluate(pending),null);assert.equal(await evaluate(`${state}.constructionLedger.length`),1);
   });
   await t.test('建设撤销接续：确认控件不可用后一分钟重新核对，不误归为正常完成后闲等十五分钟',async()=>{
-    await setupShelter(scene+config());
-    await drive(`!!document.querySelector('[data-construction-dialog]')`,'construction dialog before timeout');
-    await evaluate(`[...document.querySelectorAll('[data-construction-dialog] button')].find(b=>b.textContent.startsWith('升到 ')).disabled=true;`);
-    await pulse(31000);await drive(done,'cancel unavailable construction without spending');
-    assert.deepEqual(await evaluate(calls),[]);assert.equal(await evaluate(pending),null);
-    const check=await evaluate(`(${digLogs}).filter(e=>e.type==='shelter-check').at(-1)`);
-    assert.ok(check.data.nextAt-check.at<=62000,JSON.stringify({wait:check.data.nextAt-check.at,note:check.detail}));
-    assert.match(check.detail,/原生建设按钮或费用与规划不一致，本轮不消费/);
+    for(const disabled of [true,false]){
+      await setupShelter(scene+config()+(disabled?'':'sm.wrongConstructionPrice=1;'));
+      await drive(`!!document.querySelector('[data-construction-dialog]')`,'construction dialog before timeout');
+      if(disabled)await evaluate(`[...document.querySelectorAll('[data-construction-dialog] button')].find(b=>b.textContent.startsWith('升到 ')).disabled=true;`);
+      await pulse(31000);await drive(done,'cancel unavailable construction without spending');
+      assert.deepEqual(await evaluate(calls),[]);assert.equal(await evaluate(pending),null);
+      assert.equal(await evaluate('sm.view.state.resources.scrap'),300);
+      const check=await evaluate(`(${digLogs}).filter(e=>e.type==='shelter-check').at(-1)`);
+      const cancelled=await evaluate(`(${digLogs}).filter(e=>e.type==='shelter-construction-cancelled')`);
+      assert.equal(cancelled.length,1);
+      assert.equal(cancelled[0].data.quoteDisabled,disabled);
+      assert.equal(cancelled[0].data.upgradeMissing,false);
+      assert.ok(check.data.nextAt>check.at&&check.data.nextAt-check.at<=62000,JSON.stringify({wait:check.data.nextAt-check.at,note:check.detail}));
+      if(disabled)assert.equal(check.detail,'升级报价相符，原生按钮仍禁用，本次未提交');
+      else assert.equal(check.detail,'原生建设按钮或费用与规划不一致，本轮不消费');
+    }
   });
 
   await t.test('运行修复浏览器：建设窗口已打开时跨过访问时限，先确认当前项目再返回',async()=>{

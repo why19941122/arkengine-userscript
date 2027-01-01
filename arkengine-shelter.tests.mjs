@@ -515,6 +515,18 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     assert.deepEqual(await evaluate('sm.calls.map(a=>a.type)'),['collect_all']);
     assert.equal(await evaluate(`JSON.parse(sessionStorage.getItem('arkengine:auto-shelter:blocks:v1')).rows.some(r=>r.kind==='tabs')`),false);
   });
+  await t.test('避难所页签等待：唯一可见标题标注导航时正常领取，冲突标注不操作',async()=>{
+    for(const conflict of [false,true]){
+      await setupShelter(`${quiet}sm.view.state.rooms[0].stored=30;
+        const render=renderShelter;window.renderShelter=()=>{render();
+          const list=game.querySelector('[role="tablist"]');game.querySelector('h1').id='vault-heading';
+          list.setAttribute('aria-labelledby','vault-heading');list.removeAttribute('aria-label');
+          if(${conflict})list.setAttribute('aria-label','其他功能');
+        };`);
+      await drive(done,'verify labeled navigation',80);
+      assert.deepEqual(await evaluate('sm.calls.map(a=>a.type)'),conflict?[]:['collect_all']);
+    }
+  });
   await t.test('避难所页签等待：持续缺失只等十五秒，记录未检查产出并返回远征，不连续请求',async()=>{
     await setupShelter(`${quiet}${diagnostics}sm.view.state.rooms[0].stored=30;${lateTab('避难所')}
       sm.patrolReads=0;const read=window.fetch;window.fetch=(url,options)=>{

@@ -175,6 +175,25 @@ export async function shelterExplorationTests({t,setupShelter,reloadShelter,eval
     await drive('sm.calls.some(c=>c.type==="explore_claim")','recheck after fresh wasteland tab');
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="explore_claim").length'),1);
   });
+  await t.test('返程同步：已到家但领取禁用时不误报恢复，启用后只领一次',async()=>{
+    const recoveries=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events
+      .filter(e=>e.type==='shelter-block-recovered'&&e.data.kind==='returning'&&e.data.reason==='native-arrived').length`;
+    await setupShelter(`${claimOnly}const show=renderShelter;sm.stage=0;window.renderShelter=()=>{show();
+      if(sm.tab==='废土')for(const badge of game.querySelectorAll('li p'))if(badge.textContent==='到家了'){
+        if(!sm.stage)badge.textContent='返程中';
+        if(sm.stage===1)badge.closest('li').querySelector('button').disabled=true;
+      }};`);
+    await drive(done,'returning');
+    await evaluate(`clock=${state}.nextAt+1;sm.stage=1;sm.view.state.lastSettledAt=clock;`);await pulse();
+    await drive("sm.tab==='废土'&&!!game.querySelector('li button:disabled')",'waiting for claim control');
+    await pulse(1000);
+    assert.equal(await evaluate(recoveries),0);
+    assert.deepEqual(await evaluate('sm.calls'),[]);
+    await evaluate('sm.stage=2;renderShelter()');await pulse();
+    await drive(`${done}&&sm.view.state.explorers.length===0`,'late claim control');
+    assert.equal(await evaluate(recoveries),1);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['explore_claim']);
+  });
   await t.test('阻塞恢复：同一返程跨刷新不反复查徽标，真实归家时间更新后改约',async()=>{
     const events=`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events`;
     await setupShelter(`${scene}${flag}sm.fixtureSearch=location.search;const render=renderShelter;window.renderShelter=()=>{render();
