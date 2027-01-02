@@ -422,6 +422,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       throw Error(e.message+' '+JSON.stringify(await diagnose()));
     }
   };
+  const standaloneCampaign=`localStorage.setItem('arkengine:auto-shelter:staff:v1','off');`;
   const scene=(flags={},extra='')=>`sm.view=${JSON.stringify(campaignView())};sm.view.serverTime=clock;sm.view.state.lastSettledAt=clock;
     sm.fixtureSearch=location.search;sm.tutorial=false;sm.dailyIncomplete=true;sm.achievementIncomplete=true;const s=sm.view.state;
     localStorage.setItem('${key}',JSON.stringify(${JSON.stringify({...defaults,...flags})}));${extra}`;
@@ -2724,10 +2725,34 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate(pending),null);
   });
 
-  await t.test('原工程额度供电等待浏览器：等待额度不为备选补电，跨刷新保留目标，恢复后原生升级只扣一次费',async()=>{
-    await setupShelter(workshopPowerChainScene('arkengine-shelter-funded-power-wait.fixture.json')+`
+  // 同一原工程分别验证持续下挖的库存准入和普通升级的滚动额度。
+  const fundedProject52=dig=>workshopPowerChainScene('arkengine-shelter-funded-power-wait.fixture.json',dig)+`
       const budget=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));budget.budgetMode='daily';
-      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(budget));`);
+      localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(budget));`;
+  const confirmOneDig52=async()=>{
+    const result=await evaluate(`({work:sm.calls.filter(c=>['build','upgrade','dig','claim_objective'].includes(c.type)).map(c=>c.type),
+      depth:sm.view.state.depth,floor:sm.view.state.digging?.floor,spent:sm.beforeDig52-sm.view.state.resources.scrap,
+      ledger:${state}.constructionLedger.filter(e=>!sm.oldBills52.includes(e.id)).map(e=>[e.scrap,e.parts])})`);
+    assert.deepEqual(result.work,['dig']);
+    assert.equal(result.floor,result.depth+1);
+    const cost=Math.ceil(120*result.floor**1.4);
+    assert.equal(result.spent,cost);
+    assert.deepEqual(result.ledger,[[cost,0]]);
+    assert.equal(await evaluate(pending),null);
+    await reloadCampaign();await settle('ongoing dig no repeat');
+    assert.equal(await evaluate('sm.calls.filter(c=>c.type==="dig").length'),1);
+    assert.equal(await evaluate(pending),null);
+  };
+  const beforeDig52=`sm.beforeDig52=sm.view.state.resources.scrap;sm.oldBills52=(${state}?.constructionLedger||[]).map(e=>e.id);`;
+  await t.test('持续下挖与升级：原工程额度等待时优先开挖，保留原目标和备料记录',async()=>{
+    await setupShelter(fundedProject52(true)+beforeDig52);
+    await settle('funded project before dig');
+    await confirmOneDig52();
+    assert.equal(await evaluate(`${state}.campaign.materials.id`),4);
+    assert.equal(await evaluate('sm.calls.filter(c=>c.type==="upgrade"||c.type==="build").length'),0);
+  });
+  await t.test('原工程额度供电等待浏览器：等待额度不为备选补电，跨刷新保留目标，恢复后原生升级只扣一次费',async()=>{
+    await setupShelter(fundedProject52(false));
     await settle('funded material project awaits rolling budget');
     assert.equal(await evaluate('sm.calls.filter(c=>["build","upgrade","dig"].includes(c.type)).length'),0,JSON.stringify(await diagnose()));
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign"&&c.roomId===1).length'),0);
@@ -3852,8 +3877,25 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='safety_inspection').length`),1);
     assert.equal(await evaluate(pending),null);
   });
+  await t.test('1.20.51 普通巡检和默认补岗分别核对，按原单归档观察到的岗位',async()=>{
+    await setupShelter(inspectionScene());await settle('inspection with employment');
+    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['safety_inspection','assign']);
+    assert.deepEqual(await evaluate(`sm.view.state.residents`),await evaluate(`sm.inspectionBaseline.residents.map(p=>
+      p.id===sm.calls[1].residentId?{...p,roomId:sm.calls[1].roomId}:p)`));
+    assert.deepEqual(await evaluate('sm.view.state.resources'),await evaluate('sm.inspectionBaseline.resources'));
+    assert.equal(await evaluate(pending),null);
+    const log=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>e.type.startsWith('shelter-'))`);
+    assert.deepEqual(log.filter(e=>e.type==='shelter-confirmed').map(e=>e.data.kind),['inspection']);
+    const archive=await evaluate(`${state}.assignmentRecovery`);
+    assert.equal(archive.outcome,'target-observed');
+    assert.equal(archive.original.result.outcome,'ok');
+    const observed=log.filter(e=>e.type==='shelter-assignment-reconciled').map(e=>e.data);
+    assert.deepEqual(observed.map(e=>[e.operation,e.residentId,e.targetRoom]),[[archive.original.id,...archive.original.targets]]);
+    assert.equal(log.find(e=>e.type==='shelter-check').data.confirmedActions,1);
+  });
   await t.test('安全巡检：无消耗推进两次目标，冷却预约后领取奖励且刷新不重做',async()=>{
-    await setupShelter(inspectionScene());await settle('first safety inspection');
+    // 独立验证巡检的零消耗和人员不变。另一个场景保留默认自动补岗并核对原单与目标岗位。
+    await setupShelter(inspectionScene(`localStorage.setItem('arkengine:auto-shelter:staff:v1','off');`));await settle('first safety inspection');
     assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='safety_inspection').length`),1);
     assert.equal(await evaluate(pending),null);
     assert.deepEqual(await evaluate('sm.view.state.resources'),await evaluate('sm.inspectionBaseline.resources'));
@@ -4609,14 +4651,34 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate('sm.view.state.daily.claimed.length'),3);
     await reloadCampaign();await settle('daily already claimed');assert.equal(await evaluate(`sm.calls.filter(a=>a.type==='claim_objective').length`),3);
   });
+  const dailyUpgrade52=(limit,dig,build=true)=>scene({dailyGoals:true},`${dailyScene}${constructionSettings(dig)}
+        const cfg=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));cfg.scrapLimit=${limit};cfg.build=${build};
+        localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(cfg));
+        s.rooms.find(r=>r.id===4).level=2;s.residents[4].roomId=4;s.residents[5].roomId=5;s.resources.parts=15;`);
+  for(const limit of [0,10000])await t.test('持续下挖与升级：差一次建设也先挖一层，未到账日奖不入账，额度'+limit,async()=>{
+    await setupShelter(dailyUpgrade52(limit,true)+beforeDig52);
+    await settle('daily goal before dig '+limit);
+    await confirmOneDig52();
+    assert.ok(!await evaluate(`sm.calls.some(a=>a.type==='claim_objective')`));
+  });
+  await t.test('每日目标浏览器：差一次建设，允许新建时采用低成本的废料回收站，不预领日奖',async()=>{
+    await setupShelter(dailyUpgrade52(10000,false)+beforeDig52);await settle('daily least cost development');
+    assert.deepEqual(await evaluate(`sm.calls.filter(c=>['build','upgrade','dig','claim_objective'].includes(c.type)).map(c=>[c.type,c.room])`),[['build','scrap']]);
+    // 已有一格回收站，新建按 80 × 1.2 的原生报价计费。
+    assert.equal(await evaluate('sm.beforeDig52-sm.view.state.resources.scrap'),96);
+    assert.deepEqual(await evaluate(`${state}.constructionLedger.map(e=>[e.scrap,e.parts])`),[[96,0]]);
+    assert.equal(await evaluate(pending),null);
+    await setupShelter(dailyUpgrade52(0,false)+beforeDig52);await settle('unfunded daily development');
+    assert.ok(!await evaluate(`sm.calls.some(c=>['build','upgrade','dig','claim_objective'].includes(c.type))`));
+    assert.equal(await evaluate('sm.beforeDig52-sm.view.state.resources.scrap'),0);
+    assert.equal(await evaluate(pending),null);
+  });
   await t.test('每日目标浏览器：差一次建设优先有效升级，零预算不靠未到账奖励开工',async()=>{
     for(const limit of [0,10000]){
-      await setupShelter(scene({dailyGoals:true},`${dailyScene}${construction}
-        const cfg=JSON.parse(localStorage.getItem('arkengine:auto-shelter:construction:v1'));cfg.scrapLimit=${limit};
-        localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(cfg));
-        s.rooms.find(r=>r.id===4).level=2;s.residents[4].roomId=4;s.residents[5].roomId=5;s.resources.parts=15;`));
+      await setupShelter(dailyUpgrade52(limit,false,false));
       await settle('daily useful construction '+limit);
-      const count=await evaluate(`sm.calls.filter(a=>a.type==='upgrade').length`);assert.equal(count,limit===0?0:1);
+      const count=await evaluate(`sm.calls.filter(a=>a.type==='upgrade').length`);assert.equal(count,limit===0?0:1,JSON.stringify(await evaluate(`({work:sm.calls.map(a=>[a.type,a.roomId,a.room]),note:${state}.note,
+        projects:${state}.constructionNote,staff:${state}.staffNote,campaign:${state}.campaignNote?.slice(0,260)})`)));
       assert.ok(!await evaluate(`sm.calls.some(a=>a.type==='dig'||a.type==='claim_objective')`));
     }
   });
@@ -5491,6 +5553,43 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
   const worldScout=`sm.view.drops.minMinutes=120;sm.view.env.unlockedTechs=[];sm.ui20261121=true;
     s.rooms.push({...s.rooms[0],id:110,type:'cooling_tower',floor:3,col:3,level:1});`;
   const scoutFlags={explore:true,sodaEfficiency:true};
+  const coldScout=worldScout+`s.resources.power=6000;
+    sm.view.env.disaster={type:'deep_freeze',prepEndsAt:clock-3600000,peakEndsAt:clock+3*3600000};
+    localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
+    localStorage.setItem('arkengine:auto-shelter:staff:v1','production');
+    localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify({worldGrowth:true,worldClaims:true,
+      worldStaff:true,worldLife:true,growthMode:'rush',peakProduction:true,build:false,dig:false,upgrade:false,
+      budgetMode:'stock',scrapReserve:0,partsReserve:0,scrapLimit:0,partsLimit:0}));`;
+  await t.test('1.20.51 极寒巡检后无目标角标仍按实际进度领一笔，刷新不重领',async()=>{
+    await setupShelter(inspectionScene(coldScout+`s.daily.counters.incident=1;sm.dailyIncomplete=true;`));
+    await settle('peak inspection and reward');
+    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['safety_inspection','claim_objective']);
+    await reloadCampaign();await settle('peak inspection recheck');
+    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['safety_inspection','claim_objective']);
+    assert.equal(await evaluate(pending),null);
+  });
+  await t.test('1.20.51 极寒储电不足，保留待办快照和阻塞原因，禁止消耗',async()=>{
+    await setupShelter(scene(scoutFlags,coldScout+sodaReturn+`s.resources.power=1;`));
+    await settle('peak stop with tasks');
+    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),[]);
+    const audit=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>e.type==='shelter-check').at(-1)?.data.worldTasks`);
+    assert.match(audit.peakStop,/储电不足/);
+    assert.equal(audit.dig.status,'idle');
+    assert.equal(audit.explore.trips[0].status,'returned');
+    assert.equal(audit.explore.trips[0].id,101);
+    assert.equal(audit.explore.active,1);
+    assert.equal(audit.dig.enabled,false);
+    assert.ok(audit.rewards);
+  });
+  await t.test('1.20.51 极寒普通废土到家领取、补派、刷新到点召回',async()=>{
+    await setupShelter(scene(scoutFlags,coldScout+sodaReturn+'sm.sodaAmount=0;'));
+    await settle('peak return and refill');
+    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['explore_claim','explore_start']);
+    await reloadCampaign();await settle('peak reload');
+    await pulse(await evaluate('sm.view.state.explorers[0].startedAt+7201000-clock'));
+    await drive(`sm.calls.some(c=>c.type==='explore_recall')&&${pending}===null`,'peak timed recall');
+    assert.deepEqual(await evaluate('sm.calls.map(c=>c.type)'),['explore_claim','explore_start','explore_recall']);
+  });
   await t.test('旧版救援：设置显示仅普通布局，保存其他选项不自动授权大世界，明确勾选后才开启',async()=>{
     await setupShelter(scene(scoutFlags,worldScout+`s.rooms[0].incident={kind:'fire'};`));
     await settle('legacy world rescue permission');
@@ -5906,7 +6005,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate(`JSON.parse(localStorage.getItem('${key}')).explore`),false);
   });
   await t.test('综合调度浏览器：普通出发绑定人选区域补给，保存原探险身份',async()=>{
-    await setupShelter(scene({explore:true}));await drive(done,'normal explorer starts');
+    await setupShelter(scene({explore:true},standaloneCampaign));await drive(done,'normal explorer starts');
     const calls=await evaluate('sm.calls');assert.equal(calls.length,1);assert.deepEqual({...calls[0],idempotencyKey:undefined},{type:'explore_start',residentId:5,tier:0,stimpaks:2,abyss:false,idempotencyKey:undefined});
     assert.equal(await evaluate(pending),null);assert.equal(await evaluate(`${state}.campaign.trips.length`),1);
   });
@@ -6104,20 +6203,20 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate('sm.view.state.residents.filter(p=>p.roomId===30).length'),2);
   });
   await t.test('综合调度浏览器：出发随机等待时暂停，尚未发送的动作撤销',async()=>{
-    await setupShelter(scene({explore:true}));await drive(`/随机等待.*普通探险区域/.test(${panel}.getElementById('status').textContent)`,'departure queued');
+    await setupShelter(scene({explore:true},standaloneCampaign));await drive(`/随机等待.*普通探险区域/.test(${panel}.getElementById('status').textContent)`,'departure queued');
     await evaluate(`${panel}.getElementById('shelter-toggle').click()`);await pulse(15000);assert.deepEqual(await evaluate('sm.calls'),[]);assert.equal(await evaluate(pending),null);
   });
   await t.test('综合调度浏览器：深渊已勾选不替用户改动或消费',async()=>{
-    await setupShelter(scene({explore:true},'sm.abyss=true;'));await drive(done,'preserve abyss');assert.deepEqual(await evaluate('sm.calls'),[]);assert.equal(await evaluate('sm.abyss'),true);
+    await setupShelter(scene({explore:true},standaloneCampaign+'sm.abyss=true;'));await drive(done,'preserve abyss');assert.deepEqual(await evaluate('sm.calls'),[]);assert.equal(await evaluate('sm.abyss'),true);
     assert.match(await evaluate(`${state}.campaignNote`),/深渊选项/);assert.doesNotMatch(await evaluate(`${state}.note`),/上限/);
   });
   await t.test('综合调度浏览器：未知出发跨刷新不重发，五分钟只读等待并返回远征',async()=>{
-    await setupShelter(scene({explore:true},`sm.mode='unknown';`));await drive('sm.calls.length===1','unknown departure');
-    const first=await evaluate(pending);await reloadShelter();await drive(done,'unknown persisted');
+    await setupShelter(scene({explore:true},standaloneCampaign+`sm.mode='unknown';`));await drive('sm.calls.length===1','unknown departure');
+    const first=await evaluate(pending);assert.equal(first.kind,'explore-start');await reloadShelter();await drive(done,'unknown persisted');
     assert.equal(await evaluate('sm.calls.length'),1);assert.equal(await evaluate(`${pending}.id`),first.id);assert.equal(await evaluate(`${state}.pendingReadOnly`),first.id);
   });
   await t.test('综合调度浏览器：原生动作被改成付费深渊时请求发送前拦住',async()=>{
-    await setupShelter(scene({explore:true},`window.shelterTransport=(u,o)=>{const body=JSON.parse(o.body);body.action.abyss=true;return fetch(u,{...o,body:JSON.stringify(body)});};`));
+    await setupShelter(scene({explore:true},standaloneCampaign+`window.shelterTransport=(u,o)=>{const body=JSON.parse(o.body);body.action.abyss=true;return fetch(u,{...o,body:JSON.stringify(body)});};`));
     await drive(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')==='false'`,'changed departure blocked');
     assert.deepEqual(await evaluate('sm.calls'),[]);assert.equal(await evaluate(`${pending}.kind`),'explore-start');
   });
@@ -6125,9 +6224,51 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     s.explorers=[{id:11,residentId:5,tier:0,abyss:false,startedAt:clock-6*3600000,recalledAt:null,returnAt:null,stimpaks:2,loot:{scrap:0,parts:0,stimpak:0,items:[]}}];
     localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'待检查',campaign:{roles:[],trips:[{id:11,resident:5,at:clock-6*3600000,hours:6}],attempts:[],heals:[],trainingRest:[]}}));`;
   await t.test('综合调度浏览器：到时只召回原普通探险，经原生确认并保存成功回执',async()=>{
-    await setupShelter(scene({explore:true},trip));await drive(done,'recall owned trip');
+    await setupShelter(scene({explore:true},standaloneCampaign+trip));await drive(done,'recall owned trip');
     assert.deepEqual(await evaluate('sm.calls.map(a=>a.type)'),['explore_recall']);assert.equal(await evaluate(pending),null);
     assert.ok(await evaluate('sm.view.state.explorers[0].returnAt>clock'));
+  });
+  // 上面的独立用例只核验探险。这里保留人员管理的真实缺省值，同时核验两条链路及动作顺序。
+  for(const [label,edit] of [
+    ['普通出发',''],['深渊已勾选','sm.abyss=true;'],['召回',trip],['等待期暂停',''],
+    ['篡改出发',`window.shelterTransport=(u,o)=>{const body=JSON.parse(o.body);
+      if(body.action.type==='explore_start')body.action.abyss=true;
+      return fetch(u,{...o,body:JSON.stringify(body)});};`],
+    ['出发存储失败',`const save53=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(k,v){if(k==='arkengine:auto-shelter:pending:v1'&&JSON.parse(v)?.campaignKey)throw Error('fixture storage full');
+        return save53.call(this,k,v);};`]
+  ])await t.test('默认补岗联动：'+label+'不混用出发与调岗回执',async()=>{
+    await setupShelter(scene({explore:true},edit));
+    const blocked=label==='篡改出发'||label==='出发存储失败';
+    if(blocked)await drive("localStorage.getItem('arkengine:auto-shelter:enabled:v1')==='false'",label);
+    else if(label==='等待期暂停'){
+      await drive(`/随机等待.*普通探险区域/.test(${panel}.getElementById('status').textContent)`,'waiting for departure');
+      await evaluate(`${panel}.getElementById('shelter-toggle').click()`);await pulse(15000);
+    }else await drive(done,label);
+    const rows=await evaluate('sm.calls.map(a=>[a.type,a.residentId,a.roomId,a.explorerId])');
+    const job=['assign',6,4,null];
+    assert.deepEqual(rows,label==='召回'?[['explore_recall',null,null,11],job]:
+      label==='普通出发'?[job,['explore_start',5,null,null]]:[job]);
+    if(blocked)assert.equal(await evaluate(`${pending}.kind`),'explore-start');
+    else assert.equal(await evaluate(pending),null);
+    if(label==='深渊已勾选')assert.equal(await evaluate('sm.abyss'),true);
+    if(label==='普通出发'){
+      assert.deepEqual(await evaluate('sm.calls.filter(a=>a.type==="explore_start").map(a=>[a.tier,a.stimpaks,a.abyss])'),[[0,2,false]]);
+      assert.equal(await evaluate(`${state}.campaign.trips.length`),1);
+    }
+    if(label==='召回')assert.ok(await evaluate('sm.view.state.explorers[0].returnAt>clock'));
+  });
+  for(const change of [false,true])await t.test('默认补岗联动：'+(change?'拦截被更换的周任务队员':'全角姓名按实际周任务队员出发'),async()=>{
+    await setupShelter(scene({quests:true},`s.residents[4].name='居民Ａ';s.residents[5].name='居民Ｂ';
+      window.shelterTransport=(u,o)=>{const body=JSON.parse(o.body);
+        if(body.action.type==='quest_start'&&${change})body.action.team=[1,2];
+        return fetch(u,{...o,body:JSON.stringify(body)});};`));
+    await drive(change?"localStorage.getItem('arkengine:auto-shelter:enabled:v1')==='false'":done,'quest after staffing');
+    const rows=await evaluate('sm.calls.map(a=>[a.type,a.residentId,a.roomId,a.team])');
+    assert.deepEqual(rows,change?[['assign',5,4,null]]:[['assign',5,4,null],['quest_start',null,null,[4,6]]]);
+    if(change)assert.equal(await evaluate(`${pending}.kind`),'quest-start');
+    else assert.equal(await evaluate(pending),null);
+    assert.equal(await evaluate(`${state}.campaign?.attempts?.length??0`),change?0:1);
   });
   await t.test('普通废土召回拒绝：400解除等待并退避，刷新后重新核对只成功召回一次',async()=>{
     await setupShelter(scene({explore:true},trip+rejectExpedition('explore_recall')));
@@ -6867,8 +7008,15 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.ok(await evaluate(`${state}.campaign.trainingRest.some(r=>r.id===${role.id})`));
     assert.notEqual(await evaluate(`sm.view.state.residents.find(p=>p.id===${role.id}).roomId`),30);
   });
+  const trainingBuild=`${constructionSettings(false)}s.residents[4].stats.end=3;s.residents[4].hp=120;`;
+  await t.test('默认补岗联动：生产发展先补回收，缺训练室时不按战斗短板抢建',async()=>{
+    await setupShelter(scene({training:true,trainTarget:9},trainingBuild));
+    await drive(done,'staff development before combat training');
+    assert.deepEqual(await evaluate('sm.calls.filter(a=>a.type==="build").map(a=>a.room)'),['scrap']);
+    assert.equal(await evaluate(pending),null);
+  });
   await t.test('综合调度浏览器：训练室绑定短板属性建造，仍遵守建设额度',async()=>{
-    await setupShelter(scene({training:true,trainTarget:9},`${constructionSettings(false)}s.residents[4].stats.end=3;s.residents[4].hp=120;`));
+    await setupShelter(scene({training:true,trainTarget:9},standaloneCampaign+trainingBuild));
     await drive(done,'build training stat');const calls=await evaluate('sm.calls');
     assert.equal(calls.filter(c=>c.type==='build').length,1);assert.equal(calls.find(c=>c.type==='build').room,'training');
     assert.equal(calls.find(c=>c.type==='build').trainStat,'end');assert.equal(await evaluate(pending),null);
@@ -6987,6 +7135,15 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate('sm.view.state.residents.find(p=>p.id===6).training'),.9);
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="assign"&&[3,4,5].includes(c.residentId)).length'),0);
   });
+  for(const limited of [false,true])await t.test('现行广播策略：旧配置不能恢复主动招募，'+(limited?'缺水时':'供给足够时')+'刷新也不调人',async()=>{
+    await setupShelter(radioSupplyScene(`localStorage.setItem('arkengine:auto-shelter:population:v1','7');${limited?'s.resources.water=43;':''}`));
+    await settle('no broadcasts from old config');
+    await reloadCampaign();await settle('no broadcasts after reload');
+    assert.equal(await evaluate(`${panel}.getElementById('shelter-campaign-radio').checked`),false);
+    assert.deepEqual(await evaluate('sm.calls.filter(a=>a.type==="assign"&&a.roomId===30)'),[]);
+    assert.equal(await evaluate(`${state}.campaign?.roles?.some(r=>r.role==='radio')??false`),false);
+    assert.equal(await evaluate(pending),null);
+  });
   await t.test('综合调度浏览器：电台达到目标后释放已记录值班',async()=>{
     await setupShelter(radioSupplyScene());
     await drive(done,'radio staffing');assert.ok(await evaluate(`${state}.campaign.roles.some(r=>r.role==='radio')`));
@@ -6995,24 +7152,24 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.ok(await evaluate('sm.calls.some(a=>a.type==="assign"&&a.roomId===null)'));
   });
   await t.test('综合调度浏览器：队员变更不是顺序变化，绑定请求发送前拒绝',async()=>{
-    await setupShelter(scene({quests:true},`window.shelterTransport=(u,o)=>{const body=JSON.parse(o.body);body.action.team=[1,2];return fetch(u,{...o,body:JSON.stringify(body)});};`));
+    await setupShelter(scene({quests:true},standaloneCampaign+`window.shelterTransport=(u,o)=>{const body=JSON.parse(o.body);body.action.team=[1,2];return fetch(u,{...o,body:JSON.stringify(body)});};`));
     await drive(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')==='false'`,'changed team blocked');assert.deepEqual(await evaluate('sm.calls'),[]);
     assert.equal(await evaluate(`${pending}.kind`),'quest-start');
   });
   await t.test('综合调度浏览器：保存出发请求键失败时不发送且保留原待确认记录',async()=>{
-    await setupShelter(scene({explore:true},`const original=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k==='arkengine:auto-shelter:pending:v1'&&JSON.parse(v)?.campaignKey)throw Error('fixture storage full');return original.call(this,k,v);};`));
+    await setupShelter(scene({explore:true},standaloneCampaign+`const original=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k==='arkengine:auto-shelter:pending:v1'&&JSON.parse(v)?.campaignKey)throw Error('fixture storage full');return original.call(this,k,v);};`));
     await drive(`localStorage.getItem('arkengine:auto-shelter:enabled:v1')==='false'`,'campaign key write blocked');
     assert.deepEqual(await evaluate('sm.calls'),[]);assert.equal(await evaluate(`${pending}.kind`),'explore-start');
   });
   await t.test('综合调度浏览器：未知队伍出发跨刷新不补发、不误计成功次数',async()=>{
-    await setupShelter(scene({quests:true},`sm.mode='unknown';`));await drive('sm.calls.length===1','unknown quest start');
-    const first=await evaluate(`${pending}.id`);await reloadShelter();await drive(done,'unknown quest recovery');
+    await setupShelter(scene({quests:true},standaloneCampaign+`sm.mode='unknown';`));await drive('sm.calls.length===1','unknown quest start');
+    assert.equal(await evaluate(`${pending}.kind`),'quest-start');const first=await evaluate(`${pending}.id`);await reloadShelter();await drive(done,'unknown quest recovery');
     assert.equal(await evaluate('sm.calls.length'),1);assert.equal(await evaluate(`${pending}.id`),first);assert.equal(await evaluate(`${state}.campaign?.attempts?.length??0`),0);
   });
   await t.test('综合调度浏览器：全角名字仍按原队员绑定，召回窗口规范化后可核对',async()=>{
-    await setupShelter(scene({quests:true},`s.residents[4].name='居民Ａ';s.residents[5].name='居民Ｂ';`));await settle('normalized quest names');
+    await setupShelter(scene({quests:true},standaloneCampaign+`s.residents[4].name='居民Ａ';s.residents[5].name='居民Ｂ';`));await settle('normalized quest names');
     assert.equal(await evaluate('sm.calls[0].type'),'quest_start');
-    await setupShelter(scene({explore:true},`${trip}s.residents[4].name='居民Ａ';`));await settle('normalized recall name');
+    await setupShelter(scene({explore:true},standaloneCampaign+`${trip}s.residents[4].name='居民Ａ';`));await settle('normalized recall name');
     assert.equal(await evaluate('sm.calls[0].type'),'explore_recall');
   });
   await t.test('综合调度浏览器：电台为下一人口预留供应，当前够用也不提前招募',async()=>{

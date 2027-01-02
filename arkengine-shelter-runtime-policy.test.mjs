@@ -92,7 +92,7 @@ test('阻塞接续定时：页面静止时按最早检查点唤醒，过期项�
     shelterWorkConfirm:{waitControl:'confirm',visibleWaitAt:start,controlWaitAt:start},shelterBuildWork:null,
     shelterRecallWork:null,shelterSocialWork:null,shelterRescueWork:null};
   context.Date=class extends Date{static now(){return context.now;}};
-  const arm=vm.runInNewContext(functionSource('scheduleNextEvent')+'\nscheduleNextEvent',context);
+  const arm=vm.runInNewContext(functionSource('stockVisitAt')+functionSource('scheduleNextEvent')+'\nscheduleNextEvent',context);
   for(const elapsed of [5000,7000,15000,21000,28000,32001,36000,60000,62001]){
     arm();assert.equal(context.wakeAt,start+elapsed);assert.equal(context.schedule.nextTimer,context.wakeAt-context.now);
     context.now=context.wakeAt;

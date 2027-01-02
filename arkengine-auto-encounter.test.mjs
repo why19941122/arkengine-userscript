@@ -1315,6 +1315,25 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
       await pulse(4000);
       assert.equal(await evaluate(farmCalls('harvest')+'.length'),1);
     });
+    await t.test('1.20.50 空田接口12、田地6、顶栏9，重挂后回访只刷新一次，新文档复读后种满',async()=>{
+      await setupFarm(`addRuns(6);fm.stamina=12;fm.headerStamina=9;
+        const show=renderFarm;window.renderFarm=()=>{show();
+          game.querySelector('[title^="每 "]').textContent='体力 6/100（4:00 恢复 1 点）';
+        };`,'/farm');
+      await drive(`location.pathname==='/activities/expedition'&&${farmState}.reopenCount===0`,'plots remounted',42);
+      assert.equal(await evaluate(farmCalls('plant')+'.length'),0);
+      await evaluate(`clock=${farmState}.nextAt;renderExp();`);
+      const snapshot=await evaluate('({fm,model,clock})');
+      await drive("!document.getElementById('ark-auto-expedition')",'one reload after revisit',35);
+      await until(()=>evaluate("typeof renderFarm==='function'&&!document.getElementById('ark-auto-expedition')"),'fresh document');
+      assert.ok(await evaluate("sessionStorage.getItem('arkengine:auto-farm:stamina-sync:v1')"));
+      await evaluate(`Object.assign(window,${JSON.stringify(snapshot)});Math.random=()=>0;renderFarm();`);
+      await evaluate(source);
+      await drive('fm.crops.length===12','plant from fresh snapshot',50);
+      await pulse(5000);
+      assert.equal(await evaluate(farmCalls('plant')+'.length'),1);
+      assert.equal(await evaluate("sessionStorage.getItem('arkengine:auto-farm:stamina-sync:v1')"),null);
+    });
     await t.test('体力同步：低顶栏重开后仍过旧，逐次退避，重读接口也不足时不收获',async()=>{
       await setupFarm(`addRuns(6);fm.headerStamina=5;fm.stamina=25;
         fm.crops=Array.from({length:12},(_,i)=>({plot:i+1,key:'crop-0',name:'小麦',at:clock-1}));
@@ -1471,14 +1490,14 @@ test('单页奇遇、秘境、远征与农场：真实 Chromium DOM 集成检查
     await t.test('体力恢复核对：已知来源的刷新仍是旧值时逐次延长复查，恢复后只种一次',async()=>{
       await setupFarm(`addRuns(6);fm.stamina=46;window.restoreFarm=renderFarm;${staleFarmStamina}
         sessionStorage.setItem('arkengine:auto-farm:stamina-sync:v1',JSON.stringify({at:clock-1000,reloadFrom:'previous-page'}));`, '/farm');
-      for(const [index,minutes] of [1,2].entries()){
+      for(const [index,minutes] of [1,2,2,2].entries()){
         await drive(`location.pathname==='/activities/expedition'&&${farmState}.reopenCount===${index+1}`,'stale stamina yields');
         const wait=await evaluate(`${farmState}.nextAt-clock`);
         assert.ok(wait<=minutes*60000&&wait>=minutes*60000-10000);
         assert.equal(await evaluate(farmCalls('plant')+'.length'),0);
         assert.equal(await evaluate("sessionStorage.getItem('arkengine:auto-farm:stamina-sync:v1')"),null);
         assert.notEqual(await evaluate("localStorage.getItem('arkengine:auto-farm:enabled:v1')"),'false');
-        await evaluate(`clock=${farmState}.nextAt;${index?'window.renderFarm=restoreFarm;':''}renderExp();`);
+        await evaluate(`clock=${farmState}.nextAt;${index===3?'window.renderFarm=restoreFarm;':''}renderExp();`);
       }
       await drive('fm.crops.length===12','fresh stamina permits planting');
       assert.equal(await evaluate(farmCalls('plant')+'.length'),1);

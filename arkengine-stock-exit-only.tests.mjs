@@ -8,6 +8,70 @@ export async function stockExitOnlyTests({t,setupStock,reloadStock,evaluate,puls
   const saved=`JSON.parse(localStorage.getItem('arkengine:auto-stock:config:v1'))`;
   const rounds=`km.view.rounds=[{id:42,stockId:1,ruleVersion:2,oddsBp:180,
     lockAt:new Date(clock+240000).toISOString(),closeAt:new Date(clock+900000).toISOString()}];`;
+  const autoConfig={trade:true,predict:false,netEfficiency:true,autoBudget:true,tradeLimit:3000,stake:100,
+    predictionLimit:500,reserve:1000,observeOnly:false,riskLimit:400000,positionLimit:400000,lossLimit:100000};
+  const seedAuto=overrides=>`localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify(${JSON.stringify({...autoConfig,...overrides})}));`;
+  const permissions=`[${ui('authorize-buy')}.checked,${ui('authorize-predict')}.checked]`;
+  await t.test('1.20.50 旧自动资金配置按原预算自动开买入与预测，手动关掉刷新不重开',async()=>{
+    await setupStock(seedAuto({})+rounds);
+    assert.deepEqual(await evaluate(permissions),[true,true]);
+    await drive(`km.calls.length>0&&!${ledger}.pending&&${done}`,'automatic stock',65);
+    assert.ok(await evaluate("km.calls.some(c=>c.action==='buy')"));
+    await evaluate(`${ui('authorize-buy')}.checked=false;${ui('authorize-predict')}.checked=false;${ui('save')}.click();`);
+    await reloadStock();
+    assert.deepEqual(await evaluate(permissions),[false,false]);
+    for(const key of ['reserve','predictionLimit','stake','tradeLimit','riskLimit','positionLimit','lossLimit'])
+      assert.equal(await evaluate(saved+'.'+key),autoConfig[key]);
+  });
+  await t.test('1.20.50 自动资金保留原单项、暂停、观察和无预测额度设置',async()=>{
+    for(const [config,want] of [[{allowBuy:true},[true,false]],[{allowPredict:true,predict:true},[false,true]],
+      [{observeOnly:true},[false,false]],[{trade:false},[false,false]],[{stake:0},[true,false]],[{stake:501},[true,false]],
+      [{predictionLimit:0,stake:0},[true,false]],[{dailyBuyLimit:0},[false,true]],[{tradeLimit:0,stake:0},[false,false]],
+      [{tradeLimit:400000,stake:0,predictionLimit:0},[false,false]],[{allowBuy:false,allowPredict:false},[false,false]]]){
+      await setupStock(seedAuto(config));
+      assert.deepEqual(await evaluate(permissions),want);
+    }
+  });
+  await t.test('1.20.50 自动资金买入额度为零时独立预测，仅按原每注扣款且不重复',async()=>{
+    await setupStock(seedAuto({dailyBuyLimit:0})+rounds);
+    await drive(`km.calls.length>0&&!${ledger}.pending&&${done}`,'automatic prediction',65);
+    assert.deepEqual(await evaluate('km.calls.map(c=>c.action)'),['predict']);
+    const entry=await evaluate(`${ledger}.entries[0]`);
+    assert.equal(entry.result,'success');assert.equal(entry.debit,100);
+    await reloadStock();await pulse(30000);assert.equal(await evaluate('km.calls.length'),1);
+  });
+  await t.test('1.20.50 自动授权遇净涨不足、封盘、未决旧单均不新增交易',async()=>{
+    await setupStock(seedAuto({})+rounds+`km.view.rounds[0].lockAt=new Date(clock-1000).toISOString();
+      km.view.stocks[0].priceCents=1035;km.view.ticks.forEach((t,i)=>t.priceCents=1000+i*7);`);
+    await drive(done,'auto below fees and locked');
+    assert.deepEqual(await evaluate('km.calls'),[]);
+    await setupStock(seedAuto({})+rounds+stockHistoricalRequest({result:null}));
+    await drive(done,'auto keep prior order');
+    assert.deepEqual(await evaluate('km.calls'),[]);
+    assert.equal(await evaluate(`${ledger}.pending.key`),'old-buy-request');
+  });
+  await t.test('1.20.50 旧仓两小时预约升级后按五分钟复查，未到卖点且行情停滞不发单',async()=>{
+    await setupStock(seedAuto({})+`km.view.stocks[0].stale=true;km.view.stocks[0].priceCents=1000;
+      km.view.positions=[{stockId:1,shares:100,costBasisTokens:1000,holdUntil:null}];
+      const at=clock-301000;
+      localStorage.setItem('arkengine:auto-stock:ledger:v1',JSON.stringify({version:1,userId:77,
+        nextAt:at+7200000,note:'旧仓',hold:false,idleCheck:{at,delay:7200000,repeats:4,signature:'stale'},
+        entries:[],pending:null,owned:{'1':{shares:100,cost:1000,modelName:'模型甲',manual:false}}}));`);
+    await drive(`km.reads>0&&${ledger}.idleCheck===null&&${done}`,'due after migration',65);
+    assert.deepEqual(await evaluate('km.calls'),[]);
+    const delay=await evaluate(`${ledger}.nextAt-clock`);
+    assert.ok(delay>270000&&delay<=300000,String(delay));
+    assert.equal(await evaluate(`${ledger}.owned['1'].shares`),100);
+  });
+  await t.test('1.20.50 遗失初始化标记时保留观察、暂停、单项关闭及手动预算',async()=>{
+    for(const config of [{observeOnly:true},{trade:false},{allowBuy:false,allowPredict:false},{autoBudget:false}]){
+      await setupStock(seedAuto(config)+rounds+`localStorage.removeItem('arkengine:auto-defaults:stock:v1');`);
+      await reloadStock();await pulse(10000);
+      for(const [key,value] of Object.entries(config))assert.equal(await evaluate(saved+'.'+key),value);
+      assert.deepEqual(await evaluate(permissions),[false,false]);
+      assert.deepEqual(await evaluate('km.calls'),[]);
+    }
+  });
   for(const action of ['buy','predict']){
     await t.test('1.20.49 股市单独授权 '+action+'，隔离另一项及历史开关，预设撤权',async()=>{
       await setupStock(settings+rounds);await drive(done,'legacy idle');

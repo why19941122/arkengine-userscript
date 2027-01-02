@@ -16,7 +16,7 @@ export async function enabledDefaultsTests({t,setupShelter,reloadShelter,setupSt
   const stockDefault={trade:true,predict:false,observeOnly:false,tradeLimit:400000,predictionLimit:0,stake:0,reserve:1000,
     netEfficiency:true,autoBudget:true,riskLimit:400000,positionLimit:400000,lossLimit:100000};
   const world={worldGrowth:true,worldStaff:true,worldClaims:true,worldLife:true,worldProduction:true};
-  const constructionDefault={...world,build:true,upgrade:true,dig:true,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0};
+  const constructionDefault={...world,peakProduction:true,sleep:true,furnaceCycle:true,build:true,upgrade:true,dig:true,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0};
 
   await t.test('大世界默认：首次配置开启发展、补岗、受限领取和普通探险，不开商队或解除总暂停',async()=>{
     await setupShelter(activate('shelter')+paused);
@@ -141,7 +141,7 @@ export async function enabledDefaultsTests({t,setupShelter,reloadShelter,setupSt
     await setupShelter(fresh+paused+`localStorage.setItem('${stockKey}',JSON.stringify(${JSON.stringify(config)}));
       localStorage.setItem('${constructionKey}',JSON.stringify(${JSON.stringify(construction)}));
       localStorage.setItem('${ledgerKey}',JSON.stringify(${JSON.stringify(saved)}));`);
-    assert.deepEqual(await read(stockKey),{...config,trade:true,predict:false,observeOnly:false,autoBudget:true,netEfficiency:true,
+    assert.deepEqual(await read(stockKey),{...config,netEfficiency:true,
       riskLimit:400000,positionLimit:400000,lossLimit:100000});
     assert.deepEqual(await read(constructionKey),{...construction,...world,budgetMode:'daily'});
     assert.deepEqual(await read(ledgerKey),saved);

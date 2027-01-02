@@ -20,6 +20,19 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
   const paused=`localStorage.setItem('arkengine:auto-expedition:enabled:v1','false');`;
   const oldBudget={build:false,upgrade:false,dig:false,scrapReserve:300,partsReserve:50,scrapLimit:0,partsLimit:0};
   const budgetKey='arkengine:auto-shelter:construction:v1';
+  await t.test('1.20.50 现有极速发展旧配置自动启用保供和按需休眠，显式关闭跨刷新保留',async()=>{
+    const config={...oldBudget,budgetMode:'stock',growthMode:'rush',build:true,upgrade:true,dig:true,
+      worldGrowth:true,worldLife:true,worldClaims:true,worldStaff:true,worldProduction:true,protectedFloors:[2,9]};
+    const controls=`['peak-production','rush-sleep','furnace-cycle'].map(k=>${panel}.getElementById('shelter-'+k))`;
+    await setupShelter(paused+`localStorage.setItem('${budgetKey}',JSON.stringify(${JSON.stringify(config)}));`);
+    assert.deepEqual(await evaluate(controls+'.map(c=>c.checked)'),[true,true,true]);
+    await evaluate(`for(const c of ${controls})c.checked=false;${panel}.getElementById('shelter-development-save').click();`);
+    await reloadShelter();
+    assert.deepEqual(await evaluate(controls+'.map(c=>c.checked)'),[false,false,false]);
+    const saved=await evaluate(`JSON.parse(localStorage.getItem('${budgetKey}'))`);
+    assert.deepEqual(saved.protectedFloors,config.protectedFloors);
+    assert.equal(saved.scrapReserve,config.scrapReserve);
+  });
   await t.test('1.20.49 峰中开关从旧预算迁移默认关闭，可独立保存、撤销并刷新',async()=>{
     const peak=`${panel}.getElementById('shelter-peak-production')`,save=`${panel}.getElementById('shelter-development-save')`;
     await setupShelter(paused+`localStorage.setItem('${budgetKey}',JSON.stringify(${JSON.stringify(oldBudget)}));`);
@@ -341,6 +354,125 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     const keyActivities='arkengine:auto-shelter:campaign:v1';
     localStorage.setItem(keyActivities,JSON.stringify({...JSON.parse(localStorage.getItem(keyActivities)),training:false,...${JSON.stringify(flags)}}));`;
   const actions=`sm.calls.map(a=>a.type)`;
+  const peakTasks=(flags,view=worldGrowthView(),changes={})=>worldActivities(flags,{worldClaims:true,worldGrowth:true,
+    worldProduction:false,worldLife:true,worldStaff:true,build:false,dig:false,upgrade:false,growthMode:'balanced',...changes},view)+`
+    localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
+    sm.view.state.resources.power=6000;
+    sm.view.env.disaster={type:'deep_freeze',prepEndsAt:clock-3600000,peakEndsAt:clock+3*3600000};`;
+  const deepVault=()=>{
+    const v=worldSurplusView(),s=v.state;
+    s.rooms=s.rooms.filter(r=>![6051,6052,6053,6054].includes(r.id));
+    const elevator=s.rooms.find(r=>r.type==='elevator');
+    for(let floor=s.depth+1;floor<=84;floor++)s.rooms.push({...elevator,id:9000+floor,floor});
+    s.depth=84;
+    return syncWorldLevel(v);
+  };
+  await t.test('1.20.51 极寒均衡实际提交第85层，已开挖不重复且不碰加速',async()=>{
+    await setupShelter(peakTasks({},deepVault(),{dig:true,steelTarget:0}));
+    await drive(done,'dig 85',180);
+    assert.deepEqual(await evaluate(actions),['dig'],await evaluate(`${state}.note`));
+    assert.equal(await evaluate('sm.view.state.digging.floor'),85);
+    assert.equal(await evaluate(`${state}.constructionLedger.filter(r=>r.scrap===60308).length`),1);
+    await reloadGrowth();await drive(done,'dig 85 reload',180);
+    assert.deepEqual(await evaluate(actions),['dig']);
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const [text,allowed] of [['往下挖·60，308废料',true],['挖第 85 层 · 8小时11分 · 3 瓶汽水加速',false],['往下挖 · 603,08 废料',false]])
+    await t.test('1.20.51 下挖入口核对 '+text,async()=>{
+      await setupShelter(peakTasks({},deepVault(),{dig:true,steelTarget:0})+`
+        sm.digEntries=0;
+        const render=window.renderShelter;
+        window.renderShelter=()=>{render();
+          const b=[...document.querySelectorAll('#shelter-content button')].find(b=>b.textContent.startsWith('往下挖'));
+          if(b){b.textContent=${JSON.stringify(text)};b.addEventListener('click',()=>sm.digEntries++);}
+        };`);
+      await drive(done,'dig button text',180);
+      assert.deepEqual(await evaluate(actions),allowed?['dig']:[]);
+      assert.equal(await evaluate('sm.digEntries'),Number(allowed));
+      assert.equal(await evaluate(pending),null);
+    });
+  for(const enabled of [undefined,false])await t.test('1.20.51 大世界巡检 '+(enabled===false?'明确关闭后不做':'旧版缺项自动补齐并预约冷却'),async()=>{
+    await setupShelter(peakTasks({dailyGoals:enabled})+`
+      sm.ui20261109=true;sm.inspectionGoals=true;
+      const d=sm.view.state.daily;
+      d.day=new Date(clock+8*3600000).toISOString().slice(0,10);
+      d.picks=[['incident',2],['win',5],['baby',1]].map(([key,target])=>({key,target,reward:{scrap:160,parts:1,points:30}}));
+      d.counters={incident:0,win:0,baby:0};`);
+    await drive(done,'inspection defaults',180);
+    const before=enabled===false?[]:['safety_inspection'];
+    assert.deepEqual(await evaluate(actions),before);
+    if(enabled!==false)assert.ok(await evaluate(`${state}.nextAt<=sm.view.state.daily.counters.safety_inspection_at+602000`));
+    await reloadGrowth();await drive(done,'inspection cooldown',180);
+    assert.deepEqual(await evaluate(actions),before);
+    assert.equal(await evaluate(pending),null);
+  });
+  await t.test('1.20.51 峰中周任务派队与归来领取，按回执释放队员',async()=>{
+    await setupShelter(peakTasks({quests:true,chance:50})+'sm.modernQuestReturn=true;');
+    await drive(done,'peak quest start',210);assert.deepEqual(await evaluate(actions),['quest_start'],await evaluate(`${state}.note`));
+    await evaluate(`clock=${state}.nextAt+1000;sm.view.state.lastSettledAt=clock;
+      Object.assign(sm.view.state.quests[0],{status:'returning',returnAt:clock-1});`);
+    await reloadGrowth();await drive(done,'peak quest return',180);
+    assert.deepEqual(await evaluate(actions),['quest_start','quest_claim'],await evaluate(`JSON.stringify([${state}.note,(${events}).filter(e=>e.type==='shelter-check').at(-1)?.data?.questCheck])`));
+    assert.equal(await evaluate("sm.view.state.residents.filter(p=>p.away?.kind==='quest').length"),0);
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const scenario of ['normal','digging','ready'])await t.test('1.20.51 峰中五人到家一人到点，五笔分别领取、召回旧单、补空位'+
+      (scenario==='ready'?'，极速建造和升级已开，接续下挖85层':scenario==='digging'?'，85层在挖且峰中发电余量低于3%':''),async()=>{
+    const narrow=scenario!=='normal',ready=scenario==='ready';
+    const v=narrow?deepVault():worldSurplusView(),s=v.state;
+    Object.assign(s.resources,{stimpak:374});
+    if(narrow){
+      // 用合成布局模拟长高峰和约 3% 电力余量。只改读档里的人员安排，产量由被测脚本计算。
+      const workers=s.residents.filter(p=>s.rooms.some(r=>r.type==='power'&&r.id===p.roomId));
+      for(const p of workers.slice(-21))Object.assign(p,{roomId:null,locked:true});
+      Object.assign(s.resources,{scrap:ready?142914.81:82180.42,parts:11498.7});
+      if(!ready)s.digging={floor:85,doneAt:v.serverTime+8*3600000};
+    }
+    Object.assign(v.drops,{minMinutes:120,tierPermille:[50,70,90,110,130,150]});
+    const team=[164,168,172,176,180,184];
+    s.explorers=team.map((id,i)=>{
+      Object.assign(s.residents.find(p=>p.id===id),{away:{kind:'explore'},roomId:null});
+      return {id:2209+i,residentId:id,tier:0,abyss:false,startedAt:v.serverTime-9*3600000,
+        recalledAt:i<5?v.serverTime-3*3600000:null,returnAt:i<5?v.serverTime-1:null,stimpaks:0,
+        loot:{scrap:0,parts:0,stimpak:0,items:[]}};
+    });
+    await setupShelter(peakTasks({explore:true,sodaEfficiency:true},v,narrow?{dig:true,build:ready,upgrade:ready,growthMode:'rush'}:{})+`
+      if(${narrow}){
+        sm.view.state.resources.power=82958;
+        Object.assign(sm.view.env.disaster,{prepEndsAt:clock-42000000,peakEndsAt:clock+130800000});
+      }
+      sm.modernExploreReturn=true;
+      const last=sm.view.state.explorers.at(-1);
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'探险归队',vaultNo:sm.view.vaultNo,
+        campaign:{roles:[],attempts:[],heals:[],trainingRest:[],trips:[{vaultNo:sm.view.vaultNo,id:last.id,
+          resident:last.residentId,tier:0,at:last.startedAt,startedAt:last.startedAt,hours:2}]}}));`);
+    await drive(done,'peak six explorers',340);
+    const read=await evaluate(`({calls:sm.calls.map(c=>[c.type,c.explorerId]),note:${state}.note,
+        check:(${events}).filter(e=>e.type==='shelter-check').at(-1)?.data.worldTasks})`);
+    const ids=type=>read.calls.filter(c=>c[0]===type).map(c=>c[1]);
+    assert.deepEqual(ids('explore_claim').sort(),[2209,2210,2211,2212,2213],JSON.stringify(read));
+    assert.deepEqual(ids('explore_recall'),[2214],JSON.stringify(read));
+    assert.equal(ids('explore_start').length,5,JSON.stringify(read));
+    assert.equal(read.check.explore.active,6);
+    if(narrow){
+      assert.equal(read.check.dig.status,'digging',JSON.stringify(read));
+      assert.equal(read.check.dig.digging.floor,85);
+      if(ready){
+        assert.equal(ids('dig').length,1,JSON.stringify(read));
+        assert.equal(await evaluate(`${state}.constructionLedger.filter(r=>r.scrap===60308).length`),1);
+      }else assert.equal(read.calls.length,11);
+      assert.equal(await evaluate('sm.view.state.resources.stimpak'),364);
+    }
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const type of ['stimpak','equip'])await t.test('1.20.51 极寒保供后执行已授权的'+type,async()=>{
+    const setup=type==='stimpak'?'sm.view.state.resources.stimpak=4;sm.view.state.residents.at(-1).hp=25;':
+      "sm.view.state.items.push({id:900,slot:'weapon',tier:6,name:'六档武器',damage:[20,30]});";
+    await setupShelter(peakTasks({medical:type==='stimpak',combatGear:type==='equip'})+setup);
+    await drive(done,'peak '+type,180);
+    assert.deepEqual(await evaluate(actions),[type],await evaluate(`${state}.note`));
+    assert.equal(await evaluate(pending),null);
+  });
   const worldArsenal=(flags={},settings={})=>{
     const view=worldGrowthView(),s=view.state;
     for(const [i,type] of ['armory','tailor'].entries()){
@@ -350,6 +482,286 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     Object.assign(s.resources,{scrap:12000,parts:80});
     return worldActivities({surplusGear:true,...flags},settings,syncWorldLevel(view))+'sm.ui20261208=true;';
   };
+  const dailyArsenal=(flags={},settings={})=>worldArsenal({surplusGear:false,dailyGoals:true,craftDaily:true,...flags},
+    {worldClaims:true,...settings})+`
+    sm.dailyGoalRows=true;sm.ui20261109=true;
+    const day52=new Date(clock+8*3600000).toISOString().slice(0,10);
+    Object.assign(sm.view.state.daily,{day:day52,claimed:[],picks:['craft','train','win'].map(key=>({key,target:1,
+      reward:{scrap:160,parts:1,points:30}})),counters:{craft:0}});`;
+  for(const [label,flags,setup,settings] of [
+    ['日常制作开启',{},''],
+    ['六档原料不足',{surplusGear:true},'sm.view.state.resources.parts=15;'],
+    ['旧设置缺制作项',{craftDaily:undefined},''],
+    ['极寒已核对',{},`localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');sm.view.state.resources.power=6000;
+       sm.view.env.disaster={type:'deep_freeze',prepEndsAt:clock-3600000,peakEndsAt:clock+3*3600000};`],
+    ['武器工坊受限',{},'sm.view.state.rooms.find(r=>r.id===6001).locked=true;']
+  ])await t.test('1.20.52 大世界每日制作 '+label+'，按当天目标做一次，完工核对实领',async()=>{
+    await setupShelter(dailyArsenal(flags,settings)+setup);
+    await drive(done,'daily craft '+label,210);
+    const expected=label==='武器工坊受限'?6002:6001;
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.roomId,a.tier])'),[['craft',expected,0]],await evaluate(`${state}.note`));
+    assert.equal(await evaluate('sm.view.state.resources.scrap'),11920);
+    assert.deepEqual(await evaluate(`${state}.constructionLedger.map(r=>[r.scrap,r.parts])`),[[80,0]]);
+    await reloadGrowth();await drive(done,'daily job active',180);
+    assert.deepEqual(await evaluate(actions),['craft']);
+    await evaluate(`clock+=3601000;sm.view.state.lastSettledAt=clock;
+      sm.view.state.rooms.find(r=>r.id===${expected}).craft=null;sm.view.state.daily.counters.craft=1;`);
+    await reloadGrowth();await drive(done,'daily craft completed',180);
+    assert.deepEqual(await evaluate(actions),['craft','claim_objective']);
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const [label,flags,settings,setup] of [
+    ['明确关闭',{craftDaily:false},{},''],['日常关闭',{dailyGoals:false},{},''],['领取关闭',{},{worldClaims:false},''],
+    ['额度差一',{},{budgetMode:'daily',scrapLimit:79,partsLimit:20},''],['保护层',{},{protectedFloors:[27]},''],
+    ['目标已领',{},{},'sm.view.state.daily.claimed=[0];'],['无明确目标',{},{},'sm.dailyGoalRows=false;sm.view.state.daily.picks=null;'],
+    ['奖励小于成本',{},{},'sm.view.state.daily.picks[0].reward.scrap=79;'],['报价不一致',{},{},'sm.craftQuoteDelta=1;'],
+    ['已在制',{},{},'sm.view.state.rooms.find(r=>r.id===6002).craft={tier:0,doneAt:clock+600000};'],
+    ['非当天',{},{},'sm.view.state.daily.day="2025-01-01";']
+  ])await t.test('1.20.52 大世界每日制作 '+label+'不新增支出',async()=>{
+    await setupShelter(dailyArsenal(flags,settings)+setup);await drive(done,'skip daily '+label,200);
+    assert.deepEqual(await evaluate(actions),[]);
+    assert.equal(await evaluate(pending),null);
+  });
+  await t.test('1.20.52 大世界每日制作 六档可做时不另开零档',async()=>{
+    await setupShelter(dailyArsenal({surplusGear:true}));await drive(done,'daily six',200);
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.tier])'),[['craft',6],['craft',6]]);
+    assert.equal(await evaluate(pending),null);
+  });
+  const coldArsenal52=power=>`localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
+    sm.view.state.resources.power=${power};sm.view.env.disaster={type:'deep_freeze',prepEndsAt:clock-3600000,peakEndsAt:clock+3*3600000};`;
+  for(const power of [6000,0])await t.test('1.20.52 已有工坊极寒六档独立于建造，电量'+power,async()=>{
+    await setupShelter(worldArsenal({surplusGear:true},{worldClaims:true,build:false})+coldArsenal52(power));
+    await drive(done,'cold six gear '+power,200);
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.tier])'),power?[['craft',6],['craft',6]]:[],await evaluate(`${state}.note`));
+    assert.equal(await evaluate(pending),null);
+  });
+  await t.test('1.20.52 已有日常订单完工计数滞后不重复下单，回执按日和避难所核对',async()=>{
+    await setupShelter(dailyArsenal());await drive(done,'confirm daily order',210);
+    assert.deepEqual(await evaluate(actions),['craft']);
+    await evaluate(`clock+=3601000;sm.view.state.lastSettledAt=clock;sm.view.state.rooms.find(r=>r.id===6001).craft=null;`);
+    await reloadGrowth();await drive(done,'stale daily counter',180);
+    assert.deepEqual(await evaluate(actions),['craft']);
+    const proof=await evaluate(`${events}.filter(e=>e.type==='shelter-check').at(-1).data.worldTasks`);
+    assert.equal(proof.dailyCraft.confirmed,true);
+    assert.equal(proof.dailyCraft.eligible,false);
+    assert.equal(proof.rewards.goals[0].progress,0);
+    await evaluate(`clock=${state}.nextAt+1;sm.view.state.lastSettledAt=clock;sm.view.state.daily.counters.craft=1;`);
+    await reloadGrowth();await drive(done,'claim after lag',180);
+    assert.deepEqual(await evaluate(actions),['craft','claim_objective'],await evaluate(`${state}.note`));
+    assert.equal(await evaluate(pending),null);
+  });
+  const explorer52=()=>{
+    const v=worldSurplusView();
+    v.state.resources.stimpak=374;
+    Object.assign(v.drops,{minMinutes:120,tierPermille:[50,70,90,110,130,150]});
+    return peakTasks({explore:true,sodaEfficiency:true},v);
+  };
+  const readyGoal52=`sm.dailyIncomplete=true;sm.dailyGoalRows=true;sm.ui20261109=true;sm.ui20261121=true;sm.ui20261201=true;
+    Object.assign(sm.view.state.daily,{day:new Date(clock+8*3600000).toISOString().slice(0,10),claimed:[],
+      picks:['collect','train','win'].map(key=>({key,target:2,reward:{scrap:160,parts:1,points:30}})),counters:{collect:2}});
+    sm.view.state.season.points=90;sm.paidBadge=2;`;
+  const firstRewards52=['claim_objective','claim_season','claim_season'];
+  for(const [key,value] of [['abyss',true],['commission','survey']])await t.test('1.20.52 待办接续 废土受限仍领日奖和免费档 '+key,async()=>{
+    await setupShelter(explorer52()+readyGoal52+`sm.${key}=${JSON.stringify(value)};`);
+    await drive(done,'selected '+key,240);
+    assert.deepEqual(await evaluate(actions),firstRewards52,await evaluate(`${state}.note`));
+    assert.equal(await evaluate('sm.'+key),value);
+    assert.ok(await evaluate(`${events}.some(e=>e.type==='shelter-campaign-held')`));
+    assert.equal(await evaluate(pending),null);
+  });
+  await t.test('1.20.52 待办接续 当轮先核对已完成日奖和免费档再分轮调岗',async()=>{
+    const view=worldLifeView(true);
+    for(const person of view.state.residents.slice(0,-2))person.locked=true;
+    await setupShelter(growth({...lifeConfig,worldClaims:true},view)+trainingMode+readyGoal52);
+    await drive(done,'goals and staffing',240);
+    assert.deepEqual(await evaluate(actions),[...firstRewards52,'assign'],await evaluate(`${state}.note`));
+    assert.equal(await evaluate(pending),null);
+  });
+  const changeLabels52=code=>`const render52=window.renderShelter;window.renderShelter=()=>{render52();
+    const root=document.querySelector('#shelter-content');if(!root)return;
+    ${code}
+  };`;
+  for(const [label,expect] of [['1，240',true],['1,24,0',false],['1240 废料 · 1240',false],['1241',false]])
+    await t.test('1.20.52 奖励核对 冒号与金额 '+label,async()=>{
+      await setupShelter(peakTasks({})+readyGoal52+`sm.view.state.daily.picks[0].reward.scrap=1240;sm.view.state.season.points=0;`+
+        changeLabels52(`for(const p of root.querySelectorAll('li p'))if(p.textContent.startsWith('奖励 1240'))p.textContent='奖励：${label} 废料 · 1 零件 · 30 赛季积分';`));
+      await drive(done,'daily grouped '+label,180);
+      assert.deepEqual(await evaluate(actions),expect?['claim_objective']:[],await evaluate(`${state}.note`));
+      assert.equal(await evaluate(pending),null);
+    });
+  await t.test('1.20.52 奖励核对 免费档括号有空格仍逐档确认',async()=>{
+    await setupShelter(peakTasks({})+readyGoal52+changeLabels52(`for(const b of root.querySelectorAll('button'))
+      if(b.textContent.startsWith('领取免费档'))b.textContent=b.textContent.replace('（','（ ').replace('）',' ）');`));
+    await drive(done,'free whitespace',180);
+    assert.deepEqual(await evaluate(actions),firstRewards52,await evaluate(`${state}.note`));
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const mismatch of [false,true])await t.test('1.20.52 废土容量 带空格的原生人数'+(mismatch?'与快照不一致时拦下':'一致继续普通派遣'),async()=>{
+    await setupShelter(explorer52()+`sm.ui20261121=true;`+changeLabels52(`for(const h of root.querySelectorAll('h2'))
+      if(h.textContent.startsWith('单人探险'))h.textContent=${mismatch?"'单人探险（ 2 / 6 ）'":"h.textContent.replace('（','（ ').replace('/',' / ').replace('）',' ）')"};`));
+    await drive(done,'explore spaces '+mismatch,300);
+    const calls=await evaluate(actions);
+    assert.equal(calls.length>0,!mismatch,await evaluate(`${state}.note`));
+    assert.ok(calls.every(a=>a==='explore_start'));
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const [label,edit] of [
+    ['深渊未勾选且禁用',`for(const l of root.querySelectorAll('label'))if(l.textContent.startsWith('深渊门票'))l.querySelector('input').disabled=true;`],
+    ['委托锁在普通探险',`for(const l of root.querySelectorAll('label'))if(l.textContent.startsWith('废土委托')){const c=l.querySelector('select');c.disabled=true;
+      sm.readOnlyCommission=[c.value,c.selectedOptions.length,c.selectedOptions[0]?.matches(':disabled'),c.selectedOptions[0]?.disabled];}`]
+  ])await t.test('1.20.53 普通派遣 '+label+'仍按原人选派遣，绝不带委托或门票',async()=>{
+    await setupShelter(explorer52()+`sm.ui20261121=true;sm.exploreSlots=1;`+changeLabels52(edit));
+    await drive(done,'plain expedition '+label,240);
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.abyss,a.commission])'),[['explore_start',false,null]],
+      JSON.stringify(await evaluate(`[sm.readOnlyCommission,${state}.campaignNote,${events}.filter(e=>e.type==='shelter-campaign-held').map(e=>e.message)]`)));
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const [label,edit] of [
+    ['携针超过原生上限',`for(const l of root.querySelectorAll('label'))if(l.textContent.startsWith('带治疗针'))l.querySelector('input').max='0';`],
+    ['携针控件误为复选框',`for(const l of root.querySelectorAll('label'))if(l.textContent.startsWith('带治疗针'))l.querySelector('input').type='checkbox';`],
+    ['深渊已勾选且禁用',`for(const l of root.querySelectorAll('label'))if(l.textContent.startsWith('深渊门票')){const b=l.querySelector('input');b.checked=true;b.disabled=true;}`],
+    ['委托选项无选中项',`for(const l of root.querySelectorAll('label'))if(l.textContent.startsWith('废土委托'))l.querySelector('select').selectedIndex=-1;`]
+  ])await t.test('1.20.53 表单复核 '+label+'不改人选，保留领取',async()=>{
+    await setupShelter(explorer52()+readyGoal52+`sm.exploreSlots=1;`+changeLabels52(edit));
+    await drive(done,'unavailable expedition '+label,240);
+    assert.deepEqual(await evaluate(actions),firstRewards52);
+    assert.equal(await evaluate('sm.explorePerson??null'),null);
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const [label,edit] of [
+    ['队员全禁用',`for(const input of root.querySelectorAll('fieldset label input'))input.disabled=true;`],
+    ['勾选框重复',`const input=root.querySelector('fieldset label input');if(input)input.after(input.cloneNode());`],
+    ['队伍计数缺失',`const legend=root.querySelector('fieldset legend');if(legend)legend.textContent='选择小队';`],
+    ['重复分页',`const p=root.querySelector('fieldset [aria-label="分页"]');if(p)p.after(p.cloneNode(true));`]
+  ])await t.test('1.20.53 选队前复核 '+label+'不改选队，保留领取',async()=>{
+    await setupShelter(peakTasks({quests:true,chance:50})+readyGoal52+changeLabels52(edit));
+    await drive(done,'blocked quest '+label,240);
+    assert.deepEqual(await evaluate(actions),firstRewards52,
+      JSON.stringify(await evaluate(`[sm.questPage,sm.questTeam,${state}.campaignNote,${events}.filter(e=>e.type==='shelter-campaign-held').map(e=>e.message)]`)));
+    assert.deepEqual(await evaluate('sm.questTeam'),[]);
+    assert.equal(await evaluate(pending),null);
+  });
+  const next53=async(label)=>{
+    await evaluate(`clock=${state}.nextAt+1000;sm.view.state.lastSettledAt=clock;`);
+    await reloadGrowth();await drive(done,label,240);
+    assert.equal(await evaluate(pending),null);
+  };
+  for(const [label,edit] of [
+    ['重复委托',`const l=[...root.querySelectorAll('label')].find(l=>l.textContent.startsWith('废土委托'));if(l)l.after(l.cloneNode(true));`],
+    ['委托缺失下拉框',`for(const l of root.querySelectorAll('label'))if(l.textContent.startsWith('废土委托'))l.querySelector('select')?.remove();`],
+    ['委托已禁用',`for(const l of root.querySelectorAll('label'))if(l.textContent.startsWith('废土委托'))l.querySelector('select').disabled=true;`]
+  ])await t.test('1.20.53 废土委托 '+label+'保留选择不误发仍领奖',async()=>{
+    await setupShelter(explorer52()+readyGoal52+`sm.commission='survey';sm.exploreSlots=1;`+changeLabels52(edit));
+    await drive(`sm.calls.length>0||${done}`,'commission first action '+label,180);
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.commission]).slice(0,1)'),[['claim_objective',null]]);
+    await drive(done,'commission '+label,240);
+    assert.deepEqual(await evaluate(actions),firstRewards52,await evaluate(`${state}.note`));
+    assert.equal(await evaluate('sm.commission'),'survey');
+    assert.equal(await evaluate('sm.explorePerson??null'),null);
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const [label,edit] of [
+    ['任务标题不符',`for(const row of root.querySelectorAll('li'))if(row.querySelector('button')?.textContent==='派小队出发')row.querySelector('p').textContent='另一项任务';`],
+    ['队员控件缺失',`root.querySelector('fieldset label input')?.remove();`],
+    ['分页不符',`const p=root.querySelector('fieldset [aria-label="分页"]');if(p)p.textContent='?';`]
+  ])await t.test('1.20.53 周任务表单 '+label+'不误选队仍领奖',async()=>{
+    await setupShelter(peakTasks({quests:true,chance:50})+readyGoal52+changeLabels52(edit));
+    await drive(done,'quest controls '+label,240);
+    assert.deepEqual(await evaluate(actions),firstRewards52,await evaluate(`${state}.note`));
+    assert.deepEqual(await evaluate('sm.questTeam'),[]);
+    assert.equal(await evaluate(pending),null);
+  });
+  const vacant53=`localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
+    for(const p of sm.view.state.residents)if([6001,6002].includes(p.roomId))p.roomId=null;else p.locked=true;`;
+  await t.test('1.20.53 空岗制作 有待命成人时先补岗、接续开工、完工领奖和释放',async()=>{
+    await setupShelter(dailyArsenal()+vacant53);
+    await drive(done,'daily empty',210);
+    for(let i=0;i<3&&!await evaluate("sm.calls.some(a=>a.type==='craft')");i++)await next53('next daily empty '+i);
+    const calls=`sm.calls.map(a=>[a.type,a.residentId,a.roomId,a.tier])`;
+    const data=await evaluate(calls);
+    assert.equal(data.filter(a=>a[0]==='craft').length,1,JSON.stringify(data));
+    const worker=data[0][1];
+    assert.deepEqual(data,[['assign',worker,6001,null],['craft',null,6001,0],['assign',199,8,null]]);
+    assert.notEqual(worker,199);
+    assert.equal(await evaluate('sm.view.state.rooms.find(r=>r.id===8).type'),'scrap');
+    assert.equal(await evaluate('sm.view.state.resources.scrap'),11920);
+    assert.equal(await evaluate(`${state}.worldDuties.find(r=>r.id===${worker}).room`),6001);
+    await next53('active crafted');
+    assert.equal(await evaluate(`sm.view.state.residents.find(p=>p.id===${worker}).roomId`),6001);
+    await evaluate(`clock+=3601000;sm.view.state.lastSettledAt=clock;sm.view.state.rooms.find(r=>r.id===6001).craft=null;sm.view.state.daily.counters.craft=1;`);
+    await reloadGrowth();await drive(done,'release and award',240);
+    assert.ok(await evaluate(`sm.calls.some(a=>a.type==='assign'&&a.residentId===${worker}&&a.roomId===null)`),JSON.stringify(await evaluate(calls)));
+    assert.ok(await evaluate(`sm.calls.some(a=>a.type==='claim_objective')`));
+    assert.equal(await evaluate(`sm.calls.filter(a=>a.type==='craft').length`),1);
+    assert.deepEqual(await evaluate(`${state}.worldDuties`),[]);
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const [label,edit] of [
+    ['出发不可用',`for(const b of root.querySelectorAll('button'))if(b.textContent==='出发')b.disabled=true;`],
+    ['区域不符',`for(const l of root.querySelectorAll('label'))if(l.textContent.startsWith('区域'))l.querySelector('select')?.lastElementChild?.remove();`],
+    ['补给不可核对',`for(const l of root.querySelectorAll('label'))if(l.textContent.startsWith('带治疗针'))l.querySelector('input,select')?.setAttribute('disabled','');`]
+  ])await t.test('1.20.53 废土出发受限 '+label+'仍核对日奖和免费档',async()=>{
+    await setupShelter(explorer52()+readyGoal52+changeLabels52(edit));
+    await drive(done,'departure '+label,260);
+    assert.deepEqual(await evaluate(actions),firstRewards52,await evaluate(`${state}.note`));
+    assert.ok(await evaluate(`${events}.some(e=>e.type==='shelter-campaign-held')`));
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const [label,flags,settings,edit] of [
+    ['日常关',{dailyGoals:false}],['制作关',{craftDaily:false}],['受限领取关',{},{worldClaims:false}],
+    ['自动补岗关',{},{worldStaff:false}],['保护层',{},{protectedFloors:[27]}],
+    ['日额差一',{},{budgetMode:'daily',scrapLimit:79,partsLimit:30}],
+    ['已有在制',{},{},'sm.view.state.rooms.find(r=>r.id===6001).craft={tier:0,doneAt:clock+600000};'],
+    ['目标已领',{},{},'sm.view.state.daily.claimed=[0];'],
+    ['仅有生产岗',{},{},'for(const p of sm.view.state.residents)p.locked=p.roomId===null;'],
+    ['未核实目标',{},{},'sm.view.state.daily.picks=null;sm.dailyGoalRows=false;'],
+    ['同层有锁定房',{},{},'sm.view.state.rooms.find(r=>r.id===6001).locked=true;'],
+    ['受损或锁定',{},{},'sm.view.state.rooms.find(r=>r.id===6001).damaged=true;sm.view.state.rooms.find(r=>r.id===6002).locked=true;'],
+    ['极寒储电不足',{},{},coldArsenal52(0)]
+  ])await t.test('1.20.53 值班限制 '+label+'不向工坊派人或下单',async()=>{
+    await setupShelter(dailyArsenal(flags,settings)+vacant53+(edit||''));
+    await drive(done,'skip vacancy '+label,220);
+    assert.deepEqual(await evaluate("sm.calls.filter(a=>a.type==='craft'||a.type==='assign'&&[6001,6002].includes(a.roomId))"),[]);
+    assert.equal(await evaluate(pending),null);
+  });
+  for(const [label,flags,edit] of [
+    ['极寒保供',{},coldArsenal52(6000)],
+    ['六档缺料',{surplusGear:true},'sm.view.state.resources.parts=15;'],
+    ['首间锁定',{},`sm.view.state.rooms.find(r=>r.id===6001).locked=true;
+      Object.assign(sm.view.state.rooms.find(r=>r.id===6002),{floor:26,col:4});`],
+    ['缺省开启',{craftDaily:undefined},'']
+  ])await t.test('1.20.53 空岗接续 '+label+'只使用现有工坊做一次',async()=>{
+    // 仅留一位待命者，独立核对接续。双人场景另验第二人继续回收，不占用临时岗。
+    await setupShelter(dailyArsenal(flags)+vacant53+'sm.view.state.residents.at(-2).locked=true;'+edit);
+    await drive(done,label+' staff',220);
+    const target=label==='首间锁定'?6002:6001;
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.roomId])'),[['assign',target]],await evaluate(`${state}.note`));
+    await next53(label+' order');
+    assert.deepEqual(await evaluate('sm.calls.map(a=>[a.type,a.roomId,a.tier])'),[['assign',target,null],['craft',target,0]],await evaluate(`${state}.note`));
+    assert.equal(await evaluate('sm.view.state.resources.scrap'),11920);
+    assert.equal(await evaluate(`${state}.constructionLedger.filter(r=>r.scrap===80).length`),1);
+    const tasks=await evaluate(`${events}.filter(e=>e.type==='shelter-check').at(-1).data.worldTasks`);
+    assert.equal(tasks.dailyCraft.temporary[0].room,target);
+    if(label==='极寒保供'){
+      await evaluate(`clock+=3601000;sm.view.state.lastSettledAt=clock;sm.view.state.rooms.find(r=>r.id===6001).craft=null;sm.view.state.daily.counters.craft=1;`);
+      await reloadGrowth();await drive(done,'release in peak',230);
+      assert.deepEqual(await evaluate(actions),['assign','craft','claim_objective','assign']);
+      assert.equal(await evaluate('sm.calls.at(-1).roomId'),null);
+      assert.deepEqual(await evaluate(`${state}.worldDuties`),[]);
+    }
+    assert.equal(await evaluate(pending),null);
+  });
+  await t.test('1.20.53 值班交接 人工改岗后保留新岗位，制作达标不再接单',async()=>{
+    await setupShelter(dailyArsenal()+vacant53);
+    await drive(done,'vacancy handoff',220);
+    assert.equal(await evaluate('sm.calls[0]?.roomId'),6001);
+    await evaluate(`const worker53=sm.view.state.residents.find(p=>p.id===sm.calls[0].residentId);
+      worker53.roomId=4;worker53.locked=true;sm.view.state.daily.counters.craft=1;`);
+    await next53('manual transfer');
+    assert.equal(await evaluate('sm.view.state.residents.find(p=>p.id===sm.calls[0].residentId).roomId'),4);
+    assert.equal(await evaluate("sm.calls.filter(a=>a.type==='craft'||a.residentId===sm.calls[0].residentId).length"),1);
+    assert.deepEqual(await evaluate(`${state}.worldDuties`),[]);
+  });
   const refreshHeader=`sm.syncs=0;sm.wrongClick=0;
     const drawHeader=renderShelter;window.renderShelter=()=>{
       drawHeader();
@@ -1409,6 +1821,20 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.equal(await evaluate(pending),null);
     await refitRevisit();
     assert.equal(await evaluate('sm.calls.filter(c=>c.type==="move_room").length'),1);
+  });
+  await t.test('1.20.50 极寒中自动归拢空岗混建，确认两层回执且没有扣料',async()=>{
+    const {v}=mixedRushView();
+    await setupShelter(tidySetup(true,true)+`
+      sm.view.env.disaster={type:'deep_freeze',prepEndsAt:clock-3600000,peakEndsAt:clock+3600000};
+      sm.view.state.resources.power=6000;
+      localStorage.setItem('${budgetKey}',JSON.stringify({...JSON.parse(localStorage.getItem('${budgetKey}')),worldClaims:true,worldProduction:false}));`);
+    await drive(done,'peak tidy',120);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.roomId,c.floor])'),[['move_room',6101,32]],await evaluate(growthText));
+    assert.deepEqual(await evaluate(`[33,32].map(f=>JSON.parse(${state}.rushFloors.find(r=>r.floor===f).signature))`),
+      [[[6100,'power',2,1,1,false]],[[6102,'water',2,4,1,false]]]);
+    assert.equal(await evaluate(pending),null);
+    assert.deepEqual(await evaluate('[sm.view.progress.score,sm.view.state.resources.scrap,sm.view.state.resources.parts]'),
+      [v.progress.score,v.state.resources.scrap,v.state.resources.parts]);
   });
   for(const direct of [true,false])await t.test('专层整理：'+(direct?'选择即移动并合并':'确认后移动并保留房号')+'，只发一次且两层继续归属',async()=>{
     const {v}=mixedRushView();
@@ -2777,6 +3203,19 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.ok(await evaluate('sm.quoteReads>0'),'read daily material quote');
     assert.equal(await evaluate('sm.calls.some(a=>a.type.includes("caravan"))'),false);
   });
+  await t.test('1.20.50 高峰保供从旧设置直接进入当天工坊，两笔跨日订单隔离不补发',async()=>{
+    await setupShelter(productionScene({worldClaims:true,worldStaff:true,worldLife:true,growthMode:'rush'})+`
+      localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
+      sm.view.env.disaster={type:'deep_freeze',prepEndsAt:clock-3600000,peakEndsAt:clock+3600000};
+      sm.view.state.resources.power=6000;
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'昨日',vaultNo:sm.view.vaultNo,production:{
+        day:Math.floor((clock+28800000)/86400000)-1,nextAt:clock+900000,
+        pending:{name:'合金钢',used:12,owned:14,at:clock-86400000},held:[{name:'抗辐药剂',used:6,owned:11,at:clock-86400000}]}}));`);
+    await drive(done,'peak allowance',155);
+    assert.deepEqual(await evaluate('sm.made'),[0,0,1,2,3]);
+    assert.deepEqual(await evaluate(`${state}.production.unresolved.map(x=>[x.name,x.used,x.owned])`),[['抗辐药剂',6,11],['合金钢',12,14]]);
+    assert.equal(await evaluate(`${events}.filter(e=>e.type==='world-production-confirmed').length`),5);
+  });
   await t.test('1.20.49 工坊跨日旧钢材和药剂单独存证，当天按独立配额生产',async()=>{
     await setupShelter(productionScene()+`
       localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'昨日',vaultNo:sm.view.vaultNo,production:{
@@ -3015,6 +3454,16 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
       localStorage.setItem('arkengine:auto-shelter:campaign:v1',JSON.stringify({explore:false,caravanReserve:true,caravanSoda:true,quests:false,
         training:false,medical:false,radio:false,combatGear:false,tier:0,hours:6,stimpaks:2,reserve:2,chance:70,attempts:1,trainTarget:6}));`;
   };
+  for(const [power,enabled] of [[6000,true],[10,true],[6000,false]])await t.test('1.20.50 极寒三星保供 '+power+' 电，授权 '+enabled+'，只在预算和储备通过时交一次',async()=>{
+    await setupShelter(worldCaravan(false,{worldClaims:true,worldStaff:true,worldLife:true,worldProduction:false,
+      build:false,growthMode:'rush',...(!enabled?{peakProduction:false}:{})})+`
+      localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
+      sm.view.env.disaster={type:'deep_freeze',prepEndsAt:clock-3600000,peakEndsAt:clock+3600000};
+      sm.view.state.resources.power=${power};sm.view.state.resources.parts=50;`);
+    await drive(done,'managed peak supplies',120);
+    const orders=await evaluate('sm.calls.filter(c=>c.type==="caravan").map(c=>[c.slot,c.rewardMode])');
+    assert.deepEqual(orders,enabled&&power===6000?[[8,'supplies']]:[],await evaluate(`${state}.note+' / '+${growthText}.slice(0,240)`));
+  });
   await t.test('三星商队：26 零件时不抢日额建港，补到 50 只交三星并按全价记一次',async()=>{
     await setupShelter(worldCaravan(false));await drive(done,'protect pending caravan budget');
     assert.deepEqual(await evaluate('sm.calls'),[]);

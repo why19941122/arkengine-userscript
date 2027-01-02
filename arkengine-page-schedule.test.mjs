@@ -27,11 +27,27 @@ function setup(path='/farm'){
     part('  function stockRejectedHoldDue(','  function stockRecoverRejectedHold(')+
     part('  function farmReviewOnly(','  function deferFarmReview(')+
     part('  function scheduledVisits(','  function farmSnapshot(')+
-    part('  function stockBack(','  function stockBackgroundCheck(')+part('  function maybeVisitStock(','  function readStock(')+
+    part('  function stockBack(','  function stockBackgroundCheck(')+part('  function stockVisitAt(','  function readStock(')+part('  function stockLivePolicy(','  function stockActionEnabled(')+
     part('  function maybeVisitShelter(','  function shelterFits(')+
     '\n({finish:finishScheduledVisit,remember:rememberExpeditionTime,stockBack,shelterStandby,visits:scheduledVisits})',context);
   return {context,api,at,offers,navigations};
 }
+test('1.20.50 自动买入或预测仅缩短原停滞预约，不越过持有、拒单、原单与非空闲预约',()=>{
+  const {context,api,at}=setup();
+  const nextAt=at+7200000,original={nextAt,idleCheck:{at,delay:7200000}};
+  const due=()=>api.visits().find(v=>v.path==='/stock').at;
+  context.stockLedger=structuredClone(original);
+  context.stockConfig={trade:true,allowBuy:true};
+  assert.equal(due(),at+300000);
+  assert.deepEqual(context.stockLedger,original);
+  context.stockConfig={trade:true,allowPredict:true,predict:true,stake:100,predictionLimit:500};
+  assert.equal(due(),at+300000);
+  for(const [patch,want] of [[{pending:{id:1}},nextAt],[{rejectionCooldownUntil:at+600000},at+600000],
+    [{nextAt:nextAt+1},nextAt+1],[{periodRequest:{}},nextAt],[{accountingWait:{}},nextAt]]){
+    context.stockLedger={...original,...patch};assert.equal(due(),want);
+  }
+  context.stockConfig.observeOnly=true;context.stockLedger=original;assert.equal(due(),nextAt);
+});
 test('股市旧拒绝：仅明确未成交且无原请求时恢复预约，不在计算预约时写账本',()=>{
   const {context,api,at}=setup();
   const rejected={nextAt:at+5000,hold:true,note:'交易被网站拒绝，未执行',entries:[{result:'rejected'}]};

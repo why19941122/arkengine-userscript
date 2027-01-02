@@ -901,6 +901,22 @@ function rushRecord(v,floor=33){
   return {rushFloors:[{vault:v.vaultNo,floor,signature:api.works(api.model(v),config,{}).rows.get(floor).signature}]};
 }
 const tidy={...config,worldStaff:true};
+test('1.20.50 极寒空岗混建移入同类专层，提交时复核储电、归属、人员、保护和授权',()=>{
+  const {v,record}=mixedRushView();
+  productionCold(v,-8,10);
+  const cfg={...tidy,worldClaims:true,peakProduction:true},g=decide(v,cfg,record),c=g.choice;
+  assert.equal(c?.action,'move_room',g.reason);
+  assert.deepEqual([c.floor,c.id,c.layout.dest,c.cost.scrap,c.cost.parts],[33,6101,32,0,0]);
+  const allow=(policy=cfg,ledger=record)=>api.allow(c,api.model(v),policy,ledger,null,v.serverTime);
+  assert.equal(allow(),'');
+  for(const change of [{peakProduction:false},{worldClaims:false},{protectedFloors:[32]},{protectedFloors:[33]}])
+    assert.ok(allow({...cfg,...change}));
+  assert.ok(allow(cfg,{}));
+  const person=v.state.residents[0],prior=person.roomId;
+  person.roomId=6101;assert.ok(allow());person.roomId=prior;
+  v.state.resources.power=1;assert.ok(allow());
+  assert.notEqual(decide(v,cfg,record).choice?.action,'move_room');
+});
 test('专层整理：优先整间移到同类专层，合并与保留原房号两种回执都能续建',()=>{
   for(const merge of [true,false]){
     const {v,record}=mixedRushView(),s=v.state;
@@ -2470,6 +2486,45 @@ test('过热分流：原塔投入或工厂库存丢失、分流标志异常时�
     layoutReceipt(v,step);mutate(v.state);
     assert.equal(api.layoutAfter(api.model(v),step),null);
   }
+});
+for(const growthMode of ['rush','balanced'])for(const full of [true,false])
+test('1.20.51 下挖独立于施工位，'+growthMode+(full?'五项在建':'极寒峰中')+'核验预算、保护层和重复',()=>{
+  const v=fiveSites(),s=v.state,cfg={...rich,growthMode,peakProduction:true,build:false,upgrade:false};
+  if(full){
+    for(let i=0;i<5;i++){
+      const c=decide(v,{...rich,dig:false}).choice;
+      addWorldFacility(v,c.type,c.floor,{id:9300+i,col:c.col,builtAt:v.serverTime+480000});
+      s.resources.scrap-=c.cost.scrap;
+    }
+  }else productionCold(v,-1,4);
+  const g=decide(v,cfg);
+  assert.equal(g.used,full?5:0);
+  assert.equal(g.choice?.kind,'dig',g.reason);
+  assert.equal(g.digPlan.floor,73);
+  assert.ok(g.digPlan.available>=g.choice.cost.scrap);
+  assert.equal(api.allow(g.choice,api.model(v),cfg,{},null,v.serverTime),'');
+  for(const extra of [{dig:false},{protectedFloors:[73]},{budgetMode:'daily',scrapLimit:g.choice.cost.scrap-1},...full?[]:[{peakProduction:false}]])
+    assert.notEqual(decide(v,{...cfg,...extra}).choice?.kind,'dig');
+  s.digging={floor:73,doneAt:v.serverTime+3600000};
+  assert.notEqual(decide(v,cfg).choice?.kind,'dig');
+});
+test('1.20.51 峰中发电余量不足20%，仅保供通过且离岗不降电食水才补派',()=>{
+  const v=productionCold(worldSurplusView(),-1,4),s=v.state;
+  s.resources.stimpak=374;Object.assign(v.drops,{minMinutes:120,tierPermille:[50,70,90,110,130,150]});
+  const m=api.model(v),policy={...rich,peakProduction:true};
+  const settings={explore:true,sodaEfficiency:true,stimpaks:2,reserve:2,tier:0,hours:6,guardResidents:2,guardPowerPercent:50};
+  m.production.power=m.demand.power*1.04;
+  const next=peakPolicy=>api.explore(m,settings,{},200,{peakPolicy}).choice;
+  assert.equal(next(undefined),null);
+  assert.equal(next({...policy,peakProduction:false}),null);
+  const c=next(policy);
+  assert.equal(c?.kind,'explore-start');
+  const worker=s.residents.find(p=>p.id===c.id);
+  assert.ok(worker.roomId===null||s.rooms.some(r=>r.id===worker.roomId&&r.type==='scrap'));
+  const power=s.resources.power;s.resources.power=4*m.demand.power;
+  assert.equal(next(policy),null);
+  s.resources.power=power;m.production.power=m.demand.power-.5;
+  assert.equal(next(policy),null);
 });
 function fiveSites(){
   const v=worldSurplusView();
