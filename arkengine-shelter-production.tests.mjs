@@ -20,6 +20,20 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
   const paused=`localStorage.setItem('arkengine:auto-expedition:enabled:v1','false');`;
   const oldBudget={build:false,upgrade:false,dig:false,scrapReserve:300,partsReserve:50,scrapLimit:0,partsLimit:0};
   const budgetKey='arkengine:auto-shelter:construction:v1';
+  await t.test('1.20.49 峰中开关从旧预算迁移默认关闭，可独立保存、撤销并刷新',async()=>{
+    const peak=`${panel}.getElementById('shelter-peak-production')`,save=`${panel}.getElementById('shelter-development-save')`;
+    await setupShelter(paused+`localStorage.setItem('${budgetKey}',JSON.stringify(${JSON.stringify(oldBudget)}));`);
+    assert.equal(await evaluate(`${peak}.checked`),false);
+    for(const value of [true,false]){
+      await evaluate(`${peak}.checked=${value};${save}.click()`);
+      await reloadShelter();
+      const saved=await evaluate(`JSON.parse(localStorage.getItem('${budgetKey}'))`);
+      assert.equal(!!saved.peakProduction,value);
+      assert.equal(await evaluate(`${peak}.checked`),value);
+      for(const key of Object.keys(oldBudget))assert.equal(saved[key],oldBudget[key],key);
+      assert.equal(await evaluate(`${panel}.getElementById('shelter-rush-sleep').checked`),false);
+    }
+  });
   for(const legacy of [false,true])await t.test(`大世界默认：${legacy?'旧版预算':'无建设配置'}含工坊四项开启，关掉刷新及应用推荐后不复开`,async()=>{
     await setupShelter(paused+(legacy?`localStorage.setItem('${budgetKey}',JSON.stringify(${JSON.stringify(oldBudget)}));`:''));
     assert.deepEqual(await evaluate(worldToggles),[true,true,true,true]);
@@ -211,6 +225,22 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
   await t.test('阻塞保护：缺少原请求绑定不提前接管旧预约',async()=>{
     await setupShelter(oldAssignment(2001,false));await drive(waiting,'unbound legacy order');
     assert.equal(await evaluate('sm.reads'),0);assert.deepEqual(await evaluate('sm.calls'),[]);
+  });
+  await t.test('1.20.49 双房救援首批误抽供给岗即停，刷新不再抽人',async()=>{
+    await setupShelter(furnaceRescue(true,'leak')+`
+      sm.fixtureSearch=location.search;sm.endRescue=false;
+      const s=sm.view.state,other=s.rooms.find(r=>r.type==='scrap');
+      other.incident={kind:'fire',hp:10,maxHp:10,startedAt:clock-1000};
+      const essential=s.rooms.find(r=>r.type==='power'&&s.residents.some(p=>p.roomId===r.id));
+      s.residents.sort((a,b)=>Number(b.roomId===essential.id)-Number(a.roomId===essential.id));`);
+    await drive(done,'stop when native pulls a producer',100);
+    assert.deepEqual(await evaluate('sm.calls.map(a=>a.type)'),['rescue_incident'],await evaluate(`${state}.note`));
+    assert.match(await evaluate(`${state}.note`),/关键岗位已减员/);
+    assert.equal(await evaluate(pending),null);
+    const count=await evaluate('sm.calls.length');
+    await reloadGrowth(31000);await drive(done,'preserve initial supply across reload',80);
+    assert.equal(await evaluate('sm.calls.length'),count);
+    assert.match(await evaluate(`${state}.note`),/关键岗位已减员/);
   });
   await t.test('大世界救灾：200人冶炼炉漏水先救援，核实回执后才恢复发展',async()=>{
     await setupShelter(furnaceRescue(true,'leak'));
@@ -1732,10 +1762,10 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.equal(await evaluate(`${state}.constructionLedger.length`),1);
     assert.equal(await evaluate(pending),null);
   });
-  for(const cold of [false,true])await t.test((cold?'临峰生产优先':'全员六档')+'：两类六连工坊各三人，连续改造共用一层，回读后四间独立下单',async()=>{
-    await setupShelter(layoutSetup(cold?{growthMode:'rush',worldClaims:true}:{})+trainingMode+`
+  for(const cold of [false,true,2])await t.test((cold===2?'1.20.49 峰中生产优先':cold?'临峰生产优先':'全员六档')+'：两类六连工坊各三人，连续改造共用一层，回读后四间独立下单',async()=>{
+    await setupShelter(layoutSetup(cold?{growthMode:'rush',worldClaims:true,...(cold===2?{peakProduction:true}:{})}:{})+trainingMode+`
       if(${cold}){
-        sm.view.env.disaster={type:'deep_freeze',prepEndsAt:clock+3.75*3600000,peakEndsAt:clock+51.75*3600000};
+        sm.view.env.disaster={type:'deep_freeze',prepEndsAt:clock+${cold===2?-8.4:3.75}*3600000,peakEndsAt:clock+${cold===2?39.6:51.75}*3600000};
         sm.view.state.resources.power=93870;
       }
       const cfg='arkengine:auto-shelter:campaign:v1';
@@ -2734,6 +2764,31 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     await drive(done,'supply without waste');
     assert.deepEqual(await evaluate('sm.made'),[1,3,3]);
     assert.deepEqual(await evaluate('[sm.fine,sm.rare]'),[0,0]);
+  });
+  for(const [peakProduction,power] of [[false,6000],[true,1000],[true,6000]])await t.test('1.20.49 高峰工坊按授权和实存电量复核，开关 '+peakProduction+'，电量 '+power,async()=>{
+    await setupShelter(productionScene({worldClaims:true,worldStaff:true,worldLife:true,growthMode:'rush',peakProduction})+`
+      localStorage.setItem('arkengine:auto-shelter:optimize:v1','true');
+      sm.view.env.disaster={type:'deep_freeze',prepEndsAt:clock-3600000,peakEndsAt:clock+3600000};
+      sm.view.state.resources.power=${power};
+      let count=0;const fixtureFetch=window.fetch;
+      window.fetch=(url,...args)=>{if(String(url).includes('/api/shelter/caravan'))sm.quoteReads=++count;return fixtureFetch(url,...args);};`);
+    await drive(done,'world forge at peak',155);
+    assert.deepEqual(await evaluate('sm.made'),peakProduction&&power===6000?[0,0,1,2,3]:[],await evaluate(`[${state}.note,${growthText},sm.quoteReads].join(' / ')`));
+    assert.ok(await evaluate('sm.quoteReads>0'),'read daily material quote');
+    assert.equal(await evaluate('sm.calls.some(a=>a.type.includes("caravan"))'),false);
+  });
+  await t.test('1.20.49 工坊跨日旧钢材和药剂单独存证，当天按独立配额生产',async()=>{
+    await setupShelter(productionScene()+`
+      localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({nextAt:0,note:'昨日',vaultNo:sm.view.vaultNo,production:{
+        day:Math.floor((clock+28800000)/86400000)-1,nextAt:clock+900000,
+        pending:{name:'合金钢',used:12,owned:14,at:clock-86400000},held:[{name:'抗辐药剂',used:6,owned:11,at:clock-86400000}]}}));`);
+    await drive(done,'independent daily allowance',150);
+    assert.deepEqual(await evaluate('sm.made'),[0,0,1,2,3]);
+    assert.deepEqual(await evaluate(`${state}.production.unresolved.map(x=>[x.name,x.used,x.owned,x.day===${state}.production.day-1])`),
+      [['抗辐药剂',6,11,true],['合金钢',12,14,true]]);
+    assert.equal(await evaluate(`${events}.filter(e=>e.type==='world-production-confirmed').length`),5);
+    const check=await evaluate(`${events}.filter(e=>e.type==='shelter-check').at(-1).data.worldProduction`);
+    assert.equal(check.pastDue,2);assert.equal(check.held,undefined);assert.equal(check.pending,undefined);
   });
   for(const settled of [false,true])await t.test('工坊隔离复核：上次药剂'+(settled?'回执齐全恢复':'仍未知时独立生产钢和富余口粮'),async()=>{
     await setupShelter(productionScene()+`

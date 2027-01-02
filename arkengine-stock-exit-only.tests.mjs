@@ -4,6 +4,66 @@ export async function stockExitOnlyTests({t,setupStock,reloadStock,evaluate,puls
   const ledger=`JSON.parse(localStorage.getItem('arkengine:auto-stock:ledger:v1'))`,done=`location.pathname==='/activities/expedition'`;
   const settings=`localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({trade:true,predict:true,
     tradeLimit:3000,predictionLimit:500,stake:100,reserve:100}));`;
+  const ui=id=>`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('stock-${id}')`;
+  const saved=`JSON.parse(localStorage.getItem('arkengine:auto-stock:config:v1'))`;
+  const rounds=`km.view.rounds=[{id:42,stockId:1,ruleVersion:2,oddsBp:180,
+    lockAt:new Date(clock+240000).toISOString(),closeAt:new Date(clock+900000).toISOString()}];`;
+  for(const action of ['buy','predict']){
+    await t.test('1.20.49 股市单独授权 '+action+'，隔离另一项及历史开关，预设撤权',async()=>{
+      await setupStock(settings+rounds);await drive(done,'legacy idle');
+      assert.equal(await evaluate('km.calls.length'),0);
+      await evaluate(`${ui('authorize-'+action)}.checked=true;${ui('save')}.click();`);
+      await drive(`km.calls.length>0&&!${ledger}.pending&&${done}`,'explicit permission '+action);
+      assert.deepEqual(await evaluate('km.calls.map(c=>c.action)'),[action]);
+      const entry=await evaluate(`${ledger}.entries[0]`);
+      assert.equal(entry.result,'success');assert.ok(entry.debit>0&&entry.debit<=1000);
+      if(action==='buy')assert.equal(await evaluate(`${saved}.netEfficiency`),true);
+      else assert.equal(entry.debit,100);
+      await evaluate(`${ui('preset')}.click();`);
+      assert.equal(await evaluate(`Boolean(${saved}.allowBuy||${saved}.allowPredict)`),false);
+    });
+  }
+  await t.test('1.20.49 买入倒计时撤回授权，迟到回调不下单',async()=>{
+    await setupStock(settings+`localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({...(${saved}),allowBuy:true}));`);
+    await drive(`document.getElementById('ark-auto-expedition').shadowRoot.getElementById('status').textContent.includes('买入 模型甲')`,'queued buy');
+    await evaluate(`${ui('authorize-buy')}.checked=false;${ui('save')}.click();`);
+    await drive(done,'revoke before click');
+    assert.equal(await evaluate('km.calls.length'),0);
+    assert.equal(await evaluate(`${ledger}.pending`),null);
+    assert.equal(await evaluate(`${saved}.allowBuy===true`),false);
+  });
+  await t.test('1.20.49 自动资金也保留设置的现金下限，双开关均不能花预留金',async()=>{
+    await setupStock(settings+rounds+`localStorage.setItem('arkengine:auto-stock:config:v1',
+      JSON.stringify({...(${saved}),allowBuy:true,allowPredict:true,autoBudget:true,reserve:10000}));`);
+    await drive(done,'account reserve in auto budget');
+    assert.equal(await evaluate('km.calls.length'),0);
+    assert.equal(await evaluate(`${ledger}.pending`),null);
+  });
+  await t.test('1.20.49 股市两项已授权仍拒绝净涨不足、临封盘与未核实历史请求',async()=>{
+    const enabled=settings+rounds+`localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({...(${saved}),allowBuy:true,allowPredict:true}));`;
+    await setupStock(enabled+`km.view.rounds[0].lockAt=new Date(clock+59000).toISOString();
+      km.view.stocks[0].priceCents=1050;km.view.ticks.forEach((t,i)=>t.priceCents=1000+i*10);`);
+    await drive(done,'fee and closing guards');
+    assert.equal(await evaluate('km.calls.length'),0);
+    await setupStock(enabled+stockHistoricalRequest({result:null}));
+    await drive(done,'unknown historic order after explicit permission');
+    assert.equal(await evaluate('km.calls.length'),0);
+    assert.equal(await evaluate(`${ledger}.pending.key`),'old-buy-request');
+  });
+  await t.test('1.20.49 股市授权仍受现金保留、每注上限和观察模式限制',async()=>{
+    await setupStock(settings+rounds);await drive(done,'legacy idle');
+    await evaluate(`${ui('authorize-buy')}.checked=true;${ui('authorize-predict')}.checked=true;
+      ${ui('stake')}.value='501';${ui('save')}.click();`);
+    assert.equal(await evaluate(`${saved}.allowPredict===true`),false);
+    await evaluate(`${ui('stake')}.value='100';${ui('cash-reserve')}.value='10000';${ui('save')}.click();`);
+    assert.equal(await evaluate(`${saved}.allowBuy&&${saved}.allowPredict`),true);
+    await drive(`${ledger}.nextAt>clock&&${done}`,'cash fully reserved');
+    assert.equal(await evaluate('km.calls.length'),0);
+    await evaluate(`${ui('cash-reserve')}.value='';${ui('observe')}.checked=true;${ui('save')}.click();`);
+    assert.equal(await evaluate(`Boolean(${saved}.allowBuy||${saved}.allowPredict)`),false);
+    await drive(`${ledger}.nextAt>clock&&${done}`,'observe only');
+    assert.equal(await evaluate('km.calls.length'),0);
+  });
   await t.test('股市空转浏览器：停滞旧仓逐步降频，刷新不提前回访，手动检查恢复后照常兑现盈利',async()=>{
     await setupStock(settings+`km.saleReceipt=true;km.view.stocks[0].stale=true;km.view.stocks[0].priceCents=1000;
       km.view.positions=[{stockId:1,shares:100,costBasisTokens:1000,holdUntil:null}];

@@ -166,12 +166,12 @@ export async function readLifecycleTests({t,setupShelter,setupFarm,setupFeatures
     await drive("sm.calls.some(c=>c.type==='collect_all')",'resume after fresh visit',110);
     assert.equal(await evaluate("sm.calls.filter(c=>c.type==='collect_all').length"),1);
   });
-  await t.test('防守巡检：慢读记录跨刷新时八秒内的进场主读接手',async()=>{
+  for(const repeated of [false,true])await t.test((repeated?'1.20.49 反复响应头超时跨刷新 · ':'')+'防守巡检：慢读记录跨刷新时八秒内的进场主读接手',async()=>{
     await setupFeatures(scene({defense:true},`
       const vault=sm.view.vaultNo;
       localStorage.setItem('arkengine:auto-shelter:schedule:v1',JSON.stringify({vaultNo:vault,nextAt:clock+7500,note:'慢读后复查'}));
       sessionStorage.setItem('arkengine:auto-shelter:blocks:v1',JSON.stringify({vault,at:clock,total:0,rows:[],
-        speed:{windowMs:18000,until:clock+300000,fast:0}}));
+        ${repeated?'headerTimeoutAt:clock-10000,headerSlowUntil:clock+900000':'speed:{windowMs:18000,until:clock+300000,fast:0}'}}));
       localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify({trade:false,predict:false}));
       sm.readPaths=[];const send=window.fetch;window.fetch=(url,options)=>{
         if(url==='/api/shelter'&&options?.method!=='POST')sm.readPaths.push(location.pathname);

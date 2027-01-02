@@ -3325,3 +3325,81 @@ test('生产优先：休眠早返回也记录配套和过热；只报告同层�
   assert.equal(floor.lossPercent,6.45);
   assert.equal(floor.netPercent,1.04);
 });
+
+const peakConfig={...gearRush,peakProduction:true,protectedFloors:[31]};
+for(const kind of ['armory','tailor','smelter'])test('1.20.49 峰中按剩余时长核电并完成 '+kind+' 改造',()=>{
+  const heat=kind==='smelter',v=productionCold(heat?hotSmelterView():activeGearFactory(kind),-8.4,48),s=v.state;
+  const power=s.rooms.filter(r=>['power','fusion_reactor'].includes(r.type));
+  for(const p of s.residents.filter(p=>power.some(r=>r.id===p.roomId))){
+    const m=api.model(v);
+    if(m.production.power<m.demand.power*1.05)break;
+    p.roomId=null;p.locked=true;
+  }
+  const m=api.model(v),start=decide(v,peakConfig),target=heat?'cooling_tower':'mod_bench';
+  assert.ok(m.production.power>m.demand.power&&m.production.power<1.05*m.demand.power);
+  assert.equal(start.choice?.layout?.target,target,start.reason);
+  const factor=v.env.unlockedTechs.includes('tech_grid_stabilizer')?1.35:1.6;
+  const queued=s.rooms.filter(r=>!r.sleeping&&!['door','elevator','battery_bank','power','fusion_reactor'].includes(r.type)&&
+    (r.builtAt>v.serverTime||r.upgradeAt!=null||r.upgradeQueuedAt!=null));
+  const pending=queued.reduce((n,r)=>n+(r.builtAt>v.serverTime?r.level:1)*r.width*(['storage','quarters','training'].includes(r.type)?.5:1),0);
+  assert.equal(start.efficiency.cold.reserve,Math.ceil((m.demand.power+factor*pending)*(39.6+2/factor)),JSON.stringify(queued.map(r=>[r.type,r.width,r.level])));
+  assert.ok(start.freezeReserve<=s.resources.power);
+  for(const key of ['low','build','worldClaims','worldLife','worldStaff','optimize','peakProduction','protect','invalid','event','materials']){
+    const next=structuredClone(v),cfg={...peakConfig};
+    if(key==='low')next.state.resources.power=start.efficiency.cold.reserve-1;
+    else if(key==='protect')cfg.protectedFloors=[31,32];
+    else if(key==='invalid')delete next.env.disaster.peakEndsAt;
+    else if(key==='event')next.state.rooms[0].incident={kind:'fire'};
+    else if(key==='materials')cfg.scrapReserve=next.state.resources.scrap;
+    else cfg[key]=false;
+    assert.notEqual(decide(next,cfg).choice?.layout?.target,target,key);
+  }
+  let record={};
+  for(const stage of ['split_room','move_room',...Array(heat?5:6).fill('auto_merge'),'build']){
+    const g=decide(v,peakConfig,record),c=g.choice;
+    assert.equal(c?.action??c?.kind,stage,g.reason);
+    assert.equal(api.allow(c,api.model(v),peakConfig,record,null,v.serverTime),'');
+    const low=structuredClone(v);low.state.resources.power=1;
+    assert.ok(api.allow(c,api.model(low),peakConfig,record,null,v.serverTime));
+    if(stage!=='build')record=layoutReceipt(v,c);
+    else {
+      assert.equal(c.type,target);
+      if(heat){
+        addWorldFacility(v,c.type,c.floor,{id:9999,col:3,width:1,level:1});
+        const pick=decide(v,peakConfig).choice;
+        assert.equal(pick?.kind,'assign');assert.equal(pick.room,9999);
+        s.residents.find(p=>p.id===pick.id).roomId=9999;
+        const after=api.model(v);
+        assert.ok(after.production.parts>m.production.parts);
+        assert.ok(after.floors.filter(f=>[32,c.floor].includes(f.floor)).every(f=>f.heat<=f.cooling));
+      }
+    }
+  }
+});
+test('1.20.49 峰中六档接单与未授权保护',()=>{
+  const v=productionCold(activeGearFactory(),-8);
+  v.state.rooms.find(r=>r.id===8132).width=5;
+  const g=decide(v,peakConfig);
+  assert.equal(g.choice?.type,'mod_bench',g.reason);
+  assert.ok(g.efficiency.cold.craft);
+  for(const flag of ['peakProduction','worldClaims','worldGrowth','worldStaff','worldLife','surplusGear','optimize'])
+    assert.ok(!decide(v,{...peakConfig,[flag]:false}).efficiency?.cold?.craft,flag);
+});
+
+
+test('1.20.49 峰中满层追级升级，关闭授权、库存不足或保护楼层时停止',()=>{
+  const {v,cfg,record}=productionSleeper(2);productionCold(v,-8.4);
+  v.state.digging={floor:37,doneAt:v.serverTime+43200000};
+  const settings={...cfg,sleep:false,peakProduction:true,worldClaims:true,upgrade:true,build:false,dig:false};
+  const g=decide(v,settings,record);
+  assert.equal(g.choice?.kind,'upgrade',g.reason);
+  assert.equal(g.choice.floor,33);assert.equal(g.choice.level,3);
+  assert.equal(api.allow(g.choice,api.model(v),settings,record,null,v.serverTime),'');
+  assert.deepEqual(Array.from(g.efficiency.sleep.missing,x=>x.floor),[]);
+  for(const c of [{upgrade:false},{peakProduction:false},{worldClaims:false},{protectedFloors:[33]}])
+    assert.notEqual(decide(v,{...settings,...c},record).choice?.kind,'upgrade');
+  const missing=decide(v,{...settings,sleepProof:null},record).efficiency.sleep;
+  assert.equal(missing.missing[0].floor,33);assert.equal(missing.missing[0].type,'water');
+  v.state.resources.power=1;
+  assert.notEqual(decide(v,settings,record).choice?.kind,'upgrade');
+});

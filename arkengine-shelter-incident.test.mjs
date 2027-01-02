@@ -65,3 +65,32 @@ test('manual responder protection leaves urgent healing available without dispat
   view.state.residents[1].roomId=3;
   assert.deepEqual(normalize(plan().actions.map(action=>[action.kind,action.room])),[['rescue',3]]);
 });
+
+test('1.20.49 两房事件 194 名在家成人预留生产人员，核对每批三人的上界',()=>{
+  const v=incident(),s=v.state;
+  s.rooms.push({...s.rooms[0],id:90,type:'door',incident:{kind:'raiders',hp:80,maxHp:80}});
+  const producer=s.rooms.find(r=>r.type==='power'&&!r.incident)??s.rooms.find(r=>r.id!==3&&r.id!==90);
+  producer.type='power';
+  s.residents=Array.from({length:200},(_,i)=>({...s.residents[0],id:i+1,name:'成人'+i,roomId:i===0?3:i>=170&&i<194?producer.id:null,away:i>=194?{kind:'explore'}:null}));
+  const next=(power=855,prior=null)=>api.plan({...api.model(v),worldPreview:true,demand:{power:826.875,food:200,water:200},
+    production:{power,food:630,water:441}},{defense:true},record(),prior);
+  assert.equal(next(0).actions.length,0);
+  const first=next();
+  const keeper=s.residents[170];keeper.roomId=3;
+  const reduced=next(855,first.supplyFloor);
+  assert.equal(reduced.actions.length,0);assert.equal(reduced.rescueBudget.stop,'关键岗位已减员');
+  keeper.roomId=producer.id;
+  let n=0;
+  for(;n<70;n++){
+    const plan=next(),action=plan.actions[0];
+    if(!action)break;
+    const pool=s.residents.filter(p=>!p.away&&![3,90].includes(p.roomId));
+    for(const person of pool.slice(0,3))person.roomId=action.room;
+  }
+  assert.ok(n>0&&n<60,'实际批数 '+n);
+  assert.equal(s.residents.filter(p=>p.roomId===producer.id).length,24);
+  assert.match(next().notes.join(' '),/保供/);
+  assert.ok(next().rescueBudget.reserve>=24);
+  s.rooms.forEach(r=>r.incident=null);
+  assert.equal(next().active,false);
+});
