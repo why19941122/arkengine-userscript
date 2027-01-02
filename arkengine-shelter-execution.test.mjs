@@ -50,6 +50,46 @@ test('专层报价：重选同一工程时允许房间存量自然增加，减�
   }
 });
 
+test('1.20.54 专层升级只接纳同一探险的战斗进度，回退、伤亡、人员、库存、改选仍撤单',()=>{
+  for(const change of ['battle','loss','regress','home','death','loot','return','identity','log','inventory','choice','unknown']){
+    const x=setup({...readyCampaignConstructionScene(),view:worldRushView()}),s=x.f.view.state;
+    const v=x.f.view,p=s.residents.at(-1);
+    s.rooms.push({...s.rooms.find(r=>r.id===2004),id:1977,type:'power',floor:33,col:2,width:6,level:2,stored:0});
+    Object.assign(s.resources,{scrap:70000,power:32000,parts:5000});
+    v.env.disaster={type:'deep_freeze',prepEndsAt:v.serverTime-3600000,peakEndsAt:v.serverTime+3600000};
+    syncWorldLevel(v);
+    const order={scrap:0,parts:0};
+    Object.assign(x.c,{shelterState:{campaign:{roles:[]},rushFloors:[{floor:33,vault:v.vaultNo,signature:'[[1977,"power",2,6,2,false]]'}]},
+      shelterOptimize:true,shelterSodaOrderCurrent:()=>order,shelterRewardPeriodCurrent:()=>true,
+      shelterCampaign:{},worldDecisionCache:null,shelterLevelTarget:'auto',shelterConstruction:{worldGrowth:true,worldStaff:true,
+        worldLife:true,optimize:true,peakProduction:true,levelAll:true,worldClaims:true,build:false,upgrade:true,dig:false,
+        growthMode:'rush',budgetMode:'stock',scrapLimit:0,partsLimit:0,scrapReserve:100,partsReserve:0}});
+    Object.assign(p,{roomId:null,away:{kind:'explore',id:71},hp:70,xp:10});
+    s.stats.wins=10;s.daily.counters={win:4};s.season.points=42;
+    const trip={id:71,residentId:p.id,startedAt:x.f.view.serverTime-5000,recalledAt:null,returnAt:null,
+      log:['出发'],events:2,wins:1,losses:1,nextEventAt:x.f.view.serverTime,loot:{scrap:1}};
+    s.explorers=[trip];
+    const model=()=>Object.assign(x.model(),{sodaOrder:order});
+    const plan=x.c.shelterWorldDecision(model()),choice=plan.choice;
+    assert.ok(choice?.rush&&choice.kind==='upgrade'&&choice.id===1977,JSON.stringify([choice,plan.reason]));
+    const work={project:choice,execution:x.api.capture(model(),choice,null)};x.advance(5000);
+    trip.events++;trip.nextEventAt+=60000;trip.log.push('遭遇');trip.loot.scrap++;s.season.points++;p.xp++;p.hp--;
+    if(change==='loss')trip.losses++;
+    else {trip.wins++;s.stats.wins++;s.daily.counters.win++;}
+    if(change==='regress')trip.wins=0;
+    if(change==='home')s.residents[0].hp--;
+    if(change==='death')p.hp=0;
+    if(change==='loot')trip.loot.scrap=0;
+    if(change==='return')trip.returnAt=x.f.view.serverTime+15000;
+    if(change==='identity')trip.id++;
+    if(change==='log')trip.log[0]='changed';
+    if(change==='inventory')s.resources.scrap--;
+    if(change==='choice')x.c.shelterConstruction.protectedFloors=[33];
+    if(change==='unknown')trip.extra=true;
+    assert.equal(Boolean(x.api.current(model(),work)),['battle','loss'].includes(change),change+JSON.stringify(work.executionFailure));
+  }
+});
+
 function completedReturn(){
   const x=setup(),p=x.f.view.state.residents.find(p=>p.id===5);
   Object.assign(p,{roomId:90,training:0});p.stats.end=2;

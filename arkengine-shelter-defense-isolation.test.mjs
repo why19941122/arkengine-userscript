@@ -4,7 +4,8 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 
 const source=readFileSync(new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
-const code=source.slice(source.indexOf('  function shelterCanIsolateDefense('),source.indexOf('  function shelterPendingWait('));
+const code=source.match(/^  function nonnegativeSafeInt\(.+$/m)[0]+'\n'+
+  source.slice(source.indexOf('  function shelterCanIsolateDefense('),source.indexOf('  function shelterPendingWait('));
 const api=vm.runInNewContext(code+'\n({ready:shelterCanIsolateDefense,allows:shelterIndependentDefense})');
 const pending=(extra={})=>({id:'original',kind:'collect',targets:['all'],at:1000,vaultNo:77,before:{serverTime:1000},
   result:{status:503,outcome:'http-error',responseFinishedAt:2000},...extra});

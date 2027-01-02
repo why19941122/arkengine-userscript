@@ -25,11 +25,73 @@ export function parent72Scene(){
     campaign:{training:false,radio:false,explore:false,quests:false,dailyGoals:false,medical:false,help:false,combatGear:false},
     construction:{build:false,upgrade:false,dig:false,budgetMode:'stock',scrapLimit:10000,partsLimit:100,scrapReserve:100,partsReserve:0}};
 }
+// 离线比较遗传上下界。在线配对只使用当前属性与保供结果。
+function shelterParentDevelopmentProjection(m,pair) {
+  const unknown=reason=>({comparable:false,hours:72,reason}),s=m.state,assessment=shelterParentAssessment(m,pair);
+  if(!assessment||pair.some(p=>!s.rooms.some(r=>r.id===p.roomId&&r.type==='scrap')))
+    return unknown('parent-return-job-needs-continuation');
+  // Only compare one new child and existing, actually staffed parental jobs.
+  // Other idle adults, children, ongoing training and events need a joint plan;
+  // never treat their future employment or progress as zero to favor a pair.
+  if(s.births.length||s.digging||s.rooms.some(r=>r.builtAt>m.now||r.upgradeAt!==null||r.incident||r.unpowered)||
+      s.residents.some(p=>p.deadAt!==null||p.away!==null||p.adultAt>m.now||p.romance||p.roomId===null||
+        s.rooms.find(r=>r.id===p.roomId)?.type==='training'))return unknown('existing-work-needs-continuation');
+  if((m.view.env?.events||[]).some(e=>e.kind==='production'&&[e.startsAt,e.endsAt].some(t=>t>m.now&&t<m.now+72*3600000)))
+    return unknown('production-event-needs-continuation');
+  if(!Number.isFinite(s.lastSettledAt)||s.lastSettledAt>m.now||m.now-s.lastSettledAt>=600000)
+    return unknown('unsettled-clock');
+  const available=s.rooms.filter(r=>r.type==='scrap'&&s.residents.filter(p=>p.roomId===r.id).length<shelterStaffCapacity(m,r))
+    .sort((a,b)=>b.level-a.level||a.id-b.id),destination=available[0];
+  if(!destination)return unknown('no-backed-child-job');
+  const nextTick=Math.max(0,(s.lastSettledAt+600000-m.now)/3600000);
+  if(!Number.isFinite(nextTick)||nextTick>1/6+1e-9)return unknown('unknown-settlement-clock');
+  // Conditional public rules: one settlement to form romance, base CHA only,
+  // three-hour pregnancy + three-hour childhood; one tick for each job handoff.
+  const conception=nextTick+Math.ceil(120/assessment.charm-1e-9)/6,
+    returnHours=conception+1/6,childWorkHours=conception+6+1/6;
+  if(childWorkHours>=72)return unknown('child-outside-window');
+  const ids=new Set(pair.map(p=>p.id)),without=shelterModel({...m.view,state:{...s,
+    residents:s.residents.map(p=>ids.has(p.id)?{...p,roomId:null}:p)}});
+  const simulate=bound=>{
+    const p=shelterPlanningStock(m),minimum={power:Infinity,food:Infinity,water:Infinity},checkpoints={};
+    // Reserve a full adult mouth from the start. This conservatively covers
+    // pregnancy/childhood instead of inventing extra usable supply income.
+    p.demand.food++;p.demand.water++;
+    if(Object.keys(minimum).some(k=>without.production[k]<p.demand[k]*1.2-1e-9))return null;
+    for(const row of p.rooms)row.rate=without.rooms.find(r=>r.id===row.id).rate;
+    const child={...pair[0],xp:0,happiness:100,stats:assessment.inheritance[bound],outfitId:null,weaponId:null},
+      childRate=shelterWorkerRate(s,m.now,m.view.env,child,destination);
+    let returned=false,working=false;
+    const sample=()=>Object.fromEntries(Object.keys(p.resources).map(k=>[k,p.resources[k]+
+      p.rooms.filter(r=>r.resource===k).reduce((n,r)=>n+r.stored,0)]));
+    while(p.hours<72-1e-9){
+      const next=Math.min(72,p.hours+1/6,...[returnHours,childWorkHours,24].filter(h=>h>p.hours+1e-9));
+      for(const k of Object.keys(minimum)){
+        const margin=p.resources[k]-p.demand[k]*(next-p.hours)-2*p.demand[k];
+        minimum[k]=Math.min(minimum[k],margin);if(margin<-1e-7)return null;
+      }
+      if(!shelterAdvancePlanningStock(m,p,next-p.hours))return null;
+      if(!returned&&p.hours>=returnHours-1e-9){
+        for(const row of p.rooms)row.rate=m.rooms.find(r=>r.id===row.id).rate;returned=true;
+      }
+      if(!working&&p.hours>=childWorkHours-1e-9){p.rooms.find(r=>r.id===destination.id).rate+=childRate;working=true;}
+      if([24,72].some(h=>Math.abs(p.hours-h)<1e-8))checkpoints[Math.round(p.hours)]=sample();
+    }
+    return {end:sample(),minimumSupply:minimum,checkpoints,childRate,
+      scrapRate:p.rooms.filter(r=>r.resource==='scrap').reduce((n,r)=>n+r.rate,0)};
+  };
+  const lower=simulate('lower'),upper=simulate('upper');
+  if(!lower||!upper)return unknown('window-supply');
+  return {comparable:true,hours:72,conceptionHours:conception,parentReturnHours:returnHours,childWorkHours,
+    childRoom:destination.id,lower,upper,inheritance:assessment.inheritance,
+    conditions:'仅一名子女，已有回收空岗；父母孕后回原岗，其他人不调动；固定心情/经验，新生儿按100心情/0经验，无装备；按公开遗传±1范围而非概率，持续整批收取，不计后续生育或训练'};
+}
+
 export function setupParent72(source){
   const x=setupPowerInvestment(source,parent72Scene(),'population');
   x.context.shelterPopulationTarget=9;x.context.shelterLevelTarget=8;
-  Object.assign(x.api,vm.runInContext('({population:shelterPopulationPlan,assessment:shelterParentAssessment,'+
-    'projection:typeof shelterParentDevelopmentProjection===\'function\'?shelterParentDevelopmentProjection:null})',x.context));
+  Object.assign(x.api,vm.runInContext(`({population:shelterPopulationPlan,assessment:shelterParentAssessment,
+    projection:${shelterParentDevelopmentProjection}})`,x.context));
   x.choose=()=>x.api.population(x.api.model(x.f.view),x.context.shelterState.families,
     {eligible:p=>p.id>=5&&p.familyCooldownUntil<=x.f.view.serverTime,home:()=>true,healthy:()=>true},true);
   return x;

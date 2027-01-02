@@ -7,7 +7,7 @@ import {laborInvestmentScene,laborExpansionScene} from './arkengine-shelter-labo
 import {capTrainingView,capMaterialsView,capMaterialTeamView,capWorkshopInvestmentView} from './arkengine-shelter-cap-development.fixture.mjs';
 import {continuousLevelSeed,continuousLevelMaterialsSeed} from './arkengine-shelter-continuous-level.fixture.mjs';
 import {levelEfficiencySeed} from './arkengine-shelter-level-efficiency.fixture.mjs';
-import {parent72Scene} from './arkengine-shelter-parent72.fixture.mjs';
+import {parent72Scene,finishParentStats} from './arkengine-shelter-parent72.fixture.mjs';
 import {createShelterResourceSimulation} from './arkengine-shelter-resource-simulation.mjs';
 import {campaignView,levelGateView,upperStageView,materialCycleView,storageChoiceView,handyMaterialView,capacityRouteView,powerPrerequisiteView,digPowerPrerequisiteView,fullPowerPrerequisiteView,workshopUpgradeView,multiWorkshopView,workshopBuildView,workshopPowerCycleView,materialProducerCycleView,populationGrowthView,familyGrowthView,workshopChurnView,dormWorkshopCycleView,familyWorkshopSupplyView,workshopFamilyReturnView,workshopFamilyRelief} from './arkengine-shelter-campaign.fixture.mjs';
 
@@ -457,7 +457,7 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     const event=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.find(e=>e.type==='shelter-population'&&e.data.phase==='placing')`);
     assert.equal(event.data.ranking,'base-attributes-fallback');assert.equal(event.data.assessment.baseTotal,70);
   });
-  const parent72BrowserScene=()=>{const f=parent72Scene();return scene(f.campaign,`sm.view=${JSON.stringify(f.view)};
+  const parent72BrowserScene=(f=parent72Scene())=>{return scene(f.campaign,`sm.view=${JSON.stringify(f.view)};
     clock=sm.view.serverTime;sm.ui20261109=true;sm.confirmFamily=true;
     localStorage.setItem('arkengine:auto-shelter:staff:v1','population');
     localStorage.setItem('arkengine:auto-shelter:population:v1','9');
@@ -484,6 +484,28 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
     assert.equal(await evaluate(`sm.calls.filter(c=>c.type==='assign').length`),1);
     assert.deepEqual(await evaluate(`[${state}.pair.a,${state}.pair.b]`),[5,7]);
   });
+  const reloadCampaign=async()=>{
+    await pulse(1000);await evaluate(`history.replaceState({},'','/shelter'+sm.fixtureSearch);renderShelter();`);await reloadShelter();
+  };
+  await t.test('父母培养复核：基础属性未达标时刷新前后均不调岗',async()=>{
+    await setupShelter(parent72BrowserScene());
+    await drive(done,'wait for parent training',160);
+    assert.equal(await evaluate("sm.calls.filter(c=>c.type==='assign').length"),0);
+    await reloadCampaign();await drive(done,'still waiting after reload',160);
+    assert.equal(await evaluate("sm.calls.filter(c=>c.type==='assign').length"),0);
+  });
+  await t.test('父母培养复核：达标后首单未知，刷新保留原单和原组合且不重发',async()=>{
+    const f=parent72Scene();finishParentStats(f.view);
+    await setupShelter(parent72BrowserScene(f)+'sm.assignUnknown=true;');
+    await drive("sm.calls.some(c=>c.type==='assign')",'prepared parent request unknown');
+    const original=await evaluate(pending);
+    assert.equal(original.kind,'assign');
+    assert.deepEqual(await evaluate(`[${state}.pair.a,${state}.pair.b]`),[7,8]);
+    await reloadShelter();await drive(done,'prepared parent request after reload',160);
+    assert.equal(await evaluate(`${pending}.id`),original.id);
+    assert.deepEqual(await evaluate("sm.calls.filter(c=>c.type==='assign').map(c=>[c.residentId,c.roomId])"),[[7,5]]);
+    assert.deepEqual(await evaluate(`[${state}.pair.a,${state}.pair.b]`),[7,8]);
+  });
   const setupFundedRecycler=async()=>{
     const f=readyConstructionScene();f.construction.scrapLimit=400;f.view.state.resources.scrap=2205;
     await setupShelter(scene(f.campaign,`sm.view=${JSON.stringify(f.view)};clock=sm.view.serverTime;sm.ui20261109=true;
@@ -492,9 +514,6 @@ export async function shelterCampaignTests({t,setupShelter,reloadShelter,evaluat
       localStorage.setItem('arkengine:auto-shelter:level-target:v1','8');
       localStorage.setItem('arkengine:auto-shelter:construction:v1',JSON.stringify(${JSON.stringify(f.construction)}));`));
     return f.view.state.resources.scrap;
-  };
-  const reloadCampaign=async()=>{
-    await pulse(1000);await evaluate(`history.replaceState({},'','/shelter'+sm.fixtureSearch);renderShelter();`);await reloadShelter();
   };
   await t.test('就绪工程浏览器：普通生产升级先于可选换位开工，刷新不重复扣款',async()=>{
     const initialScrap=await setupFundedRecycler();

@@ -196,7 +196,8 @@ function tripScene(mode){
     logStore:{read:()=>mode==='hung'?new Promise(()=>{}):mode==='failed'?Promise.reject(Error('local read failed')):Promise.resolve({events:[]})},
     shelterTripEvidence:()=>null,shelterAdoptTrip:(model,e)=>({id:e.id,resident:e.residentId,startedAt:e.startedAt,hours:6,source:'existing-state'})};
   c.Date=class extends Date{static now(){return c.clock;}};c.saveShelter=s=>c.shelterState=s;
-  const recover=vm.runInNewContext(part('  let shelterTripLookup=null;','  function holdShelterCampaign(')+'\nrecoverShelterTrips',c);
+  const recover=vm.runInNewContext(functionSource('shelterCurrentCampaign')+
+    part('  let shelterTripLookup=null;','  function holdShelterCampaign(')+'\nrecoverShelterTrips',c);
   return {c,m,recover};
 }
 test('批准运行策略：日志拒绝或挂起后按新鲜身份接管既有普通行程，保留原出发时间',async()=>{

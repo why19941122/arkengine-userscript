@@ -23,6 +23,40 @@ const config={worldGrowth:true,worldStaff:false,worldLife:true,optimize:true,lev
 
 const decide=(view,cfg=config,record={})=>api.develop(api.model(syncWorldLevel(view)),cfg,record,'auto','production');
 const rich={...config,growthMode:'balanced',worldStaff:true};
+test('1.20.54 极寒有周任务缺电时逐人补发电岗，每次重算，关闭、周限、冷却和低库存不放行',()=>{
+  const v=worldSurplusView(),s=v.state;
+  s.rooms=s.rooms.filter(r=>![6051,6052,6053,6054].includes(r.id));
+  s.digging={floor:73,doneAt:v.serverTime+8*3600000};
+  const workers=s.residents.filter(p=>s.rooms.some(r=>r.type==='power'&&r.id===p.roomId));
+  for(const p of workers.slice(-21))Object.assign(p,{roomId:null,locked:true});
+  Object.assign(s.resources,{scrap:142914.81,parts:11498.7,power:82958});
+  v.env.disaster={type:'deep_freeze',prepEndsAt:v.serverTime-42000000,peakEndsAt:v.serverTime+130800000};
+  const cfg={...rich,growthMode:'rush',quests:true,peakProduction:true};
+  cfg.attempts=2;
+  const week=v.env.week,quest=v.env.quests[0].id;
+  const powerMove=plan=>plan.choice?.kind==='assign'&&s.rooms.some(r=>r.id===plan.choice.room&&r.type==='power');
+  for(const key of ['quests','worldStaff','worldLife','peakProduction','optimize','worldClaims'])
+    assert.ok(!powerMove(decide(v,{...cfg,[key]:false})),key);
+  s.weekly.completed=[quest];assert.ok(!powerMove(decide(v,cfg)));s.weekly.completed=[];
+  const attempt={week,quest,at:v.serverTime-30000};
+  assert.ok(!powerMove(decide(v,cfg,{campaign:{attempts:[attempt]}})));
+  const old={...attempt,at:v.serverTime-86400000};
+  assert.ok(!powerMove(decide(v,cfg,{campaign:{attempts:[old,old]}})));
+  s.resources.power=200;assert.ok(!powerMove(decide(v,cfg)));s.resources.power=82958;
+  let moves=0;
+  for(;;){
+    const m=api.model(syncWorldLevel(v)),plan=decide(v,cfg);
+    if(m.production.power>=1.2*m.demand.power){assert.ok(!powerMove(plan));break;}
+    assert.ok(powerMove(plan),plan.reason);
+    const worker=s.residents.find(p=>p.id===plan.choice.id);
+    assert.ok(!worker.locked&&!worker.away&&worker.roomId===plan.choice.from);
+    assert.ok(plan.freezeReserve>0);
+    worker.roomId=plan.choice.room;
+    assert.ok(++moves<=21);
+  }
+  assert.ok(moves>1);
+});
+
 function addWorldFacility(view,type,floor,changes={}){
   const room={...view.state.rooms.find(r=>r.id===2004),id:8100+floor,type,col:2,floor,...changes};
   view.state.rooms.push(room);
@@ -901,6 +935,16 @@ function rushRecord(v,floor=33){
   return {rushFloors:[{vault:v.vaultNo,floor,signature:api.works(api.model(v),config,{}).rows.get(floor).signature}]};
 }
 const tidy={...config,worldStaff:true};
+test('1.20.54 混建层逐项报告整理条件，原岗、原投入和手工保护仍阻止移动',()=>{
+  const {v,record}=mixedRushView(),s=v.state;
+  const check=(cfg=tidy)=>decide(v,cfg,record).efficiency.sleep.mixedChecks.find(x=>x.floor===33).reason;
+  assert.match(check(),/有同类或空层空间/);
+  assert.match(check({...tidy,protectedFloors:[33]}),/保护/);
+  s.rooms.find(r=>r.id===6101).invested=null;
+  assert.match(check(),/原投入/);
+  s.residents[0].roomId=6101;
+  assert.match(check(),/人员或原岗/);
+});
 test('1.20.50 极寒空岗混建移入同类专层，提交时复核储电、归属、人员、保护和授权',()=>{
   const {v,record}=mixedRushView();
   productionCold(v,-8,10);

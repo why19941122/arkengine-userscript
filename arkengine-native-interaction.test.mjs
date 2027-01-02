@@ -26,7 +26,7 @@ function setup(path='/farm'){
   const listeners=[...source.matchAll(/^  for\(const type of \['pointerdown','keydown','input','change'\]\)document\.addEventListener[^]*?^  },true\);/gm)]
     .map(match=>match[0]).filter(code=>/dungeonWindow|seedWindow/.test(code));
   assert.equal(listeners.length,2);
-  vm.runInNewContext([extract('bindNativeWindow'),extract('handleNativeWindowInteraction'),...listeners].join('\n'),context);
+  vm.runInNewContext([extract('roleDialogs'),extract('bindNativeWindow'),extract('handleNativeWindowInteraction'),...listeners].join('\n'),context);
   return {context,counts,dialogs,emit(type='keydown',target='outside',extra={}){
     const event={type,target,isTrusted:true,composedPath:()=>[],...extra};
     for(const handler of handlers.get(type)||[])handler(event);

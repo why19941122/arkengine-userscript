@@ -984,6 +984,16 @@ export async function shelterTests({t,setupShelter,reloadShelter,restoreReloaded
     await drive(done,'single room collection');
     assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.roomId])'),[['collect',2]]);assert.equal(await evaluate(pending),null);
   });
+  for(const mode of ['off','production'])await t.test('单房收取与调岗：只收一次，人员模式 '+mode,async()=>{
+    await setupShelter(`${quiet}sm.view.state.rooms.push({...sm.view.state.rooms[0],id:2,type:'power',stored:30});
+      sm.view.state.rooms[0].stored=30;sm.view.state.resources.scrap=2100;
+      localStorage.setItem('arkengine:auto-shelter:staff:v1','${mode}');`);
+    await drive(done,'single room collection and staff mode');
+    const expected=[['collect',2]];
+    if(mode==='production')expected.push(['assign',2]);
+    assert.deepEqual(await evaluate('sm.calls.map(c=>[c.type,c.roomId])'),expected);
+    assert.equal(await evaluate(pending),null);
+  });
   await t.test('避难所请求绑定：格式不明或重复原生发送会停止，已发送的第一笔记录仍保留',async()=>{
     for(const mutation of [`delete body.idempotencyKey`,`body.extra=true`,`body.idempotencyKey='bad'`]){
       await setupShelter(`${quiet}sm.view.state.rooms[0].stored=30;

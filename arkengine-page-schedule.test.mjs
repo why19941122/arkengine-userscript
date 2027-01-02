@@ -23,7 +23,8 @@ function setup(path='/farm'){
     farmStaminaNeed:()=>null,displayedStamina:()=>null};
   context.Date=class extends Date{static now(){return context.clock;}};
   context.saveFarmState=state=>context.farmState=state;
-  const api=vm.runInNewContext(part('  function rememberExpeditionTime(','  function overduePatrol(')+
+  const api=vm.runInNewContext(part('  function roleDialogs(','  function remainingNativeDialogs(')+
+    part('  function rememberExpeditionTime(','  function overduePatrol(')+
     part('  function stockRejectedHoldDue(','  function stockRecoverRejectedHold(')+
     part('  function farmReviewOnly(','  function deferFarmReview(')+
     part('  function scheduledVisits(','  function farmSnapshot(')+

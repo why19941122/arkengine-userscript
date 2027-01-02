@@ -1,5 +1,15 @@
 # Ark Engine 油猴脚本
 
+## 1.20.57 挂机接续与脚本精简（2027-01-02）
+
+[安装或更新 Ark Engine 1.20.57 精简版](https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/dist/arkengine-auto-encounter.user.js)。在篡改猴中确认安装或更新，保留一份同名脚本，刷新游戏页。
+
+**股市可能自动花费游戏代币。** 更新前请核对自动资金、买入和预测授权。详见[使用说明](./arkengine-auto-encounter-使用说明.md)。
+
+- 合并避难所调岗、换装、救援和远征的原单核对逻辑。保留人工接管、账号暂停、读数时限和防重发检查。
+- 改进极寒周任务补电、工坊收取复核和股市后台空页恢复。复用请求解析结果，减少重复计算。
+- [可读源码](./arkengine-auto-encounter.user.js)和[精简安装包](./dist/arkengine-auto-encounter.user.js)均为 1.20.57，沿用原有自动更新地址。
+
 ## 1.20.53 极寒下挖、废土归队和每日制作（2027-01-02）
 
 [安装或更新 Ark Engine 1.20.53](https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js?v=1.20.53)。在篡改猴中更新同名脚本，只启用一份，刷新游戏页。已有暂停、明确关闭的选项、预算及保护层继续生效。

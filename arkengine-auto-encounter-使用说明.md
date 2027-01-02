@@ -1,5 +1,13 @@
 # Ark Engine 脚本使用说明
 
+## 1.20.57 精简版（2027-01-02）
+
+[安装或更新 Ark Engine 1.20.57](https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/dist/arkengine-auto-encounter.user.js)。已安装旧版时选择更新同名脚本，只启用一份，然后刷新游戏页。保留原有配置、暂停状态和待核对原单。
+
+本次合并了重复的人员、房间、回执和账号状态检查。遇到调岗、装备、救援或远征回执异常时，仍按原单和新读数核对。人工弹窗优先，未确认的操作不会因本次更新而重发。
+
+**股市可能自动花费游戏代币。** 请核对下方的旧配置升级规则和资金授权。
+
 ## 1.20.53 自动接续和旧配置升级（2027-01-02）
 
 [安装或更新 Ark Engine 1.20.53](https://raw.githubusercontent.com/why19941122/arkengine-userscript/main/arkengine-auto-encounter.user.js?v=1.20.53)。确认更新同名脚本，刷新游戏标签页。符合条件的缺项自动补齐，无需逐项勾选或应用推荐。保留总暂停、模块暂停、明确的分项开关和待核对原单。

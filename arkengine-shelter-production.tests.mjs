@@ -367,6 +367,31 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     s.depth=84;
     return syncWorldLevel(v);
   };
+  await t.test('1.20.54 极寒周任务补电后再派队，每次只补一人，不占施工位',async()=>{
+    const v=deepVault(),s=v.state;
+    const workers=s.residents.filter(p=>s.rooms.some(r=>r.type==='power'&&r.id===p.roomId));
+    for(const p of workers.slice(-21))Object.assign(p,{roomId:null,locked:true});
+    s.digging={floor:85,doneAt:v.serverTime+8*3600000};
+    Object.assign(s.resources,{scrap:142914.81,parts:11498.7});
+    await setupShelter(peakTasks({quests:true,chance:50},v,{growthMode:'rush'})+`
+      sm.view.state.resources.power=82958;
+      Object.assign(sm.view.env.disaster,{prepEndsAt:clock-42000000,peakEndsAt:clock+130800000});`);
+    for(let visit=0;visit<12;visit++){
+      await drive(done,'peak power before quest',360);
+      if(await evaluate("sm.calls.some(a=>a.type==='quest_start')"))break;
+      assert.equal(await evaluate(pending),null);
+      await evaluate(`clock=${state}.nextAt+1000;sm.view.state.lastSettledAt=clock;`);
+      await reloadGrowth();
+    }
+    const log=await evaluate(`({calls:sm.calls.map(({type,residentId,roomId})=>({type,residentId,roomId})),note:${state}.note,check:(${events}).filter(e=>e.type==='shelter-check').at(-1)?.data?.questCheck})`);
+    const start=log.calls.findIndex(a=>a.type==='quest_start');
+    assert.ok(start>1,JSON.stringify(log));
+    const moves=log.calls.slice(0,start);
+    assert.ok(moves.every(a=>a.type==='assign'&&s.rooms.some(r=>r.type==='power'&&r.id===a.roomId)),JSON.stringify(moves));
+    assert.equal(new Set(moves.map(a=>a.residentId)).size,moves.length);
+    assert.equal(log.calls.filter(a=>a.type==='quest_start').length,1);
+    assert.equal(await evaluate(pending),null);
+  });
   await t.test('1.20.51 极寒均衡实际提交第85层，已开挖不重复且不碰加速',async()=>{
     await setupShelter(peakTasks({},deepVault(),{dig:true,steelTarget:0}));
     await drive(done,'dig 85',180);
@@ -3202,6 +3227,36 @@ export async function shelterProductionTests({t,setupShelter,reloadShelter,evalu
     assert.deepEqual(await evaluate('sm.made'),peakProduction&&power===6000?[0,0,1,2,3]:[],await evaluate(`[${state}.note,${growthText},sm.quoteReads].join(' / ')`));
     assert.ok(await evaluate('sm.quoteReads>0'),'read daily material quote');
     assert.equal(await evaluate('sm.calls.some(a=>a.type.includes("caravan"))'),false);
+  });
+  for(const restore of [true,false])await t.test('1.20.54 工坊四标题可见而文字不可见，'+(restore?'晚到后核账再生产':'到期保留计划且不生产'),async()=>{
+    await setupShelter(productionScene()+`
+      const original=workshop;
+      window.workshop=()=>{original();if(!sm.restored){
+        game.insertAdjacentHTML('afterbegin','<button role="tab" aria-selected="true">跨界工坊</button>');
+        game.querySelectorAll('article span').forEach(n=>n.style.opacity='0');
+        game.querySelectorAll('article button').forEach(n=>n.hidden=true);
+        sm.rendered=clock;
+      }};`);
+    await drive('!!sm.rendered','four titles',100);await pulse(21000);await pulse(500);
+    assert.deepEqual(await evaluate('sm.made'),[]);assert.equal(await evaluate('location.pathname'),'/ark-world');
+    if(restore)await evaluate('sm.restored=true;workshop()');
+    await drive(done,'bounded render wait',165);
+    const end=await evaluate(`(${events}).filter(e=>e.type==='world-production-end').at(-1)?.data`);
+    if(restore){
+      const made=await evaluate('sm.made');
+      assert.deepEqual(made,[0,0,1,2]);
+      assert.equal(await evaluate(pending),null);
+      assert.ok(await evaluate(`!${state}.production.pending&&${state}.production.nextAt>clock&&${state}.production.nextAt-clock<=60000`));
+      await evaluate(`clock=${state}.production.nextAt+1;sm.view.state.lastSettledAt=clock;renderExp();`);await pulse();
+      await drive(`${done}&&sm.made.length===5`,'finish remaining workshop order',180);
+      assert.deepEqual(await evaluate('sm.made'),[0,0,1,2,3]);
+      assert.equal(await evaluate(pending),null);
+    }
+    else{
+      assert.deepEqual(await evaluate('sm.made'),[]);
+      assert.equal(end.cards.titles,4);assert.equal(end.cards.single,0);assert.equal(end.reason,'工坊配方未就绪');
+      assert.ok(end.elapsedMs>=35000&&end.elapsedMs<50000);
+    }
   });
   await t.test('1.20.50 高峰保供从旧设置直接进入当天工坊，两笔跨日订单隔离不补发',async()=>{
     await setupShelter(productionScene({worldClaims:true,worldStaff:true,worldLife:true,growthMode:'rush'})+`

@@ -5,7 +5,8 @@ import vm from 'node:vm';
 
 const source=readFileSync(new URL('./arkengine-auto-encounter.user.js',import.meta.url),'utf8');
 const extract=name=>source.match(new RegExp(`^  function ${name}\\([^]*?^  }`,'m'))[0];
-const api=vm.runInNewContext(['shelterRecipe','shelterIndustryEnabled','shelterIndustryBatch','shelterReserves',
+const numbers=source.match(/^  function nonnegativeSafeInt\(.+$/m)[0];
+const api=vm.runInNewContext(numbers+'\n'+['shelterRecipe','shelterIndustryEnabled','shelterIndustryBatch','shelterReserves',
   'shelterContinuousDigProject','shelterConstructionAllowance','shelterConstructionPolicy',
   'shelterConstructionSpent','shelterConstructionBudgetCalendar','shelterUsesStockBudget','shelterConstructionBalance','shelterConstructionAvailable'].map(extract).join('\n')+
   '\n({project:shelterContinuousDigProject,allow:shelterConstructionAllowance,policy:shelterConstructionPolicy,available:shelterConstructionAvailable})',{

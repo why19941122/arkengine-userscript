@@ -18,7 +18,7 @@ function interaction(overrides={}){
   const listeners=[...source.matchAll(/^  for\s*\(const (?:name|event) of \['pointerdown'[^\n]*document\.addEventListener[^]*?^  },true\);/gm)]
     .map(match=>match[0]).filter(code=>code.includes('shelterUserInteraction('));
   assert.ok(listeners.length);
-  vm.runInNewContext([extract('shelterUserInteraction'),extract('shelterBindDialog'),...listeners].join('\n'),context);
+  vm.runInNewContext([extract('roleDialogs'),extract('shelterUserInteraction'),extract('shelterBindDialog'),...listeners].join('\n'),context);
   return {context,counts,windows,emit(type='keydown',target='outside',extra={}){
     const element=typeof target==='string'?{scope:target,closest:()=>({matches:()=>false})}:target;
     const event={type,target:element,key:'ArrowDown',isTrusted:true,composedPath:()=>[],...extra};
@@ -70,7 +70,7 @@ test('工坊接管：截图键和面板操作不中断生产，实际页面点�
 });
 test('弹窗绑定：迟到窗口仍可绑定，隐藏及旧窗口忽略，多个新窗口保持歧义保护',()=>{
   let windows=[],scans=0;const context={document:{querySelectorAll(){scans++;return windows;}},visible:item=>!item.hidden,finishNativeWindowEntrance(){}};
-  const bind=vm.runInNewContext(extract('shelterBindDialog')+'\nshelterBindDialog',context);
+  const bind=vm.runInNewContext(extract('roleDialogs')+'\n'+extract('shelterBindDialog')+'\nshelterBindDialog',context);
   const old=dialog(),fresh=dialog(),work={dialogBefore:new Set([old])};
   bind(work);assert.equal(work.dialog,undefined);windows=[old,{hidden:true},fresh];bind(work);assert.equal(work.dialog,fresh);
   const ambiguous={dialogBefore:new Set()};bind(ambiguous,[old,fresh]);assert.equal(ambiguous.dialogAmbiguous,true);

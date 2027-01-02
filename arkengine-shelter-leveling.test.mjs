@@ -14,7 +14,7 @@ const staff=source.slice(source.indexOf('  const staffRoomTypes ='),source.index
 const api=vm.runInNewContext(`${declarations}\n${code}\n${request}\n${staff}\n({model:shelterModel,plan:shelterCampaignPlan,defaults:campaignDefaults,consolidate:shelterProductionLeveling,
   growth:shelterExploreGrowth,rank:shelterRankExplorers,xp:shelterDismissalXpChoice,retirement:shelterRetirementAdvice,
   batches:shelterBatchLearning,report:shelterBatchLearningText,delay:shelterWorldBatchDelay,priority:shelterBatchPriority,
-  progress:shelterResidentProgress,
+  progress:shelterResidentProgress,review:shelterWorldBatchReview,project:shelterFutureCollection,collectable:shelterWorldCollectable,
   donors:shelterDevelopmentDonors,development:shelterDevelopmentPlan,needs:shelterGrowthNeeds,without:shelterProductionWithout,
   action:shelterRequestAction,proof:shelterCampaignProof,confirmed:shelterCampaignConfirmed,valid:validCampaignPending,record:validCampaignRecord})`,{
   objectState:x=>x!==null&&typeof x==='object'&&!Array.isArray(x),
@@ -297,6 +297,23 @@ function splitRecyclers(){
   return {view,state,source,worker:state.residents[4],target:state.rooms[3]};
 }
 
+test('1.20.54 满批诊断分清投影、机器人、返程预留、缺控件与可复核，投影绝不授权收取',()=>{
+  const {view,state,source}=splitRecyclers();source.stored=63;
+  const model=api.model(view),row=model.rooms.find(r=>r.id===90),projected=api.project(model,10000);
+  const status=(reserve=null,collection=null)=>api.review(model,projected,reserve,false,collection).find(r=>r.id===90)?.reason;
+  assert.equal(status(),'eligible');
+  assert.equal(status(null,{serverTime:model.now,assessed:true,rooms:[{id:90,reason:'controls-not-ready'}]}),'controls-not-ready');
+  assert.equal(status(null,{serverTime:model.now,assessed:true,rooms:[],truncated:true,missingControls:[90]}),'controls-not-ready');
+  assert.equal(status(null,{serverTime:model.now-1,assessed:true,rooms:[],missingControls:[90]}),'eligible');
+  assert.equal(status({scrap:model.caps.scrap}),'reserved');
+  source.stored=62;
+  assert.equal(status(),'projected');assert.equal(api.collectable(model,row,projected),false);
+  source.upgradeQueuedAt=model.now;assert.equal(status(),'unavailable');source.upgradeQueuedAt=null;
+  source.craft={};assert.equal(status(),'unavailable');source.craft=null;
+  row.automatic=true;assert.equal(status(),'automatic');row.automatic=false;
+  row.projectionUncertain=true;assert.equal(status(),'uncertain');row.projectionUncertain=false;
+  state.resources.scrap=model.caps.scrap;assert.equal(status(),'capacity');
+});
 test('整批复查：预留返程和机器人仓位，不提前预约不确定、异常或缺料房间',()=>{
   const {view,state,source}=splitRecyclers();source.stored=62;
   const model=api.model(view),space=model.caps.scrap-state.resources.scrap;

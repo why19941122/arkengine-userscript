@@ -1459,6 +1459,62 @@ export async function stockTests({t,setupStock,reloadStock,evaluate,pulse,drive,
     assert.ok(await evaluate(`km.calls.every(c=>c.idempotencyKey===${JSON.stringify(key)})`));
     assert.equal(await evaluate(`${ledger}.entries[0].proceeds`),117);
   });
+  await t.test('1.20.54 股市后台页面全空时让出，恢复可见后重新核价，只经原生控件卖出一次',async()=>{
+    await setupStock(settings+owned+`
+      km.blank=true;
+      Object.defineProperty(document,'visibilityState',{configurable:true,get:()=>km.blank?'hidden':'visible'});
+      const renderOriginal=window.renderStock;window.renderStock=()=>{
+        renderOriginal();if(km.blank)document.querySelectorAll('input').forEach(n=>n.remove());
+      };renderStock();`);
+    await drive(`${panel}.getElementById('status').textContent.includes('原生交易控件')`,'blank stock',45);
+    await pulse(31000);await drive(done,'yield blank page',25);
+    assert.equal(await evaluate('km.calls.length'),0);
+    assert.equal(await evaluate(`${ledger}.pending`),null);
+    assert.ok(await evaluate(`${ledger}.nextAt>clock`));
+    await evaluate("km.blank=false;document.dispatchEvent(new Event('visibilitychange'));");
+    await drive("km.calls.length===1",'resume fresh quote',75);
+    await drive(done,'verified sale',65);
+    assert.deepEqual(await evaluate('km.calls.map(c=>c.action)'),['sell']);
+    assert.equal(await evaluate(`${ledger}.pending`),null);
+    const logs=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.filter(e=>e.type==='stock-check').map(e=>e.data.ui?.visibility??null)`);
+    assert.equal(logs[0],'hidden');assert.equal(logs.at(-1),null);
+  });
+  for(const mode of ['buy','predict','locked'])await t.test('1.20.54 股市后台空页恢复复核 '+mode,async()=>{
+    const config={trade:true,predict:mode!=='buy',allowBuy:mode==='buy',allowPredict:mode!=='buy',netEfficiency:true,autoBudget:true,
+      tradeLimit:3000,stake:100,predictionLimit:500,reserve:1000,observeOnly:false,riskLimit:400000,positionLimit:400000,lossLimit:100000};
+    await setupStock((mode==='buy'?'':prediction)+`
+      localStorage.setItem('arkengine:auto-stock:config:v1',JSON.stringify(${JSON.stringify(config)}));
+      km.blank=true;km.hiddenRenders=0;
+      Object.defineProperty(document,'visibilityState',{configurable:true,get:()=>km.blank?'hidden':'visible'});
+      const original=window.renderStock;window.renderStock=()=>{
+        original();if(km.blank){km.hiddenRenders++;document.querySelectorAll('input,button').forEach(n=>{
+          if(n.tagName==='INPUT'||/^(买|卖|涨|跌) [0-9]+$/.test(n.textContent.trim()))n.remove();
+        });}
+      };`);
+    await drive(`${panel}.getElementById('status').textContent.includes('原生交易控件')`,'await blank '+mode,45);
+    await pulse(31000);await drive(done,'defer '+mode,25);
+    assert.deepEqual(await evaluate('km.calls'),[]);
+    assert.equal(await evaluate(`${ledger}.pending`),null);
+    const blankCheck=await evaluate(`(await window.__arkTestLogs.read('expedition',undefined,Infinity)).events.findLast(e=>e.type==='stock-check')?.data.ui`);
+    assert.deepEqual([blankCheck?.visibility,blankCheck?.matches,blankCheck?.tradeInputs,blankCheck?.button?.found],['hidden',0,0,false]);
+    assert.ok(await evaluate("!!sessionStorage.getItem('arkengine:auto-stock:ledger:v1:render')"));
+    if(mode==='buy'){
+      const initial=await evaluate('({renders:km.hiddenRenders,reads:km.reads})');
+      await evaluate(`const delta=${ledger}.nextAt-clock;clock+=delta;
+        km.view.ticks.forEach(t=>t.createdAt=new Date(Date.parse(t.createdAt)+delta).toISOString());`);
+      await pulse();
+      await drive(`${done}&&${ledger}.note.includes('后台行情已复核')`,'do not revisit blank market',45);
+      assert.equal(await evaluate('km.hiddenRenders'),initial.renders);
+      assert.ok(await evaluate('km.reads')>initial.reads);
+      assert.deepEqual(await evaluate('km.calls'),[]);
+    }
+    if(mode==='locked')await evaluate('km.view.rounds[0].lockAt=new Date(clock-1).toISOString()');
+    const reads=await evaluate('km.reads');
+    await evaluate("km.blank=false;document.dispatchEvent(new Event('visibilitychange'));");
+    await drive(`km.reads>${reads}&&${done}&&!${ledger}.pending&&${mode==='locked'?"!sessionStorage.getItem('arkengine:auto-stock:ledger:v1:render')":"km.calls.length>0"}`,'resume '+mode,90);
+    assert.deepEqual(await evaluate('km.calls.map(c=>c.action)'),mode==='locked'?[]:[mode]);
+    assert.equal(await evaluate(`${ledger}.entries.filter(e=>e.result==='success').length`),mode==='locked'?0:1);
+  });
   const delayedActionButton=action=>`
     km.actionReady=false;const renderAction=window.renderStock;window.renderStock=()=>{
       renderAction();if(!km.actionReady)[...document.querySelectorAll('button')]
